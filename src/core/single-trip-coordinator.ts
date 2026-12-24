@@ -1,7 +1,11 @@
-import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
+import { resolveFuseInterceptor } from "./ambient-fuse-storage.ts";
 import { computeReadItemDedupKey } from "./batch-read-deduplicator.ts";
+import { BudgetedReadQueue } from "./budgeted-read-queue.ts";
 import { executeOptimizedReadBatchFlush } from "./canonical-row-remapper.ts";
+import { FUSE_DISPATCH } from "./coordinator-symbol.ts";
+import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
+import { GuardedReadScope } from "./guarded-read-scope.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
@@ -16,7 +20,6 @@ import type { InferredStepResults } from "./types/inferred-step-results.ts";
 import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
 import type { MutationOutcome } from "./types/mutation-outcome.ts";
 import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
-import type { PendingReadEntry } from "./types/pending-read-entry.ts";
 import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
@@ -30,9 +33,10 @@ export class SingleTripCoordinator {
   private readonly connector: DatabaseConnector;
   private readonly budget: RoundTripBudgetTracker;
   private readonly coalescer = new KeyCoalescer();
+  private readonly guardedReads = new GuardedReadScope();
   private readonly contextGuards = new Map<string, QuerySource>();
   private readonly verifiedContextGuards = new Set<string>();
-  private readonly pendingReads: PendingReadEntry[] = [];
+  private readonly pendingReads = new BudgetedReadQueue();
   private flushScheduled = false;
   private quietTicksRemaining = 0;
   private readonly columnNameResolver: ((jsProperty: string) => string) | undefined;
@@ -91,15 +95,15 @@ export class SingleTripCoordinator {
   }
 
   public get activeFuseInterceptor(): FuseInterceptor | undefined {
-    return this.resolveFuseInterceptor();
+    return resolveFuseInterceptor(this, this.fuseInterceptor);
   }
 
   public get isInsideFusePlan(): boolean {
-    return this.resolveFuseInterceptor() !== undefined;
+    return this.activeFuseInterceptor !== undefined;
   }
 
   public get isInsideFuseCapture(): boolean {
-    return this.resolveFuseInterceptor()?.mode === "capture";
+    return this.activeFuseInterceptor?.mode === "capture";
   }
 
   public setFuseInterceptor(interceptor: FuseInterceptor | undefined): void {
@@ -158,7 +162,7 @@ export class SingleTripCoordinator {
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
-    const activeFuse = this.resolveFuseInterceptor();
+    const activeFuse = this.activeFuseInterceptor;
     if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
       const rawSymbolic = this.pendingFuseRawSymbolic;
@@ -167,7 +171,7 @@ export class SingleTripCoordinator {
       return activeFuse.onEnqueueRead(item, colMap, rawSymbolic);
     }
     return new Promise<TResult>((resolve, reject) => {
-      this.pendingReads.push({
+      this.pendingReads.enqueue({
         item,
         resolve: resolve as (value: unknown) => void,
         reject,
@@ -182,7 +186,7 @@ export class SingleTripCoordinator {
     key: TKey,
     loader: CoalescedBatchLoader<TKey, TValue>,
   ): Promise<TValue | null> {
-    const activeFuse = this.resolveFuseInterceptor();
+    const activeFuse = this.activeFuseInterceptor;
     if (activeFuse) {
       return activeFuse.onCoalesce(bucketKey, key, loader);
     }
@@ -249,7 +253,8 @@ export class SingleTripCoordinator {
   >(
     planInput: MutationPlanInput<TGuards, TSteps>,
   ): Promise<MutationOutcome<string, InferredStepResults<TSteps>>> {
-    const activeFuse = this.resolveFuseInterceptor();
+    this.guardedReads.assertWriteAllowed();
+    const activeFuse = this.activeFuseInterceptor;
     if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
       const rawSymbolic = this.pendingFuseRawSymbolic;
@@ -294,7 +299,14 @@ export class SingleTripCoordinator {
 
   public async executeUnifiedFusePlan(
     plan: UnifiedFusePlanSpec,
+    issuer?: typeof FUSE_DISPATCH,
   ): Promise<ConnectorUnifiedPlanResponse> {
+    if (this.activeFuseInterceptor && issuer !== FUSE_DISPATCH) {
+      throw new UnfusableBarrierError(
+        "SingleTripCoordinator",
+        "A helper cannot dispatch a separate plan during capture or replay.",
+      );
+    }
     if (
       !this.connector.capabilities.supportsUnifiedFusePlan ||
       !this.connector.executeUnifiedPlan
@@ -309,6 +321,9 @@ export class SingleTripCoordinator {
       ...plan.steps.map((step) => step.label),
     ];
     const hasWrites = plan.steps.some((step) => step.kind === "write");
+    if (hasWrites) {
+      this.guardedReads.assertWriteAllowed();
+    }
     const kind = hasWrites
       ? "mutation-plan"
       : plan.steps.length + plan.guards.length > 1
@@ -347,13 +362,6 @@ export class SingleTripCoordinator {
     );
   }
 
-  private resolveFuseInterceptor(): FuseInterceptor | undefined {
-    if (this.fuseInterceptor) {
-      return this.fuseInterceptor;
-    }
-    return getAmbientFuseSlot()?.bindCoordinator(this);
-  }
-
   private async evaluateGuardsAndReads<TData>(
     mergedGuards: readonly MutationGuardSpec[],
     executeReads: () => Promise<TData>,
@@ -370,7 +378,7 @@ export class SingleTripCoordinator {
 
     const [guardOutcomes, data] = await Promise.all([
       Promise.all(guardPromises),
-      executeReads(),
+      this.guardedReads.run(mergedGuards.length > 0, executeReads),
     ]);
     const failedGuards = guardOutcomes.filter((g) => !g.passed).map((g) => g.name);
     return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
@@ -398,38 +406,28 @@ export class SingleTripCoordinator {
       return;
     }
     this.flushScheduled = true;
-    queueMicrotask(() => {
-      this.runMicrotaskPhase();
-    });
+    queueMicrotask(this.runMicrotaskPhase);
   }
 
-  private runMicrotaskPhase(): void {
+  private readonly runMicrotaskPhase = (): void => {
     if (this.coalescer.hasPending) {
       this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.coalescer.dispatchAll();
-      queueMicrotask(() => {
-        this.runMicrotaskPhase();
-      });
-      return;
-    }
-    if (this.quietTicksRemaining > 0) {
+    } else if (this.quietTicksRemaining > 0) {
       this.quietTicksRemaining -= 1;
-      queueMicrotask(() => {
-        this.runMicrotaskPhase();
-      });
+    } else {
+      this.flushScheduled = false;
+      this.pendingReads.flush(this.budget, (batch) =>
+        executeOptimizedReadBatchFlush(
+          batch,
+          this.connector,
+          this.budget,
+          this.schemaMetadata,
+          this.optimizerOptions,
+        ),
+      );
       return;
     }
-    this.flushScheduled = false;
-    if (this.pendingReads.length === 0) {
-      return;
-    }
-    const batch = this.pendingReads.splice(0, this.pendingReads.length);
-    void executeOptimizedReadBatchFlush(
-      batch,
-      this.connector,
-      this.budget,
-      this.schemaMetadata,
-      this.optimizerOptions,
-    );
-  }
+    queueMicrotask(this.runMicrotaskPhase);
+  };
 }

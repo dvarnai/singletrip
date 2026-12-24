@@ -1,5 +1,6 @@
 import { ActiveFusePlanSession } from "./active-fuse-plan-session.ts";
 import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
+import { FUSE_DISPATCH } from "./coordinator-symbol.ts";
 import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
 import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import {
@@ -34,6 +35,38 @@ export function assertStandaloneFusePlan(
   }
 }
 
+function validateCapturedSteps(
+  session: ActiveFusePlanSession,
+  hasWrites: boolean,
+  location: string,
+): void {
+  let wrote = false;
+  for (const step of session.steps) {
+    if (step.kind === "read" && wrote) {
+      throw new UnfusableBarrierError(
+        location,
+        "A helper captured a read after mutation. Use RETURNING or split the workflow into separate stages.",
+      );
+    }
+    if (step.kind !== "write") {
+      continue;
+    }
+    if (session.replayOnlyGuard) {
+      throw new UnfusableBarrierError(
+        session.replayOnlyGuard,
+        "A JavaScript guard can only run during replay. Evaluate it in a separate stage before the mutation.",
+      );
+    }
+    if (!hasWrites) {
+      throw new UnfusableBarrierError(
+        location,
+        "A helper captured a mutation in a read-only stage. Declare the call /* @singletrip-replayable write */ or use a direct session mutation.",
+      );
+    }
+    wrote = true;
+  }
+}
+
 async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResult>(
   coordinator: SingleTripCoordinator,
   fuseSession: ActiveFusePlanSession,
@@ -41,6 +74,11 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
   args: TArgs,
   plan: CompiledFusePlan<TArgs, TResult>,
 ): Promise<TResult> {
+  validateCapturedSteps(
+    fuseSession,
+    plan.hasWrites,
+    plan.sourceLocation ?? plan.targetName,
+  );
   const pendingContextGuards = coordinator.collectPendingContextGuards();
   if (fuseSession.steps.length === 0 && pendingContextGuards.length === 0) {
     fuseSession.setReplayRows({});
@@ -68,12 +106,15 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
   ];
 
   const runUnified = () =>
-    coordinator.executeUnifiedFusePlan({
-      ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
-      steps,
-      guards,
-      sequence,
-    });
+    coordinator.executeUnifiedFusePlan(
+      {
+        ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
+        steps,
+        guards,
+        sequence,
+      },
+      FUSE_DISPATCH,
+    );
 
   const response = plan.stageAllowance
     ? await coordinator.withAdditionalBudget(
@@ -95,7 +136,7 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
     coordinator.markContextGuardsVerified();
   }
 
-  fuseSession.setReplayRows(response.stepRows);
+  fuseSession.setReplayRows(response.stepRows, response.failedGuards);
   return plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
 }
 
@@ -110,6 +151,9 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
     ? eagerCoordinator.activeFuseInterceptor
     : getAmbientFuseSlot();
   if (existingSession instanceof ActiveFusePlanSession) {
+    if (plan.hasReplayOnlyGuard && existingSession.mode === "capture") {
+      existingSession.replayOnlyGuard = plan.sourceLocation ?? plan.targetName;
+    }
     // A concurrent call can join through its coordinator outside the original
     // async context. Its descendants must still see the active plan.
     return runWithAmbientFuseSlot(existingSession, () =>
@@ -120,6 +164,9 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
   // Allocate the plan before capture, even if a private field or a route-local
   // lookup only reveals the coordinator at the first database operation.
   const fuseSession = new ActiveFusePlanSession();
+  if (plan.hasReplayOnlyGuard) {
+    fuseSession.replayOnlyGuard = plan.sourceLocation ?? plan.targetName;
+  }
   if (eagerCoordinator) {
     fuseSession.bindCoordinator(eagerCoordinator);
   }

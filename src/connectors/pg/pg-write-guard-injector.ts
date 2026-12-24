@@ -56,7 +56,10 @@ function injectIntoInsertValues(
     splitTopLevelItems(unwrapParens(tuple)),
   );
   if (rawRowTuples.length === 0) {
-    return cleanSql;
+    throw new UnsupportedCapabilityError(
+      "postgresql",
+      "guarded INSERT with empty VALUES",
+    );
   }
 
   let insertTarget = headerPart;
@@ -172,5 +175,8 @@ export function injectPgWriteGuardPredicate(
     }
   }
 
-  return cleanSql;
+  throw new UnsupportedCapabilityError(
+    "postgresql",
+    "automatic guard injection for this write statement",
+  );
 }

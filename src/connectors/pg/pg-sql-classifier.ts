@@ -1,40 +1,15 @@
+import { inspectStrippedSql } from "../../core/sql-intent.ts";
 import { stripPgCommentsAndLiterals } from "./pg-parameter-rewriter.ts";
 import type { PgStatementKind } from "./types/pg-statement-kind.ts";
 
-function classifyStrippedStatement(stripped: string): PgStatementKind {
-  const sanitized = stripped.trim();
-  const firstWord = /^([A-Za-z]+)/u.exec(sanitized)?.[1]?.toUpperCase() ?? "";
-
-  if (
-    firstWord === "BEGIN" ||
-    firstWord === "START" ||
-    firstWord === "COMMIT" ||
-    firstWord === "ROLLBACK" ||
-    firstWord === "SAVEPOINT" ||
-    firstWord === "RELEASE"
-  ) {
-    return "transaction-control";
-  }
-
-  if (
-    firstWord === "INSERT" ||
-    firstWord === "UPDATE" ||
-    firstWord === "DELETE" ||
-    firstWord === "MERGE"
-  ) {
-    return "write";
-  }
-
-  if (firstWord === "WITH") {
-    const withoutQuotedIdentifiers = sanitized.replace(/"(?:""|[^"])*"/gu, "ident");
-    return /\b(?:INSERT\s+INTO|UPDATE\s+\S+|DELETE\s+FROM|MERGE\s+INTO)\b/iu.test(
-      withoutQuotedIdentifiers,
-    )
+function statementKind(info: ReturnType<typeof inspectStrippedSql>): PgStatementKind {
+  // Keep the historical read fallback for utility commands. An unrecognized
+  // WITH clause or a batch of statements cannot safely enter the read path.
+  return info.intent === "unknown"
+    ? info.withClause || info.multiple
       ? "write"
-      : "read";
-  }
-
-  return "read";
+      : "read"
+    : info.intent;
 }
 
 function summarizeStrippedLabel(stripped: string): string {
@@ -45,7 +20,7 @@ function summarizeStrippedLabel(stripped: string): string {
 }
 
 export function classifyPgStatement(sqlText: string): PgStatementKind {
-  return classifyStrippedStatement(stripPgCommentsAndLiterals(sqlText));
+  return statementKind(inspectStrippedSql(stripPgCommentsAndLiterals(sqlText)));
 }
 
 export function summarizePgLabel(sqlText: string): string {
@@ -54,8 +29,14 @@ export function summarizePgLabel(sqlText: string): string {
 
 export function describePgStatement(sqlText: string) {
   const stripped = stripPgCommentsAndLiterals(sqlText);
+  const info = inspectStrippedSql(stripped);
   return {
-    kind: classifyStrippedStatement(stripped),
+    kind: statementKind(info),
+    command: info.command,
+    unsupported: info.multiple || (info.withClause && info.intent === "unknown"),
+    requiresTopLevel: info.modifyingCte || info.command === "MERGE",
+    topLevel: info.intent === "write" && (info.withClause || info.command === "MERGE"),
+    hasReturning: info.hasReturning,
     label: summarizeStrippedLabel(stripped),
   };
 }

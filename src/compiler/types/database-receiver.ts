@@ -1,2 +1,15 @@
 export type DatabaseReceiver =
-  "pg-session" | "drizzle-session" | "pg" | "drizzle" | "kysely";
+  | "sqlSession"
+  | "relationalSession"
+  | "session"
+  | "client"
+  | "pool"
+  | "relationalClient"
+  | "relational"
+  | "builder"
+  | "managedSql"
+  | "managedRelational"
+  | "clientSession"
+  | "poolSession"
+  | "builderSession"
+  | "boundRelationalSession";

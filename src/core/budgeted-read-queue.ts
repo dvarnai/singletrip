@@ -1,0 +1,75 @@
+import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts";
+import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
+import type { PendingReadEntry } from "./types/pending-read-entry.ts";
+
+// Dispatch uses the shared allowance, but decoders belong to individual callers.
+function bindDecoder(
+  entry: PendingReadEntry,
+  scopes: readonly symbol[],
+): PendingReadEntry {
+  if (scopes.length === 0) {
+    return entry;
+  }
+  return {
+    ...entry,
+    item: {
+      ...entry.item,
+      decodeRows: (rows) =>
+        runWithBudgetScopes(scopes, () => entry.item.decodeRows(rows)),
+    },
+  };
+}
+
+/** The microtask that starts a flush does not own the other callers' allowances. */
+export class BudgetedReadQueue {
+  private pending: (PendingReadEntry & { readonly scopes: readonly symbol[] })[] = [];
+
+  public enqueue(entry: PendingReadEntry): void {
+    this.pending.push({ ...entry, scopes: getBudgetScopes() });
+  }
+
+  public flush(
+    budget: RoundTripBudgetTracker,
+    dispatch: (batch: readonly PendingReadEntry[]) => Promise<void>,
+  ): void {
+    const first = this.pending[0];
+    if (!first) {
+      return;
+    }
+    const pending = this.pending;
+    this.pending = [];
+    if (pending.every((entry) => entry.scopes === first.scopes)) {
+      void runWithBudgetScopes(first.scopes, () => dispatch(pending));
+      return;
+    }
+
+    // Split before deduplication, including when two callers submit identical SQL.
+    const groups = new Map<
+      symbol | undefined,
+      { scopes: readonly symbol[]; entries: PendingReadEntry[] }
+    >();
+    for (const entry of pending) {
+      const key = budget.readBatchKey(entry.scopes);
+      const group = groups.get(key);
+      const reader = bindDecoder(entry, entry.scopes);
+      if (!group) {
+        groups.set(key, { scopes: entry.scopes, entries: [reader] });
+        continue;
+      }
+      group.entries.push(reader);
+      // The tracker can spend the innermost grant common to every reader,
+      // never an inner grant that only one of them can use.
+      if (group.scopes !== entry.scopes) {
+        group.scopes = group.scopes.filter((scope) => entry.scopes.includes(scope));
+      }
+    }
+    // When the session budget is exhausted the unscoped group must fail
+    // against the same history regardless of which caller scheduled first.
+    const shared = groups.get(undefined);
+    groups.delete(undefined);
+    const ordered = shared ? [shared, ...groups.values()] : groups.values();
+    for (const group of ordered) {
+      void runWithBudgetScopes(group.scopes, () => dispatch(group.entries));
+    }
+  }
+}

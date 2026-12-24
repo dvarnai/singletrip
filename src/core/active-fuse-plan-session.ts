@@ -1,3 +1,5 @@
+import { SINGLETRIP_COORDINATOR_SYMBOL } from "./coordinator-symbol.ts";
+import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import { adaptCanonicalAstRows } from "./canonical-row-remapper.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { FuseRuntimeHelper } from "./interfaces/fuse-runtime-helper.ts";
@@ -23,6 +25,7 @@ import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
 
 export class ActiveFusePlanSession implements FuseInterceptor {
+  public replayOnlyGuard: string | undefined;
   public mode: "capture" | "replay" = "capture";
   public readonly steps: FuseStepEntry[] = [];
   public readonly guards: FuseGuardEntry[] = [];
@@ -55,6 +58,8 @@ export class ActiveFusePlanSession implements FuseInterceptor {
   private readCounter = 0;
   private writeCounter = 0;
   private guardCounter = 0;
+  private readonly mutationGuardNames = new Map<string, string>();
+  private failedMutationGuards: readonly string[] = [];
   private replayCursor = 0;
 
   public get coordinator(): SingleTripCoordinator | undefined {
@@ -92,6 +97,18 @@ export class ActiveFusePlanSession implements FuseInterceptor {
       get isCapturing(): boolean {
         return checkCapturing();
       },
+      requireBound: <T>(value: T): T => {
+        const coordinator = (
+          value as Partial<Record<symbol, SingleTripCoordinator>> | null
+        )?.[SINGLETRIP_COORDINATOR_SYMBOL];
+        if (coordinator?.activeFuseInterceptor !== this) {
+          throw new UnfusableBarrierError(
+            targetName,
+            "This query requires a client bound to the same SingleTrip session.",
+          );
+        }
+        return value;
+      },
       registerGuard: (hintName: string, buildAst: () => FuseGuardAst): void => {
         if (this.mode !== "capture") {
           return;
@@ -117,8 +134,14 @@ export class ActiveFusePlanSession implements FuseInterceptor {
     };
   }
 
-  public setReplayRows(rows: Readonly<Record<string, readonly unknown[]>>): void {
+  public setReplayRows(
+    rows: Readonly<Record<string, readonly unknown[]>>,
+    failedGuards: readonly string[] = [],
+  ): void {
     this.hydratedRows = rows;
+    this.failedMutationGuards = failedGuards
+      .map((id) => this.mutationGuardNames.get(id))
+      .filter((name) => name !== undefined);
     this.mode = "replay";
     this.replayCursor = 0;
     this.invocation = 0;
@@ -261,7 +284,13 @@ export class ActiveFusePlanSession implements FuseInterceptor {
       for (const [name, descriptor] of Object.entries(planInput.steps)) {
         const spec = descriptor.toMutationStepSpec(name);
         const rawRows = this.hydratedRows[this.nextReplayEntry().stepId] ?? [];
-        decodedResults[name] = spec.decodeRows(rawRows);
+        if (!this.failedMutationGuards.length) {
+          decodedResults[name] = spec.decodeRows(rawRows);
+        }
+      }
+      // A raw mutation guard gates every write in this atomic stage.
+      if (this.failedMutationGuards.length) {
+        return Promise.resolve({ ok: false, failedGuards: this.failedMutationGuards });
       }
       return Promise.resolve({
         ok: true,
@@ -274,6 +303,13 @@ export class ActiveFusePlanSession implements FuseInterceptor {
         const sanitized = guardName.replaceAll(/[^A-Za-z0-9_]/gu, "_");
         const id = `_st_g${String(this.guardCounter)}_${sanitized}`;
         this.guardCounter += 1;
+        if (this.writeCounter > 0) {
+          throw new UnfusableBarrierError(
+            "session.mutate",
+            "Declare mutation guards before the first write or split the workflow into stages.",
+          );
+        }
+        this.mutationGuardNames.set(id, guardName);
         this.guards.push({ id, rawQuery: normalizeQuerySource(source) });
         this.sequence.push({ type: "guard", id });
       }

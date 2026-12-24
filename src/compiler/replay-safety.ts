@@ -2,7 +2,6 @@ import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
 import {
   databaseOperation,
-  isKyselyUpdate,
   isPromiseAll,
   isDirectOperation,
   isLiteralBatch,
@@ -12,8 +11,11 @@ import {
   directExpression,
   isBarrierStatement,
   isReplayable,
+  isWriteHelper,
 } from "./replay-annotations.ts";
-import { declaration, importedFrom, isGlobal } from "./local-bindings.ts";
+import { isReplayableClass } from "./replay-classes.ts";
+import { isQueryExpression } from "./query-expressions.ts";
+import { isGlobal } from "./local-bindings.ts";
 import {
   isCollectionProjection,
   isCurrentDate,
@@ -21,28 +23,6 @@ import {
 } from "./replay-bindings.ts";
 
 const CONVERSIONS = new Set(["Number", "String", "Boolean", "BigInt"]);
-const SQL_EXPRESSIONS = new Set([
-  "eq",
-  "ne",
-  "gt",
-  "gte",
-  "lt",
-  "lte",
-  "and",
-  "or",
-  "not",
-  "isNull",
-  "isNotNull",
-  "inArray",
-  "notInArray",
-  "asc",
-  "desc",
-  "count",
-  "sum",
-  "min",
-  "max",
-  "avg",
-]);
 const BUILTIN_CONSTRUCTORS = new Set([
   "Error",
   "TypeError",
@@ -53,53 +33,13 @@ const BUILTIN_CONSTRUCTORS = new Set([
   "TextDecoder",
 ]);
 
-function insideDatabaseCall(node: ts.Node, stmt: ts.Statement): boolean {
-  let parent = node.parent;
-  while (parent !== stmt) {
-    if (ts.isCallExpression(parent) && databaseOperation(parent)) {
-      return true;
-    }
-    parent = parent.parent;
-  }
-  return false;
-}
-
-function isExpressionBuilder(node: ts.CallExpression): boolean {
-  const target = node.expression;
-  if (!ts.isIdentifier(target)) {
-    return false;
-  }
-  const fn = ts.findAncestor(node, ts.isFunctionLike);
-  if (!fn || !ts.isArrowFunction(fn)) {
-    return false;
-  }
-  const arg = fn.parameters[0];
-  if (!arg || !ts.isIdentifier(arg.name) || declaration(target) !== arg) {
-    return false;
-  }
-  const parent = fn.parent;
-  return (
-    ts.isCallExpression(parent) &&
-    ts.isPropertyAccessExpression(parent.expression) &&
-    parent.expression.name.text === "set" &&
-    databaseOperation(parent) === "write" &&
-    isKyselyUpdate(parent)
-  );
-}
-
 function isBuiltinCall(node: ts.CallExpression, stmt: ts.Statement): boolean {
   const target = node.expression;
-  if (databaseOperation(node) || isMemoizedCall(node)) {
+  if (databaseOperation(node) || isMemoizedCall(node) || isQueryExpression(node, stmt)) {
     return true;
   }
   if (ts.isIdentifier(target)) {
-    return (
-      (CONVERSIONS.has(target.text) && isGlobal(target)) ||
-      isExpressionBuilder(node) ||
-      (SQL_EXPRESSIONS.has(target.text) &&
-        insideDatabaseCall(node, stmt) &&
-        importedFrom(target, "drizzle-orm"))
-    );
+    return CONVERSIONS.has(target.text) && isGlobal(target);
   }
   if (!ts.isPropertyAccessExpression(target)) {
     return false;
@@ -160,7 +100,7 @@ function checkCallPosition(
 ): void {
   if (
     ts.isCallExpression(node) &&
-    databaseOperation(node) &&
+    (databaseOperation(node) || isWriteHelper(node)) &&
     !isCapturedQuery(node, stmt)
   ) {
     reject(
@@ -211,13 +151,11 @@ function checkInvocation(
   const recognized = ts.isCallExpression(node)
     ? isBuiltinCall(node, stmt)
     : ts.isNewExpression(node)
-      ? ts.isIdentifier(target) &&
-        BUILTIN_CONSTRUCTORS.has(target.text) &&
-        isGlobal(target)
-      : ts.isIdentifier(target) &&
-        ((target.text === "pgSql" && importedFrom(target, "singletrip/pg")) ||
-          (target.text === "sql" && importedFrom(target, "drizzle-orm", "kysely"))) &&
-        insideDatabaseCall(node, stmt);
+      ? isReplayableClass(node) ||
+        (ts.isIdentifier(target) &&
+          BUILTIN_CONSTRUCTORS.has(target.text) &&
+          isGlobal(target))
+      : isQueryExpression(node, stmt);
   if (!recognized && !isReplayable(node, stmt, source)) {
     reject(
       node,

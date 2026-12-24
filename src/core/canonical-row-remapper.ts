@@ -2,6 +2,7 @@ import { deduplicatePendingReads } from "./batch-read-deduplicator.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
+import { setColumn } from "./set-column.ts";
 import type { BatchOptimizerOptions } from "./types/batch-optimizer-options.ts";
 import type { CanonicalReadAst } from "./types/canonical-read-ast.ts";
 import type { DeduplicatedReadBatch } from "./types/deduplicated-read-batch.ts";
@@ -51,7 +52,7 @@ export function adaptCanonicalAstRows(options: {
       }
       const obj: Record<string, unknown> = {};
       for (const fc of followerAst.columns) {
-        obj[fc.outputAlias] = arr[indexByCol.get(fc.columnName) ?? 0];
+        setColumn(obj, fc.outputAlias, arr[indexByCol.get(fc.columnName) ?? 0]);
       }
       return obj;
     });
@@ -72,7 +73,7 @@ export function adaptCanonicalAstRows(options: {
     }
     const obj: Record<string, unknown> = {};
     for (const fc of followerAst.columns) {
-      obj[fc.outputAlias] = rec[aliasByCol.get(fc.columnName) ?? fc.columnName];
+      setColumn(obj, fc.outputAlias, rec[aliasByCol.get(fc.columnName) ?? fc.columnName]);
     }
     return obj;
   });

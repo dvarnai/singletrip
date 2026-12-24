@@ -103,17 +103,25 @@ A trip is charged before the connector executes and can include a failed attempt
 
 ## 4. Inspecting Transformed Code & Using the `singletrip-debug` Agent Skill
 
-This repository ships an on-demand AI coding agent skill at [`.agents/skills/singletrip-debug/SKILL.md`](https://github.com/dvarnai/singletrip/blob/main/.agents/skills/singletrip-debug/SKILL.md) (compatible with Antigravity and `SKILL.md`-aware coding agents; copy `.agents/skills/singletrip-debug` into your own app's `.agents/skills/` folder to give your agent the same workflow) along with a zero-build CLI inspector:
+The npm package includes the [`singletrip-debug` skill](../.agents/skills/singletrip-debug/SKILL.md), its [error playbook](../.agents/skills/singletrip-debug/references/error-playbook.md) and a command-line inspector. The inspector reads the source file and prints generated code and source mappings without running your application. It needs the optional TypeScript peer.
+
+Run these commands from the application root with an npm installation.
+
+```bash
+npm install singletrip
+npm install --save-dev typescript@^5.7.2
+node node_modules/singletrip/.agents/skills/singletrip-debug/scripts/inspect-fused.mjs path/to/service.ts
+```
+
+For an agent that discovers skills in `.agents/skills/`, copy the complete `node_modules/singletrip/.agents/skills/singletrip-debug` directory into that folder. Keep its `references/` and `scripts/` subdirectories together. The inspector also runs directly from the repository after `npm ci`.
 
 ```bash
 node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs path/to/service.ts
 ```
 
-The inspector runs `transformSingleTripFused` on the target file and prints:
+The inspector uses `transformSingleTripFused` and `decodeSourceMapLines`. Look for `orig L4` beside a generated statement to trace it to input line 4. A blocked transformation prints `UnfusableBarrierError` with the original file and line to standard error and exits with status 2. A file without a fusion directive or decorator produces a message and exits successfully.
 
-1. Every transformed `@fused` method or `"use singletrip"` function body,
-2. Generated line -> original TypeScript line mappings decoded via `decodeSourceMapLines`,
-3. Exact `file:line` `UnfusableBarrierError` diagnostics if a method violates `1-RTT` fusion rules.
+For contributors, `npm run test:architecture` checks that all nine package exports and their declaration paths match the source aliases in `tsconfig.json`. Vitest uses those aliases so tests can run before a build. `npm run test:package` installs the tarball in a separate consumer and checks both successful inspection and a rejected call using the installed compiler.
 
 ---
 

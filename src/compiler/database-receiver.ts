@@ -1,40 +1,79 @@
 import ts from "typescript";
 import { localBindings } from "./local-bindings.ts";
+import { receiverTypes, sessionFactories } from "./query-contracts.ts";
+import { resolveExport, resolveNamedImport } from "./relative-declarations.ts";
 import type { DatabaseReceiver } from "./types/database-receiver.ts";
 
-// Only the imported declaration establishes the contract. A local interface,
-// unrelated alias or similarly named variable is not evidence of interception.
-const contracts = new Map<string, DatabaseReceiver>([
-  ["singletrip/pg:PgSingleTripSession", "pg-session"],
-  ["singletrip/pg:SingleTripPgClient", "pg"],
-  ["singletrip/drizzle:DrizzlePgSession", "drizzle-session"],
-  ["kysely:Kysely", "kysely"],
-]);
-const factories = new Map<string, DatabaseReceiver>([
-  ["singletrip/pg:createPgSession", "pg-session"],
-  ["singletrip/drizzle:createDrizzlePgSession", "drizzle-session"],
-  ["singletrip/drizzle:withDrizzle", "drizzle-session"],
+const clients = new Map<DatabaseReceiver, DatabaseReceiver>([
+  ["sqlSession", "client"],
+  ["clientSession", "client"],
+  ["relationalSession", "relational"],
+  ["poolSession", "pool"],
+  ["builderSession", "builder"],
+  ["boundRelationalSession", "relationalClient"],
 ]);
 
-function fromImport(
-  binding: ts.ImportSpecifier,
-  entries: ReadonlyMap<string, DatabaseReceiver>,
-) {
-  const source = binding.parent.parent.parent.moduleSpecifier;
-  const name = binding.propertyName ?? binding.name;
-  return ts.isStringLiteral(source)
-    ? entries.get(source.text + ":" + name.text)
-    : undefined;
+export function isSession(receiver: DatabaseReceiver | null): boolean {
+  return receiver !== null && (receiver === "session" || clients.has(receiver));
 }
 
-function databaseOf(session: DatabaseReceiver | undefined): DatabaseReceiver | undefined {
-  if (session === "pg-session") {
-    return "pg";
+function property(
+  receiver: DatabaseReceiver | undefined,
+  key: string,
+): DatabaseReceiver | undefined {
+  if (!receiver) {
+    return undefined;
   }
-  if (session === "drizzle-session") {
-    return "drizzle";
+  if (key === "db") {
+    return clients.get(receiver);
+  }
+  if (key === "session" && receiver === "managedSql") {
+    return "sqlSession";
+  }
+  if (key === "session" && receiver === "managedRelational") {
+    return "relationalSession";
   }
   return undefined;
+}
+
+function importedType(
+  origin: string | ts.Declaration | undefined,
+  args: readonly ts.TypeNode[] | undefined,
+  seen: Set<ts.Node>,
+): DatabaseReceiver | undefined {
+  if (!origin) {
+    return undefined;
+  }
+  if (typeof origin !== "string") {
+    return ts.isTypeAliasDeclaration(origin) ? fromType(origin.type, seen) : undefined;
+  }
+  const kind = receiverTypes.get(origin);
+  if (kind !== "session" && kind !== "managed") {
+    return kind;
+  }
+  const inner = args?.[0] && fromType(args[0], seen);
+  if (kind === "managed") {
+    if (inner === "sqlSession") {
+      return "managedSql";
+    }
+    if (inner === "relationalSession") {
+      return "managedRelational";
+    }
+    return undefined;
+  }
+  if (inner === "client") {
+    return "clientSession";
+  }
+  if (inner === "pool") {
+    return "poolSession";
+  }
+  if (inner === "builder") {
+    return "builderSession";
+  }
+  if (inner === "relationalClient") {
+    return "boundRelationalSession";
+  }
+  return "session";
 }
 
 function singleDeclaration(node: ts.Node) {
@@ -54,8 +93,8 @@ function fromType(type: ts.TypeNode, seen: Set<ts.Node>): DatabaseReceiver | und
   }
   if (ts.isIndexedAccessTypeNode(type) && ts.isLiteralTypeNode(type.indexType)) {
     const key = type.indexType.literal;
-    if (ts.isStringLiteral(key) && key.text === "db") {
-      return databaseOf(fromType(type.objectType, seen));
+    if (ts.isStringLiteral(key)) {
+      return property(fromType(type.objectType, seen), key.text);
     }
   }
   if (
@@ -66,14 +105,23 @@ function fromType(type: ts.TypeNode, seen: Set<ts.Node>): DatabaseReceiver | und
     ts.isLiteralTypeNode(type.argument) &&
     ts.isStringLiteral(type.argument.literal)
   ) {
-    return contracts.get(type.argument.literal.text + ":" + type.qualifier.text);
+    return importedType(
+      resolveExport(
+        type.getSourceFile(),
+        type.argument.literal.text,
+        type.qualifier.text,
+        seen,
+      ),
+      type.typeArguments,
+      seen,
+    );
   }
   if (!ts.isTypeReferenceNode(type) || !ts.isIdentifier(type.typeName)) {
     return undefined;
   }
   const decl = singleDeclaration(type.typeName);
   if (decl && ts.isImportSpecifier(decl)) {
-    return fromImport(decl, contracts);
+    return importedType(resolveNamedImport(decl, seen), type.typeArguments, seen);
   }
   if (decl && ts.isTypeAliasDeclaration(decl)) {
     return fromType(decl.type, seen);
@@ -117,10 +165,9 @@ function fromBinding(
     const container = decl.parent.parent;
     if (
       ts.isIdentifier(key) &&
-      key.text === "db" &&
       (ts.isParameter(container) || ts.isVariableDeclaration(container))
     ) {
-      return databaseOf(fromBinding(container, seen));
+      return property(fromBinding(container, seen), key.text);
     }
   }
   return undefined;
@@ -147,16 +194,22 @@ function resolveReceiver(
   if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
     const fn = singleDeclaration(node.expression);
     if (fn && ts.isImportSpecifier(fn) && !ts.isTypeOnlyImportDeclaration(fn)) {
-      return fromImport(fn, factories);
+      const origin = resolveNamedImport(fn, seen);
+      const kind = typeof origin === "string" ? sessionFactories.get(origin) : undefined;
+      if (kind === "wrapRelational") {
+        const first = node.arguments[0];
+        return first && resolveReceiver(first, seen) === "managedSql"
+          ? "managedRelational"
+          : "relationalSession";
+      }
+      return kind;
     }
   }
   if (ts.isPropertyAccessExpression(node)) {
     if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
       return fromBinding(singleDeclaration(node.name), seen);
     }
-    if (node.name.text === "db") {
-      return databaseOf(resolveReceiver(node.expression, seen));
-    }
+    return property(resolveReceiver(node.expression, seen), node.name.text);
   }
   return undefined;
 }

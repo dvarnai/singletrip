@@ -110,6 +110,24 @@ function hasWriteBeforeNextBarrier(
   return false;
 }
 
+export function hasNestedExit(statement: ts.Statement): boolean {
+  function visit(node: ts.Node): boolean {
+    if (ts.isFunctionLike(node)) {
+      return false;
+    }
+    return (
+      ts.isReturnStatement(node) ||
+      ts.isThrowStatement(node) ||
+      !!ts.forEachChild(node, visit)
+    );
+  }
+  return (
+    !ts.isReturnStatement(statement) &&
+    !ts.isThrowStatement(statement) &&
+    visit(statement)
+  );
+}
+
 function validateGuardBeforeWrite(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
@@ -122,6 +140,12 @@ function validateGuardBeforeWrite(
     stmt.elseStatement ||
     !statementUnconditionallyAborts(stmt.thenStatement)
   ) {
+    if (hasNestedExit(stmt)) {
+      throw new UnfusableBarrierError(
+        loc,
+        "Use a top-level if with a direct return or throw for a guard before a mutation.",
+      );
+    }
     return "ok";
   }
   const lowered = tryLowerGuardExpression(

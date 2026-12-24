@@ -1,4 +1,5 @@
 import pg from "pg";
+import { setColumn } from "../../core/set-column.ts";
 import type { PgQueryConfig } from "./types/pg-query-config.ts";
 
 // Keep wire values undecoded until after alias remapping and PK demultiplexing.
@@ -25,21 +26,6 @@ export const pgTextTypes = {
 const defaultParser = pg.types.getTypeParser as NonNullable<
   PgQueryConfig["types"]
 >["getTypeParser"];
-
-// Preserve SQL aliases as own properties, even if they name the legacy
-// prototype setter. Hot-path columns need no entry tuples or descriptors.
-function setColumn(row: Record<string, unknown>, key: string, value: unknown): void {
-  if (key === "__proto__") {
-    Object.defineProperty(row, key, {
-      value,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  } else {
-    row[key] = value;
-  }
-}
 
 export function decodePgFields(
   rows: readonly unknown[],
@@ -78,22 +64,26 @@ export function decodePgFields(
 // record_send header is int32 count, then (uint32 OID, int32 -1) per column.
 // No user value is converted to binary. The materialized read executes once.
 export function pgTextProjection(
-  sql: string,
+  input: string | { readonly quotedCte: string },
   format: "json" | "records" = "json",
 ): string {
-  const prefix = `(WITH "_st_rows" AS MATERIALIZED (${sql})
+  // A bound CTE already owns the result. Reuse it for all three subqueries.
+  const source = typeof input === "string" ? '"_st_rows"' : input.quotedCte;
+  const withClause =
+    typeof input === "string" ? `WITH ${source} AS MATERIALIZED (${input})` : "";
+  const prefix = `(${withClause}
     SELECT json_build_object(
-      'names', (SELECT ARRAY(SELECT json_object_keys(row_to_json(q.*))) FROM "_st_rows" q LIMIT 1),
+      'names', (SELECT ARRAY(SELECT json_object_keys(row_to_json(q.*))) FROM ${source} q LIMIT 1),
       'types', (SELECT encode(record_send(ROW(m.*)), 'hex')
-        FROM (VALUES (0)) seed LEFT JOIN "_st_rows" m ON false)`;
+        FROM (VALUES (0)) seed LEFT JOIN ${source} m ON false)`;
   // A read cell can carry native record text directly. JSON escapes newlines
   // in the field names so only the first newline separates metadata from rows.
-  // The mutation and fused plans still need JSON cells for their CASE branches.
+  // Guarded reads retain JSON so a failed gate can return an empty array.
   if (format === "records") {
     return `${prefix})::text || chr(10) || coalesce(string_agg(ROW(r.*)::text, ''), '')
-      FROM "_st_rows" r)`;
+      FROM ${source} r)`;
   }
-  return `${prefix}, 'rows', ARRAY(SELECT ROW(r.*)::text FROM "_st_rows" r)))`;
+  return `${prefix}, 'rows', ARRAY(SELECT ROW(r.*)::text FROM ${source} r)))`;
 }
 
 function readOids(header: string, count: number): number[] {

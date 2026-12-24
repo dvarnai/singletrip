@@ -19,17 +19,61 @@ const REQUIRED_DOC_FILES = [
   "docs/client-side-ids.md",
   "docs/cloudflare-hyperdrive.md",
 ];
-const PUBLIC_ENTRYPOINTS = [
-  "src/index.ts",
-  "src/connectors/pg/index.ts",
-  "src/orm/drizzle/index.ts",
-  "src/platforms/cloudflare/index.ts",
-  "src/http/hono/index.ts",
-  "src/http/itty/index.ts",
-  "src/http/express/index.ts",
-  "src/compiler/index.ts",
-  "src/compiler/register.ts",
-];
+const PUBLIC_ENTRYPOINTS = {
+  ".": "src/index.ts",
+  "./pg": "src/connectors/pg/index.ts",
+  "./drizzle": "src/orm/drizzle/index.ts",
+  "./cloudflare": "src/platforms/cloudflare/index.ts",
+  "./hono": "src/http/hono/index.ts",
+  "./itty": "src/http/itty/index.ts",
+  "./express": "src/http/express/index.ts",
+  "./compiler": "src/compiler/index.ts",
+  "./register": "src/compiler/register.ts",
+};
+
+async function checkEntrypoints(root) {
+  const manifest = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+  const config = JSON.parse(await readFile(path.join(root, "tsconfig.json"), "utf8"));
+  const paths = config.compilerOptions.paths ?? {};
+  const findings = [];
+  const report = (file, message) =>
+    findings.push({ file, line: 1, rule: "entrypoint-path", message });
+  const specifiers = new Set();
+  for (const [key, source] of Object.entries(PUBLIC_ENTRYPOINTS)) {
+    const name = key.replace(/^\./u, manifest.name);
+    specifiers.add(name);
+    const base = source.replace(/^src\//u, "./dist/").replace(/\.ts$/u, "");
+    const target = manifest.exports?.[key];
+    if (target?.import !== base + ".js" || target?.types !== base + ".d.ts") {
+      report(
+        "package.json",
+        `Export ${key} must publish the JS and types for ${source}.`,
+      );
+    }
+    // A previous build can hide missing source paths by satisfying self-imports from dist.
+    const aliases = paths[name];
+    if (aliases?.length !== 1 || aliases[0] !== "./" + source) {
+      report("tsconfig.json", `Map ${name} directly to ./${source} for clean checkouts.`);
+    }
+  }
+  for (const key of Object.keys(manifest.exports ?? {})) {
+    if (!Object.hasOwn(PUBLIC_ENTRYPOINTS, key)) {
+      report(
+        "package.json",
+        `Include export ${key} in PUBLIC_ENTRYPOINTS and its documentation checks.`,
+      );
+    }
+  }
+  for (const name of Object.keys(paths)) {
+    if (
+      (name === manifest.name || name.startsWith(manifest.name + "/")) &&
+      !specifiers.has(name)
+    ) {
+      report("tsconfig.json", `Path ${name} has no matching public export.`);
+    }
+  }
+  return findings;
+}
 
 function isTypeOwner(file) {
   return /\/(?:types|interfaces)\//u.test(file);
@@ -456,7 +500,7 @@ async function checkDocumentation(root) {
   }
 
   const combinedDocs = [...docContents.values()].join("\n");
-  for (const entrypoint of PUBLIC_ENTRYPOINTS) {
+  for (const entrypoint of Object.values(PUBLIC_ENTRYPOINTS)) {
     const sourceText = await readFile(path.join(root, entrypoint), "utf8");
     for (const exported of extractRuntimeExports(entrypoint, sourceText)) {
       const wordRegex = new RegExp(`\\b${exported.name}\\b`, "u");
@@ -519,7 +563,7 @@ export async function checkArchitecture(root) {
   for (const file of files) {
     visit(file, []);
   }
-  findings.push(...(await checkDocumentation(root)));
+  findings.push(...(await checkEntrypoints(root)), ...(await checkDocumentation(root)));
   return findings;
 }
 

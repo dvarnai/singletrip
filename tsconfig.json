@@ -7,7 +7,13 @@
     "paths": {
       "singletrip": ["./src/index.ts"],
       "singletrip/pg": ["./src/connectors/pg/index.ts"],
-      "singletrip/drizzle": ["./src/orm/drizzle/index.ts"]
+      "singletrip/drizzle": ["./src/orm/drizzle/index.ts"],
+      "singletrip/cloudflare": ["./src/platforms/cloudflare/index.ts"],
+      "singletrip/hono": ["./src/http/hono/index.ts"],
+      "singletrip/itty": ["./src/http/itty/index.ts"],
+      "singletrip/express": ["./src/http/express/index.ts"],
+      "singletrip/compiler": ["./src/compiler/index.ts"],
+      "singletrip/register": ["./src/compiler/register.ts"]
     },
     "strict": true,
     "esModuleInterop": true,

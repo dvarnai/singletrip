@@ -100,7 +100,6 @@ function buildSingleStageBodyPatch(options: {
 }): { readonly patch: TextEditPatch; readonly needsRuntimeImport: boolean } {
   const lowered = lowerStageStatements({
     statements: options.single.statements,
-    hasWrites: options.single.hasWrites,
     sourceFile: options.sourceFile,
     fullCode: options.fullCode,
     isTsFile: options.isTsFile,
@@ -113,6 +112,7 @@ function buildSingleStageBodyPatch(options: {
     `    targetName: ${JSON.stringify(options.targetName)},`,
     `    sourceLocation: ${JSON.stringify(options.sourceLocation)},`,
     `    hasWrites: ${String(options.single.hasWrites)},`,
+    ...(lowered.hasReplayOnlyGuard ? ["    hasReplayOnlyGuard: true,"] : []),
     "    execute: async (_this, _args, __st) => {",
   ];
   const footerLines = ["    },", "  });", "}"];

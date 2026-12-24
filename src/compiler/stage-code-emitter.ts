@@ -3,7 +3,9 @@ import {
   classifyStatementAwaitKind,
   collectStatementBoundDbVars,
   statementUnconditionallyAborts,
+  hasNestedExit,
 } from "./cfg-stage-partitioner.ts";
+import { databaseReceiver } from "./database-receiver.ts";
 import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
 import { isCurrentDate, isMemoizedCall } from "./replay-bindings.ts";
 import type { SourceMappedChunk } from "./types/source-mapped-chunk.ts";
@@ -39,6 +41,19 @@ function rewriteMemoizedCallsInRange(
         ts.isArrowFunction(node))
     ) {
       return;
+    }
+    // Structural client interfaces can also describe an ordinary driver. Check
+    // the actual facade before even constructing its query during capture.
+    if (ts.isPropertyAccessExpression(node)) {
+      const kind = databaseReceiver(node.expression);
+      if (kind === "pool" || kind === "relationalClient") {
+        patches.push({
+          start: node.expression.getStart(sourceFile) - baseStart,
+          end: node.expression.getEnd() - baseStart,
+          replacement: "__st.requireBound(" + node.expression.getText(sourceFile) + ")",
+        });
+        return;
+      }
     }
     if (ts.isCallExpression(node)) {
       if (isMemoizedCall(node)) {
@@ -209,13 +224,13 @@ export function pushMappedStmtLines(
 
 export function lowerStageStatements(options: {
   readonly statements: readonly ts.Statement[];
-  readonly hasWrites: boolean;
   readonly sourceFile: ts.SourceFile;
   readonly fullCode: string;
   readonly isTsFile: boolean;
   readonly wrapEarlyReturnForMultiStage: boolean;
   readonly initialDbVars?: ReadonlySet<string>;
-}): SourceMappedChunk {
+}): SourceMappedChunk & { readonly hasReplayOnlyGuard: boolean } {
+  let hasReplayOnlyGuard = false;
   const activeDbVars = new Set<string>(options.initialDbVars ?? []);
   const memoCounterRef = { count: 0 };
   const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
@@ -249,6 +264,7 @@ export function lowerStageStatements(options: {
         true,
         "__stGuard",
       );
+      hasReplayOnlyGuard ||= lowered === null;
       const condText = stmt.expression.getText(options.sourceFile);
       const thenText = formatAbortBranchForStage(
         stmt.thenStatement,
@@ -288,6 +304,7 @@ export function lowerStageStatements(options: {
       continue;
     }
 
+    hasReplayOnlyGuard ||= hasNestedExit(stmt);
     collectStatementBoundDbVars(stmt, options.sourceFile, activeDbVars);
     const rewritten = rewriteMemoizedCallsInRange(
       stmt,
@@ -302,5 +319,5 @@ export function lowerStageStatements(options: {
     }
   }
 
-  return { code: codeLines.join("\n"), lineMappings };
+  return { code: codeLines.join("\n"), lineMappings, hasReplayOnlyGuard };
 }

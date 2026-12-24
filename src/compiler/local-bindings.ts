@@ -1,7 +1,7 @@
 import ts from "typescript";
 
-// Resolve lexical bindings once per transformed file. Never load a tsconfig,
-// libraries or the application's dependencies during a bundler transform.
+// Bind each source in isolation. Only relative-declarations.ts follows a
+// requested import, without loading a tsconfig, libraries or runtime modules.
 const bindings = new WeakMap<ts.SourceFile, ts.TypeChecker>();
 
 export function localBindings(source: ts.SourceFile): ts.TypeChecker {
@@ -38,7 +38,7 @@ export function declaration(id: ts.Identifier): ts.Declaration | undefined {
     id.text,
     id,
     ts.SymbolFlags.Value,
-    true,
+    false,
   )?.declarations?.[0];
 }
 

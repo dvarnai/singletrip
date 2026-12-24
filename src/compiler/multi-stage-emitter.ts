@@ -47,6 +47,7 @@ function emitStageHeaderLines(options: {
   readonly targetName: string;
   readonly sourceLocation: string;
   readonly hasWrites: boolean;
+  readonly hasReplayOnlyGuard: boolean;
 }): readonly string[] {
   const prefix = options.isLastPartition
     ? `return await __stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {`
@@ -62,6 +63,7 @@ function emitStageHeaderLines(options: {
         ]
       : []),
     `  hasWrites: ${String(options.hasWrites)},`,
+    ...(options.hasReplayOnlyGuard ? ["  hasReplayOnlyGuard: true,"] : []),
     "  execute: async (_this, _args, __st) => {",
   ];
 }
@@ -129,7 +131,6 @@ export function emitMultiStageBody(options: {
 
     const lowered = lowerStageStatements({
       statements: part.statements,
-      hasWrites: part.hasWrites,
       sourceFile: options.sourceFile,
       fullCode: options.fullCode,
       isTsFile: options.isTsFile,
@@ -148,6 +149,7 @@ export function emitMultiStageBody(options: {
       targetName: options.targetName,
       sourceLocation: options.sourceLocation,
       hasWrites: part.hasWrites,
+      hasReplayOnlyGuard: lowered.hasReplayOnlyGuard,
     })) {
       pushSynthetic(hdr, stageStartOrig);
     }

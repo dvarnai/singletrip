@@ -1,45 +1,16 @@
 import ts from "typescript";
-import { databaseReceiver } from "./database-receiver.ts";
+import { classifySqlIntent } from "../core/sql-intent.ts";
+import { isAuditedLookup } from "./replay-classes.ts";
+import { isWriteHelper } from "./replay-annotations.ts";
+import { unwrapExpression } from "./unwrap-expression.ts";
+import { databaseReceiver, isSession } from "./database-receiver.ts";
+import { queryBuilders } from "./query-contracts.ts";
+export { unwrapExpression } from "./unwrap-expression.ts";
 
-const BUILDERS = new Set([
-  "select",
-  "selectAll",
-  "from",
-  "where",
-  "having",
-  "groupBy",
-  "orderBy",
-  "limit",
-  "offset",
-  "innerJoin",
-  "leftJoin",
-  "rightJoin",
-  "fullJoin",
-  "as",
-  "values",
-  "set",
-  "returning",
-  "returningAll",
-  "onConflict",
-  "onConflictDoNothing",
-  "onConflictDoUpdate",
-  "execute",
-  "executeTakeFirst",
-  "executeTakeFirstOrThrow",
-  "$dynamic",
-]);
+const BUILDERS = new Set(queryBuilders.chains);
 
-export function unwrapExpression(expr: ts.Expression): ts.Expression {
-  while (
-    ts.isParenthesizedExpression(expr) ||
-    ts.isAsExpression(expr) ||
-    ts.isNonNullExpression(expr) ||
-    ts.isTypeAssertionExpression(expr) ||
-    ts.isSatisfiesExpression(expr)
-  ) {
-    expr = expr.expression;
-  }
-  return expr;
+function isRelational(kind: string | null) {
+  return kind === "relational" || kind === "relationalClient";
 }
 
 function queryKind(arg: ts.Expression | undefined): "read" | "write" {
@@ -55,15 +26,19 @@ function queryKind(arg: ts.Expression | undefined): "read" | "write" {
     );
   }
   const value = arg && ts.isTaggedTemplateExpression(arg) ? arg.template : arg;
+  // A tagged SQL template binds values. Plain template substitutions can
+  // replace arbitrary SQL, so only classify complete static text there.
   const text =
-    value && ts.isTemplateExpression(value)
-      ? value.head.text
-      : value && ts.isStringLiteralLike(value)
-        ? value.text
+    value && ts.isStringLiteralLike(value)
+      ? value.text
+      : arg &&
+          ts.isTaggedTemplateExpression(arg) &&
+          value &&
+          ts.isTemplateExpression(value)
+        ? value.head.text +
+          value.templateSpans.map((span) => " $1 " + span.literal.text).join("")
         : "";
-  // Only a statically visible SELECT can safely relax the read-after-write rule.
-  // This includes treating dynamic SQL and leading comments conservatively.
-  return /^\s*select\b/iu.test(text) ? "read" : "write";
+  return classifySqlIntent(text) === "read" ? "read" : "write";
 }
 
 function isTableQuery(receiver: ts.Expression): boolean {
@@ -74,7 +49,7 @@ function isTableQuery(receiver: ts.Expression): boolean {
   return (
     ts.isPropertyAccessExpression(query) &&
     query.name.text === "query" &&
-    databaseReceiver(query.expression) === "drizzle"
+    isRelational(databaseReceiver(query.expression))
   );
 }
 
@@ -88,45 +63,44 @@ export function databaseOperation(node: ts.CallExpression): "read" | "write" | n
   if (ts.isCallExpression(owner)) {
     return BUILDERS.has(name) ? databaseOperation(owner) : null;
   }
+  if (isAuditedLookup(node)) {
+    return "read";
+  }
   const receiver = databaseReceiver(target.expression);
-  if (name === "query" && receiver === "pg") {
+  if (name === "mutate" && isSession(receiver)) {
+    return "write";
+  }
+  if (name === "query" && (receiver === "client" || receiver === "pool")) {
     return queryKind(node.arguments[0]);
   }
-  if (receiver === "drizzle") {
-    if (name === "select" || name === "selectDistinct") {
-      return "read";
-    }
-    if (name === "insert" || name === "update" || name === "delete") {
-      return "write";
-    }
+  const profile =
+    receiver === "builder"
+      ? queryBuilders.builder
+      : isRelational(receiver)
+        ? queryBuilders.relational
+        : undefined;
+  if (profile?.reads.includes(name)) {
+    return "read";
   }
-  if (receiver === "kysely") {
-    if (name === "selectFrom") {
-      return "read";
-    }
-    if (name === "insertInto" || name === "updateTable" || name === "deleteFrom") {
-      return "write";
-    }
+  if (profile?.writes.includes(name)) {
+    return "write";
   }
-  if ((name === "findFirst" || name === "findMany") && isTableQuery(owner)) {
+  if (queryBuilders.relational.tableReads.includes(name) && isTableQuery(owner)) {
     return "read";
   }
   return null;
 }
 
-export function isKyselyUpdate(call: ts.CallExpression): boolean {
+export function isBuilderChain(call: ts.CallExpression): boolean {
   let receiver: ts.Expression = call;
   while (ts.isCallExpression(receiver)) {
     const target = receiver.expression;
     if (!ts.isPropertyAccessExpression(target)) {
       return false;
     }
-    if (target.name.text === "updateTable") {
-      return databaseReceiver(target.expression) === "kysely";
-    }
     receiver = unwrapExpression(target.expression);
   }
-  return false;
+  return databaseReceiver(receiver) === "builder";
 }
 
 export function expressionOperation(expression: ts.Expression): "read" | "write" | null {
@@ -142,7 +116,7 @@ export function expressionOperation(expression: ts.Expression): "read" | "write"
       list.elements.some((item) => expressionOperation(item) === "write");
     return writes ? "write" : "read";
   }
-  return databaseOperation(root);
+  return databaseOperation(root) ?? (isWriteHelper(root) ? "write" : null);
 }
 
 export function isPromiseAll(node: ts.CallExpression): boolean {

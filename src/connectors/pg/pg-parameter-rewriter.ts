@@ -1,3 +1,4 @@
+import { stripSqlCommentsAndLiterals } from "../../core/sql-token.ts";
 import { scanQuotedOrCommentToken } from "./pg-sql-scanner.ts";
 
 export function stripTrailingSemicolon(sqlText: string): string {
@@ -8,23 +9,7 @@ export function stripTrailingSemicolon(sqlText: string): string {
 }
 
 export function stripPgCommentsAndLiterals(sqlText: string): string {
-  const chunks: string[] = [];
-  let index = 0;
-  while (index < sqlText.length) {
-    const token = scanQuotedOrCommentToken(sqlText, index, "inline");
-    if (!token) {
-      chunks.push(sqlText[index] ?? "");
-      index += 1;
-      continue;
-    }
-    if (token.kind === "ident") {
-      chunks.push(sqlText.slice(index, token.end));
-    } else {
-      chunks.push(token.kind === "string" ? " '' " : " ");
-    }
-    index = token.end;
-  }
-  return chunks.join("");
+  return stripSqlCommentsAndLiterals(sqlText);
 }
 
 export function offsetPgParameters(sqlText: string, offset: number): string {

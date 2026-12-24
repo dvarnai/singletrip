@@ -1,3 +1,4 @@
+import { SingleTripPgClient } from "singletrip/pg";
 import { describe, expect, it, vi } from "vitest";
 import { transformSingleTripFused } from "../../src/compiler/index.ts";
 import {
@@ -9,6 +10,9 @@ import {
 import type { UnifiedFusePlanSpec } from "../../src/index.ts";
 
 function request() {
+  const mutate = vi.fn(() =>
+    Promise.resolve({ ok: true, failedGuards: [], stepRows: {} }),
+  );
   const dispatch = vi.fn((plan: UnifiedFusePlanSpec) =>
     Promise.resolve({
       ok: true,
@@ -20,21 +24,20 @@ function request() {
     dialectName: "test",
     capabilities: {
       supportsReadFusion: true,
-      supportsAtomicMutationPlan: false,
-      supportsReturning: false,
+      supportsAtomicMutationPlan: true,
+      supportsReturning: true,
       supportsUnifiedFusePlan: true,
     },
     executeUnifiedPlan: dispatch,
     executeReadBatch() {
       throw new Error("Expected a compiled read");
     },
-    executeMutationPlan() {
-      throw new Error("Unexpected mutation");
-    },
+    executeMutationPlan: mutate,
   });
   const effect = vi.fn(() => Promise.resolve("sent"));
   const service = new Workflow(coordinator, effect);
-  return { coordinator, dispatch, effect, service };
+  const client = new SingleTripPgClient(coordinator);
+  return { coordinator, dispatch, effect, service, client, mutate };
 }
 
 function read(coordinator: SingleTripCoordinator) {
@@ -134,6 +137,119 @@ function gate() {
   });
   return { release, pending };
 }
+
+async function compiledWrite(client: SingleTripPgClient) {
+  "use singletrip";
+  return client.query("UPDATE counter SET value = value + 1 RETURNING value");
+}
+
+async function composedWrite(
+  coordinator: SingleTripCoordinator,
+  invoke: () => Promise<unknown>,
+) {
+  "use singletrip";
+  await /* @singletrip-replayable */ read(coordinator);
+  return await /* @singletrip-replayable write */ invoke();
+}
+
+describe("A compiled stage binds to one coordinator", () => {
+  for (const [phase, outer, trips] of [
+    ["capture", duringCapture, 0],
+    ["replay", duringReplay, 1],
+  ] as const) {
+    it(`does not let a helper submit a second plan during ${phase}`, async () => {
+      const { coordinator, dispatch } = request();
+      const invoke = () =>
+        coordinator.executeUnifiedFusePlan({
+          steps: [
+            {
+              kind: "write",
+              id: "w",
+              label: "inc",
+              payload: { sql: "UPDATE counter SET value=value+1", params: [] },
+              hasReturning: false,
+              resultMode: "object",
+              decodeRows: (rows) => rows,
+            },
+          ],
+          sequence: [{ type: "step", id: "w" }],
+          guards: [],
+        });
+      await expect(outer(coordinator, invoke)).rejects.toBeInstanceOf(
+        UnfusableBarrierError,
+      );
+      expect(dispatch).toHaveBeenCalledTimes(trips);
+      expect(coordinator.metrics().roundTripsUsed).toBe(trips);
+    });
+
+    it.each(["raw write", "compiled write", "read", "unified plan"])(
+      `blocks a second coordinator's %s during ${phase}`,
+      async (kind) => {
+        const first = request();
+        const other = request();
+        const invoke = () => {
+          if (kind === "raw write") {
+            return other.client.query("UPDATE counter SET value = 2 RETURNING value");
+          }
+          if (kind === "compiled write") {
+            return compiledWrite(other.client);
+          }
+          if (kind === "read") {
+            return read(other.coordinator);
+          }
+          return other.coordinator.executeUnifiedFusePlan({
+            steps: [],
+            guards: [],
+            sequence: [],
+          });
+        };
+        await expect(outer(first.coordinator, invoke)).rejects.toBeInstanceOf(
+          UnfusableBarrierError,
+        );
+        expect(first.dispatch).toHaveBeenCalledTimes(trips);
+        expect(other.dispatch).not.toHaveBeenCalled();
+        expect(other.mutate).not.toHaveBeenCalled();
+        expect(other.coordinator.metrics().roundTripsUsed).toBe(0);
+        expect(other.coordinator.isInsideFusePlan).toBe(false);
+        expect(first.coordinator.isInsideFusePlan).toBe(false);
+      },
+    );
+  }
+
+  it("does not join another request's in-flight plan", async () => {
+    const first = request();
+    const other = request();
+    const pause = gate();
+    const active = executeCompiledFusePlan(undefined, [other.coordinator], {
+      targetName: "unrelated",
+      hasWrites: true,
+      execute: () => pause.pending,
+    });
+    try {
+      await expect(
+        duringCapture(first.coordinator, () => compiledWrite(other.client)),
+      ).rejects.toBeInstanceOf(UnfusableBarrierError);
+      expect(other.coordinator.isInsideFusePlan).toBe(true);
+    } finally {
+      pause.release();
+      await active;
+    }
+    expect(first.dispatch).not.toHaveBeenCalled();
+    expect(other.dispatch).not.toHaveBeenCalled();
+    expect(other.mutate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a compiled helper on its caller's coordinator in one trip", async () => {
+    const { coordinator, client, dispatch, mutate } = request();
+    await composedWrite(coordinator, () => compiledWrite(client));
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0].steps.map((step) => step.kind)).toEqual([
+      "read",
+      "write",
+    ]);
+    expect(mutate).not.toHaveBeenCalled();
+  });
+});
 
 describe("Compiled barriers must run outside any active plan", () => {
   it("carries a barrier's changes to mutable bindings into the next stage", async () => {

@@ -109,7 +109,7 @@ export function compilePgReadEnvelope(
     const typed = item.driverOptions?.types === pgTextTypes;
     if (sharedCteName) {
       const proj = typed
-        ? pgTextProjection(`SELECT * FROM "${sharedCteName}"`, "records")
+        ? pgTextProjection({ quotedCte: `"${sharedCteName}"` }, "records")
         : buildCteRefReadProjection(sharedCteName, index, item.resultMode);
       return `${proj} AS "r${String(index)}"`;
     }
@@ -160,7 +160,7 @@ function buildStepOutputProjection(
     return `'[]'::json AS "s${String(index)}"`;
   }
   if (step.driverOptions?.types === pgTextTypes) {
-    return `${pgTextProjection(`SELECT * FROM "${cteName}"`)} AS "s${String(index)}"`;
+    return `${pgTextProjection({ quotedCte: `"${cteName}"` })} AS "s${String(index)}"`;
   }
   const rowAlias = `_st_r${String(index)}`;
   if (step.columnCastModes.length > 0) {

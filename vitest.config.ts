@@ -1,16 +1,23 @@
 import path from "node:path";
 import { defineConfig } from "vitest/config";
 import { singleTripVitePlugin } from "./src/compiler/index.ts";
+import config from "./tsconfig.json" with { type: "json" };
 
-const runtimeEntry = path
-  .resolve(import.meta.dirname, "src/index.ts")
-  .replaceAll("\\", "/");
+// Resolve package self-imports from source even when a previous dist/ exists.
+const aliases = Object.entries(config.compilerOptions.paths).map(([name, [source]]) => {
+  if (!source) {
+    throw new Error(`Missing source alias for ${name}`);
+  }
+  return {
+    find: new RegExp(`^${name}$`, "u"),
+    replacement: path.resolve(import.meta.dirname, source).replaceAll("\\", "/"),
+  };
+});
 
 export default defineConfig({
-  resolve: { alias: [{ find: /^singletrip$/u, replacement: runtimeEntry }] },
+  resolve: { alias: aliases },
   plugins: [
     singleTripVitePlugin({
-      runtimeImportSpecifier: runtimeEntry,
       exclude: /(?:^|[/\\])(?:node_modules|untransformed-[^/\\]+)(?:[/\\]|$)/u,
     }),
   ],

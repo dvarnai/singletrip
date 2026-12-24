@@ -15,7 +15,9 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "docs"
+    "docs",
+    "compiler-contracts.json",
+    ".agents/skills/singletrip-debug"
   ],
   "exports": {
     ".": {

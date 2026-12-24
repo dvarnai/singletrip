@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   cpSync,
@@ -11,7 +12,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
 const consumer = mkdtempSync(join(tmpdir(), "singletrip-consumer-"));
@@ -40,7 +40,9 @@ function installPackage() {
     }
     cpSync(join(root, location), join(consumer, location), { recursive: true });
   }
-  const dependencies = { singletrip: pathToFileURL(join(consumer, archive)).href };
+  // Keep the tarball relative to package.json. An absolute file URL can leave
+  // escaped characters such as %23 in npm's path to the temporary directory.
+  const dependencies = { singletrip: `file:./${archive}` };
   writeFileSync(
     join(consumer, "package.json"),
     JSON.stringify({ private: true, type: "module", dependencies }),
@@ -65,6 +67,11 @@ function prepareExamples() {
   // bindings for examples that assume an existing database or schema.
   const modules = {
     quickstart: example("README.md", "export async function summary("),
+    allowance: [
+      'declare const session: import("singletrip/pg").PgSingleTripSession;',
+      "declare const id: string;",
+      example("docs/eliminating-waterfalls.md", "const [approved, unrelated]"),
+    ].join("\n"),
     auth: example("docs/auth-and-middleware.md", "export function guardFailureResponse("),
     projects: example("docs/client-side-ids.md", "export const projects ="),
     worker: [
@@ -116,6 +123,39 @@ function checkFusedExamples() {
   ]);
 }
 
+function checkPackedInspector() {
+  const installed = join(consumer, "node_modules", "singletrip");
+  const skill = join(installed, ".agents", "skills", "singletrip-debug");
+  assert.ok(existsSync(join(installed, "compiler-contracts.json")));
+  assert.match(readFileSync(join(skill, "SKILL.md"), "utf8"), /inspect-fused\.mjs/u);
+  assert.match(
+    readFileSync(join(skill, "references", "error-playbook.md"), "utf8"),
+    /UnfusableBarrierError/u,
+  );
+  const inspector = join(skill, "scripts", "inspect-fused.mjs");
+  const inspect = (statement) => {
+    const source = [
+      'import type { PgSingleTripSession } from "singletrip/pg";',
+      "export async function load(session: PgSingleTripSession) {",
+      '  "use singletrip";',
+      "  " + statement,
+      "}",
+    ].join("\n");
+    writeFileSync(join(consumer, "inspect.ts"), source);
+    return spawnSync(process.execPath, [inspector, "inspect.ts"], {
+      cwd: consumer,
+      encoding: "utf8",
+    });
+  };
+  const compiled = inspect('return session.db.query("SELECT 1");');
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.match(compiled.stdout, /__stExecFuse\(/u);
+  assert.match(compiled.stdout, /orig L4:\d+.*session\.db\.query/u);
+  const rejected = inspect("return sendReceipt();");
+  assert.equal(rejected.status, 2, rejected.stderr);
+  assert.match(rejected.stderr, /UnfusableBarrierError: .*inspect\.ts:4/u);
+}
+
 function checkConsumer() {
   prepareExamples();
   for (const file of [
@@ -139,13 +179,14 @@ function checkConsumer() {
   ];
   // Check application code before installing either optional peer. The compiler
   // executable runs from the checkout, outside the consumer's resolution paths.
-  run([...tsc, "application.mts", "routers.mts", "debit.mts"]);
+  run([...tsc, "application.mts", "routers.mts", "debit.mts", "allowance.mts"]);
   run(["application.mjs"]);
   run(["routers.mjs"]);
   for (const peer of ["typescript", "drizzle-orm"]) {
     const location = join("node_modules", peer);
     cpSync(join(root, location), join(consumer, location), { recursive: true });
   }
+  checkPackedInspector();
   checkFusedExamples();
   run([...tsc, "--noEmit", "entrypoints.mts"]);
   // Drizzle's declarations also reference unrelated optional database drivers.
@@ -158,7 +199,7 @@ try {
   installPackage();
   checkConsumer();
   console.log(
-    "Verified nine packed entrypoints, application contracts with six typed examples and six fusion examples.",
+    "Verified nine packed entrypoints, the debug inspector, application contracts, seven typed examples and six fusion examples.",
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

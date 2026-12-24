@@ -122,16 +122,15 @@ function rewriteStepSqlAndParams(
   return chunks.join("");
 }
 
-function buildCteJsonProjection(
-  cteName: string,
-  index: number,
-  step: FuseStepEntry,
-): string {
+function buildCteProjection(cteName: string, index: number, step: FuseStepEntry): string {
   if (!step.hasReturning) {
     return `'[]'::json`;
   }
   if (step.driverOptions?.types === pgTextTypes) {
-    return pgTextProjection(`SELECT * FROM ${quotePgIdent(cteName)}`);
+    return pgTextProjection(
+      { quotedCte: quotePgIdent(cteName) },
+      step.gateOnGuardId ? "json" : "records",
+    );
   }
   const rowAlias = `_st_row${String(index)}`;
   if (step.columnCastModes && step.columnCastModes.length > 0) {
@@ -294,7 +293,7 @@ export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPaylo
     : "'[]'::json";
 
   const stepSelects = optimizedSteps.map((step, index) => {
-    const baseProj = buildCteJsonProjection(step.id, index, step);
+    const baseProj = buildCteProjection(step.id, index, step);
     return step.kind === "read" && step.gateOnGuardId
       ? `CASE WHEN (SELECT "ok" FROM ${quotePgIdent(step.gateOnGuardId)}) THEN ${baseProj} ELSE '[]'::json END AS "s${String(index)}"`
       : `${baseProj} AS "s${String(index)}"`;

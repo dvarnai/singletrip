@@ -1,8 +1,10 @@
+import { setColumn } from "../../core/set-column.ts";
 import type { BatchOptimizerOptions } from "../../core/types/batch-optimizer-options.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
 import { quotePgIdent } from "./pg-fuse-guard-compiler.ts";
 import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
+import { pgTextTypes } from "./pg-text-rows.ts";
 import type { CoalescedPkBatchPlan } from "./types/coalesced-pk-batch-plan.ts";
 import type { SimplePgSelectColumn } from "./types/simple-pg-select-column.ts";
 
@@ -24,10 +26,13 @@ function resolveExplicitColumns(
 }
 
 function isScalarPkValue(val: unknown): val is string | number | bigint {
-  if (typeof val === "string" || typeof val === "bigint") {
-    return true;
+  if (typeof val === "string") {
+    // A text parameter may itself be a PostgreSQL array, including [lo:hi]={...}.
+    // ANY cannot bind an array of arrays. Preserve those inputs as scalar binds.
+    const first = val.trimStart().charAt(0);
+    return first !== "{" && first !== "[";
   }
-  return typeof val === "number" && Number.isFinite(val);
+  return typeof val === "bigint" || (typeof val === "number" && Number.isFinite(val));
 }
 
 function tryExtractSinglePkLookup(
@@ -43,7 +48,7 @@ function tryExtractSinglePkLookup(
     return null;
   }
   const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
-  if (ast?.conjuncts.length !== 1) {
+  if (ast?.conjuncts.length !== 1 || !Object.hasOwn(schemaMeta, ast.tableName)) {
     return null;
   }
   const tableMeta = schemaMeta[ast.tableName];
@@ -122,6 +127,55 @@ function collectEligiblePkGroups(
   return groupsByKey;
 }
 
+function mergedPkPayload(
+  tableName: string,
+  pkColumn: string,
+  columns: readonly string[],
+  values: readonly (string | number | bigint)[],
+) {
+  const projection = columns.map(quotePgIdent).join(", ");
+  const table = quotePgIdent(tableName);
+  const pk = quotePgIdent(pkColumn);
+  const lookup = `SELECT ${projection} FROM ${table} WHERE ${table}.${pk} =`;
+  if (values.length === 1) {
+    return { sql: `${lookup} $1`, params: [values[0]] };
+  }
+  // The lookup infers the array type and scans the table once. Joining the
+  // matches back to that typed array lets PostgreSQL apply the same equality
+  // to each input spelling. The last field is private to the demultiplexer.
+  return {
+    sql: `WITH "_st_pk_rows" AS MATERIALIZED (${lookup} ANY($1))
+SELECT r.*, k.position::text FROM "_st_pk_rows" r
+JOIN pg_catalog.unnest($1) WITH ORDINALITY AS k(value, position) ON r.${pk} = k.value`,
+    params: [values],
+  };
+}
+
+function indexPkRows(
+  rows: readonly unknown[],
+  keyCount: number,
+  columnCount: number,
+): ReadonlyMap<number, readonly unknown[]> {
+  const byPosition = new Map<number, readonly unknown[]>();
+  for (const raw of rows) {
+    if (!Array.isArray(raw)) {
+      throw new Error("Expected an array row from a primary key lookup.");
+    }
+    const row = raw as readonly unknown[];
+    const position = keyCount === 1 ? 1 : Number(row[columnCount]);
+    if (
+      !Number.isSafeInteger(position) ||
+      position < 1 ||
+      position > keyCount ||
+      byPosition.has(position)
+    ) {
+      throw new Error("Invalid position in a coalesced primary key result.");
+    }
+    byPosition.set(position, row);
+  }
+  return byPosition;
+}
+
 function buildTableGroupDemuxer(
   tableName: string,
   grp: {
@@ -134,7 +188,6 @@ function buildTableGroupDemuxer(
     }[];
   },
   reducedIndex: number,
-  absorbedIndices: Set<number>,
 ): {
   readonly mergedItem: ReadBatchItem;
   readonly savedCount: number;
@@ -148,15 +201,11 @@ function buildTableGroupDemuxer(
 
   const unionCols: string[] = [grp.pkColumn];
   const colIndexMap = new Map<string, number>([[grp.pkColumn, 0]]);
-  const distinctPkValues: (string | number | bigint)[] = [];
-  const seenPkKeys = new Set<string>();
+  const positions = new Map<string | number | bigint, number>();
 
   for (const member of grp.members) {
-    absorbedIndices.add(member.originalIndex);
-    const pkKey = String(member.pkValue);
-    if (!seenPkKeys.has(pkKey)) {
-      seenPkKeys.add(pkKey);
-      distinctPkValues.push(member.pkValue);
+    if (!positions.has(member.pkValue)) {
+      positions.set(member.pkValue, positions.size + 1);
     }
     for (const col of member.columns) {
       if (!colIndexMap.has(col.columnName)) {
@@ -166,24 +215,20 @@ function buildTableGroupDemuxer(
     }
   }
 
-  const selectColsSql = unionCols.map((col) => quotePgIdent(col)).join(", ");
-  const quotedTable = quotePgIdent(tableName);
-  const quotedPk = quotePgIdent(grp.pkColumn);
-  const mergedPayload =
-    distinctPkValues.length === 1
-      ? {
-          sql: `SELECT ${selectColsSql} FROM ${quotedTable} WHERE ${quotedTable}.${quotedPk} = $1`,
-          params: [distinctPkValues[0]],
-        }
-      : {
-          sql: `SELECT ${selectColsSql} FROM ${quotedTable} WHERE ${quotedTable}.${quotedPk} = ANY($1)`,
-          params: [distinctPkValues],
-        };
+  const types = leader.item.driverOptions?.types;
+  const hasHeterogeneousDecoders = grp.members.some(
+    (m) => m.item.driverOptions?.types !== types,
+  );
+  // The proxy defers application parsers until after projection. A low-level
+  // driver override could transform the position itself before routing.
+  if (
+    positions.size > 1 &&
+    (hasHeterogeneousDecoders || (types !== undefined && types !== pgTextTypes))
+  ) {
+    return null;
+  }
 
   const savedCount = grp.members.length - 1;
-  const hasHeterogeneousDecoders = grp.members.some(
-    (m) => m.item.driverOptions?.types !== leader.item.driverOptions?.types,
-  );
   const baseDriverOptions: Record<string, unknown> = {
     ...leader.item.driverOptions,
   };
@@ -193,7 +238,7 @@ function buildTableGroupDemuxer(
   }
   const mergedItem: ReadBatchItem = {
     label: `coalesced-pk:${tableName}`,
-    payload: mergedPayload,
+    payload: mergedPkPayload(tableName, grp.pkColumn, unionCols, [...positions.keys()]),
     resultMode: "array",
     ...(Object.keys(baseDriverOptions).length > 0
       ? { driverOptions: baseDriverOptions }
@@ -202,15 +247,9 @@ function buildTableGroupDemuxer(
   };
 
   const decodeIntoOutputs = (unionRows: readonly unknown[], outputs: unknown[]): void => {
-    const byPk = new Map<string, readonly unknown[]>();
-    for (const rawRow of unionRows) {
-      if (Array.isArray(rawRow)) {
-        const arr = rawRow as readonly unknown[];
-        byPk.set(String(arr[0]), arr);
-      }
-    }
+    const byPosition = indexPkRows(unionRows, positions.size, unionCols.length);
     for (const member of grp.members) {
-      const matched = byPk.get(String(member.pkValue));
+      const matched = byPosition.get(positions.get(member.pkValue) ?? 0);
       let decoded: unknown;
       if (!matched) {
         decoded = member.item.decodeRows([]);
@@ -221,7 +260,11 @@ function buildTableGroupDemuxer(
       } else {
         const projectedObj: Record<string, unknown> = {};
         for (const c of member.columns) {
-          projectedObj[c.outputAlias] = matched[colIndexMap.get(c.columnName) ?? 0];
+          setColumn(
+            projectedObj,
+            c.outputAlias,
+            matched[colIndexMap.get(c.columnName) ?? 0],
+          );
         }
         decoded = member.item.decodeRows([projectedObj]);
       }
@@ -251,13 +294,6 @@ export function planPkPointLookupCoalescing(
   }
 
   const groupsByTable = collectEligiblePkGroups(items, schemaMeta);
-  const coalescedTables = [...groupsByTable.entries()].filter(
-    ([, grp]) => grp.members.length >= 2,
-  );
-  if (coalescedTables.length === 0) {
-    return null;
-  }
-
   const absorbedIndices = new Set<number>();
   const reducedItems: ReadBatchItem[] = [];
   const groupDemuxers: {
@@ -269,14 +305,15 @@ export function planPkPointLookupCoalescing(
   }[] = [];
   let savedPhysicalQueries = 0;
 
-  for (const [, grp] of coalescedTables) {
-    const built = buildTableGroupDemuxer(
-      grp.tableName,
-      grp,
-      reducedItems.length,
-      absorbedIndices,
-    );
+  for (const grp of groupsByTable.values()) {
+    if (grp.members.length < 2) {
+      continue;
+    }
+    const built = buildTableGroupDemuxer(grp.tableName, grp, reducedItems.length);
     if (built) {
+      for (const member of grp.members) {
+        absorbedIndices.add(member.originalIndex);
+      }
       reducedItems.push(built.mergedItem);
       savedPhysicalQueries += built.savedCount;
       groupDemuxers.push({
@@ -284,6 +321,10 @@ export function planPkPointLookupCoalescing(
         decodeIntoOutputs: built.decodeIntoOutputs,
       });
     }
+  }
+
+  if (groupDemuxers.length === 0) {
+    return null;
   }
 
   const passthroughMappings: {

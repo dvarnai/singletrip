@@ -1,3 +1,4 @@
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { eq, inArray, sql } from "drizzle-orm";
 import { Kysely, PostgresDialect } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -36,6 +37,7 @@ interface KyselyDb {
   };
 }
 
+/* @singletrip-replayable */
 class CustomDomainError extends Error {
   public readonly statusCode: number;
 
@@ -56,13 +58,10 @@ class AuthHelperService {
     const repo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (!member) {
-      throw /* @singletrip-replayable */ new CustomDomainError(401, "Member not found");
+      throw new CustomDomainError(401, "Member not found");
     }
     if (member.role !== "admin") {
-      throw /* @singletrip-replayable */ new CustomDomainError(
-        403,
-        `Role ${member.role} cannot purchase deals`,
-      );
+      throw new CustomDomainError(403, `Role ${member.role} cannot purchase deals`);
     }
     return member;
   }
@@ -81,10 +80,7 @@ class DealCheckoutService {
       where: eq(deals.id, dealId),
     });
     if (!deal) {
-      throw /* @singletrip-replayable */ new CustomDomainError(
-        404,
-        `Deal ${dealId} missing`,
-      );
+      throw new CustomDomainError(404, `Deal ${dealId} missing`);
     }
 
     const org = await session.db.query.organizations.findFirst({
@@ -94,10 +90,7 @@ class DealCheckoutService {
       !org ||
       !(/* @singletrip-replayable */ isEnterpriseCreditTier(org.credits, minCredits))
     ) {
-      throw /* @singletrip-replayable */ new CustomDomainError(
-        403,
-        "Organization below credit tier",
-      );
+      throw new CustomDomainError(403, "Organization below credit tier");
     }
 
     const dealList = await session.db.select().from(deals).where(eq(deals.orgId, org.id));
@@ -130,10 +123,7 @@ class DealCheckoutService {
       where: eq(organizations.id, member.orgId),
     });
     if (!org || !org.active || org.credits < cost) {
-      throw /* @singletrip-replayable */ new CustomDomainError(
-        409,
-        "Insufficient active credits",
-      );
+      throw new CustomDomainError(409, "Insufficient active credits");
     }
 
     const dealId = generateUuidV7();
@@ -166,7 +156,7 @@ class DealCheckoutService {
     const repo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (!member) {
-      throw /* @singletrip-replayable */ new CustomDomainError(401, "Unknown actor");
+      throw new CustomDomainError(401, "Unknown actor");
     }
 
     /* @singletrip-barrier */
@@ -203,7 +193,7 @@ class IocCustomPropertyService {
     );
     const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (member?.role !== "admin") {
-      throw /* @singletrip-replayable */ new CustomDomainError(403, "Admin required");
+      throw new CustomDomainError(403, "Admin required");
     }
 
     const [updated] = await this.injectedDbSession.db
@@ -229,7 +219,7 @@ class IocRepoAndDbOnlyService {
   public async loadOrgViaRepoAndDbOnly(actorId: string) {
     const member = await /* @singletrip-replayable */ this.memberRepo.findById(actorId);
     if (!member) {
-      throw /* @singletrip-replayable */ new CustomDomainError(404, "Missing member");
+      throw new CustomDomainError(404, "Missing member");
     }
     const org = await this.db.query.organizations.findFirst({
       where: eq(organizations.id, member.orgId),
@@ -261,7 +251,7 @@ class IocPrivateFieldService {
       where: eq(deals.id, dealId),
     });
     if (!deal) {
-      throw /* @singletrip-replayable */ new CustomDomainError(404, "Deal not found");
+      throw new CustomDomainError(404, "Deal not found");
     }
     const org = await this.#privateSession.db.query.organizations.findFirst({
       where: eq(organizations.id, deal.orgId),
@@ -307,6 +297,26 @@ async function renameDeal(
     .where(eq(deals.id, DEAL_ONE_ID))
     .returning({ title: deals.title });
   return updated;
+}
+
+async function relationalCallback(db: NodePgDatabase<typeof crmSchema>, id: string) {
+  "use singletrip";
+  const deal = await db.query.deals.findFirst({
+    where: (t, { and, eq: equal, ilike }) =>
+      and(equal(t.id, id), ilike(t.title, "seed%")),
+  });
+  return deal?.title;
+}
+
+async function builderCallback(db: Kysely<KyselyDb>, id: string) {
+  "use singletrip";
+  return db
+    .selectFrom("deals")
+    .select("title")
+    .where((eb) =>
+      eb.or([eb(eb.ref("id"), "=", id), eb.and([eb("title", "=", "other")])]),
+    )
+    .executeTakeFirst();
 }
 
 async function kyselyDebitWithDirective(
@@ -376,6 +386,29 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
       [DEAL_ONE_ID, ORG_ALPHA_ID, MEMBER_ADMIN_ID],
     );
     spyClient = new RecordingPgClient(db);
+  });
+
+  it("checks a directly injected session database and binds relational operators", async () => {
+    const session = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    await expect(relationalCallback(session.db, DEAL_ONE_ID)).resolves.toBe("Seed Deal");
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session.metrics().roundTripsUsed).toBe(1);
+  });
+
+  it("executes a nested expression builder on the session pool", async () => {
+    const session = createPgSession({ client: spyClient });
+    const db = new Kysely<KyselyDb>({
+      dialect: new PostgresDialect({ pool: session.db.asPgPool() }),
+    });
+    try {
+      await expect(builderCallback(db, DEAL_ONE_ID)).resolves.toEqual({
+        title: "Seed Deal",
+      });
+      expect(spyClient.executedSql).toHaveLength(1);
+      expect(session.metrics().roundTripsUsed).toBe(1);
+    } finally {
+      await db.destroy();
+    }
   });
 
   it("fuses 4 sequential cross-await reads (including .map() set token & arbitrary JS function check) into 1 wire RTT", async () => {

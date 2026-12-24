@@ -200,10 +200,36 @@ describe("Batch & CTE Query Optimizer unit suite", () => {
 
     expect(plan).not.toBeNull();
     expect(plan?.reducedItems).toHaveLength(1);
-    expect(plan?.reducedItems[0]?.payload.sql).toBe(
+    expect(plan?.reducedItems[0]?.payload.sql).toContain(
       'SELECT "id", "name", "credits" FROM "organizations" WHERE "organizations"."id" = ANY($1)',
     );
+    expect(plan?.reducedItems[0]?.payload.sql).toContain("WITH ORDINALITY");
     expect(plan?.reducedItems[0]?.payload.params).toEqual([["org-1", "org-2"]]);
+    expect(
+      plan?.demultiplex([
+        [
+          ["ORG-2", "Second", 42, "2"],
+          ["ORG-1", "First", 12, "1"],
+        ],
+      ]),
+    ).toEqual([[["ORG-1", "First"]], [{ id: "ORG-2", credits: 42 }]]);
+    expect(() => plan?.demultiplex([[["org-1", "First", 12, "0"]]])).toThrow(
+      /Invalid position/u,
+    );
+  });
+
+  it("Pass 3: leaves distinct keys alone when a low-level parser can rewrite ordinals", () => {
+    const types = { getTypeParser: () => (text: string) => "parsed:" + text };
+    const singletripSchemaMetadata = {
+      samples: { tableName: "samples", primaryKey: ["id"] },
+    };
+    const items = [1, 2].map((id) => ({
+      label: "sample",
+      payload: { sql: "SELECT label FROM samples WHERE id = $1", params: [id] },
+      driverOptions: { types, singletripSchemaMetadata },
+      decodeRows: (rows: readonly unknown[]) => rows,
+    }));
+    expect(planPkPointLookupCoalescing(items)).toBeNull();
   });
 
   it("Pass 4: propagates composite FK tenant predicates across dependent CTE steps", () => {

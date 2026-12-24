@@ -18,6 +18,9 @@ import { fused, generateUuidV7 } from "singletrip";
 import type { DrizzlePgSession } from "singletrip/drizzle";
 
 type AppSession = DrizzlePgSession<typeof crmSchema>;
+class UnauthorizedError extends Error {}
+class ForbiddenError extends Error {}
+class ConflictError extends Error {}
 
 @fused
 export class DealCheckoutService {
@@ -30,12 +33,10 @@ export class DealCheckoutService {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
     if (!member) {
-      throw /* @singletrip-replayable */ new UnauthorizedError();
+      throw new UnauthorizedError();
     }
     if (member.role !== "admin") {
-      throw /* @singletrip-replayable */ new ForbiddenError(
-        `Role ${member.role} cannot purchase deals`,
-      );
+      throw new ForbiddenError(`Role ${member.role} cannot purchase deals`);
     }
 
     // Dependent lookup using `member.orgId` from the previous await!
@@ -43,7 +44,7 @@ export class DealCheckoutService {
       where: eq(organizations.id, member.orgId),
     });
     if (!org || !org.active || org.credits < cost) {
-      throw /* @singletrip-replayable */ new ConflictError("Insufficient active credits");
+      throw new ConflictError("Insufficient active credits");
     }
 
     const dealId = generateUuidV7();
@@ -189,7 +190,7 @@ If a `@fused` method runs _without_ compile-time transformation (for example in 
 3. **Read-Guard-Write Methods (`1+` Writes):**
    - Every `if (<abortCondition>) throw/return` before a write is negated via De Morgan's laws into `FuseGuardAst` (`fuseGuard`), compiled into lazy `CASE WHEN` `_st_g*` CTEs, and gated on every `INSERT` / `UPDATE` / `DELETE` via `injectPgWriteGuardPredicate` + target-table TOCTOU `WHERE` predicate pushdown.
    - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
-   - Because read CTE rows return in the same 1-RTT JSON envelope even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
+   - Because read CTE rows return in the same 1-RTT result even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
 
 The runtime allocates a capture session before executing the method, even if a private field only reveals the database coordinator on the first query. Each transformed method invocation gets a separate memoization scope in call order for recognized calls such as `generateUuidV7()`, `Date.now()` and `new Date()`. Repeated helper calls keep their own generated values on replay, independent of how many SQL steps the optimizer shares. Keep the order of those invocations stable.
 
@@ -208,12 +209,12 @@ WITH
     LIMIT 1
   ),
 
-  -- 2. Lowered from `if (!member) throw /* @singletrip-replayable */ new UnauthorizedError()`
+  -- 2. Lowered from `if (!member) throw new UnauthorizedError()`
   "_st_g0" AS (
     SELECT (EXISTS(SELECT 1 FROM "_st_r0")) AS "ok"
   ),
 
-  -- 3. Lowered from `if (member.role !== "admin") throw /* @singletrip-replayable */ new ForbiddenError(...)`
+  -- 3. Lowered from `if (member.role !== "admin") throw new ForbiddenError(...)`
   "_st_g1" AS (
     SELECT CASE
       WHEN "_st_g0"."ok"
@@ -282,14 +283,21 @@ SELECT
     (SELECT "ok" FROM "_st_g1"),
     (SELECT "ok" FROM "_st_g2")
   ) AS "guards",
-  COALESCE(to_json(ARRAY(... FROM "_st_r0" AS "_st_row0")), '[]'::json) AS "s0",
-  COALESCE(to_json(ARRAY(... FROM "_st_r1" AS "_st_row1")), '[]'::json) AS "s1",
-  COALESCE(to_json(ARRAY(... FROM "_st_w2" AS "_st_row2")), '[]'::json) AS "s2",
-  COALESCE(to_json(ARRAY(... FROM "_st_w3" AS "_st_row3")), '[]'::json) AS "s3"
+  (SELECT json_build_object('names', ..., 'types', ...)::text || chr(10)
+          || coalesce(string_agg(ROW(r.*)::text, ''), '')
+     FROM "_st_r0" r) AS "s0",
+  CASE WHEN (SELECT "ok" FROM "_st_g1")
+    THEN json_build_object('names', ..., 'types', ...,
+      'rows', ARRAY(SELECT ROW(r.*)::text FROM "_st_r1" r))
+    ELSE '[]'::json END AS "s1",
+  json_build_object('names', ..., 'types', ...,
+    'rows', ARRAY(SELECT ROW(r.*)::text FROM "_st_w2" r)) AS "s2",
+  json_build_object('names', ..., 'types', ...,
+    'rows', ARRAY(SELECT ROW(r.*)::text FROM "_st_w3" r)) AS "s3"
 -- Bind params: [actorId, "admin", cost, dealId, title, cost * 10000, cost, cost]
 ```
 
-The final result projections above are abbreviated. Proxied queries carry [field types and text values](./architecture.md) for per-caller decoding.
+The final projections abbreviate the name and type subqueries. Typed steps read their bound CTEs directly. Ungated steps use a text stream and gated steps use JSON. Proxied queries carry [field types and text values](./architecture.md) for per-caller decoding.
 
 #### Set-Token `.map()` Lowering Example
 
@@ -367,17 +375,29 @@ Use the marker before the statement, immediately before `await`, or between `awa
 
 ### Receiver types and local state
 
-The compiler uses the TypeScript checker to trace declarations in the transformed file. It follows named imports, local type aliases, typed parameters and class fields, immutable aliases and destructured `db` bindings. It recognizes the following origins.
+The compiler traces typed parameters, fields, immutable aliases and destructured `db` or `session` bindings. Named relative imports and explicit named re-exports can lead to a shared `export type AppSession = DrizzlePgSession<typeof schema>` in another TypeScript file. A custom transform must supply the real `fileName` so relative paths resolve. The transform reads declarations without running those modules.
 
-| Declaration                                                        | Supported use                                                   |
-| ------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `PgSingleTripSession` or `SingleTripPgClient` from `singletrip/pg` | `request.db.query(...)` or `client.query(...)`                  |
-| `DrizzlePgSession` from `singletrip/drizzle`                       | `request.db.select()`, relational lookups and mutation builders |
-| `Kysely` from `kysely`                                             | Query builders on a Kysely instance wired to the session's pool |
+| Declaration                                                                             | Supported use                                                                                                                                                 |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PgSingleTripSession` or `SingleTripPgClient` from `singletrip/pg`                      | `request.db.query(...)` or `client.query(...)`                                                                                                                |
+| `DrizzlePgSession` from `singletrip/drizzle`                                            | `request.db.select()`, relational lookups and mutation builders                                                                                               |
+| `Kysely` from `kysely`                                                                  | Query builders on a Kysely instance wired to the session's pool                                                                                               |
+| `SingleTripSession<TDb>` from `singletrip`                                              | `mutate(plan)` and the operations of a recognized `TDb`                                                                                                       |
+| `NodePgDatabase` from `drizzle-orm/node-postgres` and `PgPoolLike` from `singletrip/pg` | Inject the session's database or its `asPgPool()` facade. The generated `FuseRuntimeHelper.requireBound` check rejects unbound clients before the query runs. |
 
-A local `const` initialized by a direct import of `createPgSession`, `createDrizzlePgSession` or `withDrizzle` can also establish the receiver type. Create the session outside fusion. The transform does not load a project or resolve arbitrary re-exports. Plain JavaScript parameters, union types, casts, unrelated packages and local lookalikes do not establish origin. Run the transform before stripping types and comments. Type annotations must accurately describe the actual runtime values. Never mark plain driver calls as replayable. Move those calls outside fusion or use the session proxy.
+Create the session outside fusion. The compiler traces `const` results of `createPgSession`, `createDrizzlePgSession` and `withDrizzle`, plus `.session` on managed results of `openPgPoolSession`, `openDrizzlePgPoolSession` and `openHyperdriveSession`. It does not load a project tsconfig or follow wildcard re-exports. Plain JavaScript parameters, union types, casts, unrelated packages and local lookalikes cannot establish origin. Run the transform before stripping types and comments. Keep types accurate and plain driver calls outside fusion.
 
-Custom repository methods require a separate audit even if they are named `findById`. A marked helper can contain hidden effects. Keep logging, notifications and updates to shared state outside these helpers.
+### Auditing application code
+
+An empty, undecorated subclass of global `Error` inherits its constructor. For a class with additional behavior, mark each construction or put `/* @singletrip-replayable */` directly before the class declaration after auditing its constructor, field initializers and base class. On a direct subclass of `CoalescingRepository` or `DrizzleTableRepository`, this class marker also covers inherited `findById` and `findByIds` on a `const` initialized with `new`. Audit the loader as well. Overrides and custom methods require their own decisions. Keep logging, notifications and updates to shared state outside audited code.
+
+Use `await /* @singletrip-replayable write */ applyChanges(input)` for a deterministic helper that captures a mutation. Typed `session.mutate(plan)` is a write automatically. Inline steps can use `session.step.raw(...)` on `PgSingleTripSession` or the Drizzle session’s `insert`, `update` and `delete` step builders. Arguments and callbacks still undergo replay checks. For compatibility the compiler treats marked helpers named `insert`, `create`, `save`, `update`, `delete`, `remove`, `mutate`, `upsert` or `write` and names such as `createDeal` as possible writes. The name alone never authorizes replay.
+
+- Use a top-level `if` with a direct `return` or `throw` for a guard before a mutation. A JavaScript-only check needs a separate stage. A barrier before a write or a fresh read after a write also requires explicit stage capacity.
+- Before dispatch the runtime checks the actual captured steps, including nested helpers. A write in a read-only stage, a write with a replay-only guard, a read following a write or a different coordinator fails with `UnfusableBarrierError`. Static checks cannot inspect arbitrary helper bodies or undo external effects.
+- Put raw mutation guards before the first write. They gate the entire stage. A rejected mutation replays as `{ ok: false, failedGuards: [...] }` with the original guard name. Context guard failures still throw `GuardRejectedError`.
+
+### Local state
 
 Assignments, increments, decrements, destructuring and loop targets must write to mutable locals created in the same function and stage. Property and element writes and `delete` fail even through aliases. A call marker cannot authorize a mutation in an argument. Put an intentional effect in a top-level barrier statement or move it after the workflow.
 
@@ -400,6 +420,8 @@ async function countRows(request: PgSingleTripSession) {
 
 - Standard conversions, selected `Math` methods, common error constructors and memoized identity and time calls are recognized. Shadowing a built-in with a parameter or a local variable removes that exemption.
 - Import SQL helpers directly by name. Within database calls the transform recognizes common predicates such as `eq` from `drizzle-orm`, the `sql` tag from `drizzle-orm` or `kysely`, and `pgSql` from `singletrip/pg`.
+- Drizzle named imports support aliases and predicates such as `ilike`, `between`, `exists`, `arrayContains` and `arrayOverlaps`, plus aggregates such as `countDistinct`. In relational reads use `where: (t, { and, eq }) => and(eq(t.id, id), eq(t.active, true))`. In Kysely use `.where(eb => eb.or([eb(eb.ref("id"), "=", id), eb("active", "=", true)]))`. The transform checks parameter bindings and nested calls. A shadowing variable named `eq` or `eb` receives no special treatment.
+- Static SQL may start with a comment or a read-only `WITH` clause. Modifying CTEs count as writes and must run as [standalone statements](./mutations-and-guarded-ctes.md).
 - Inline `map` and `filter` projections are recognized on array literals and `const` bindings initialized with an array literal or an awaited database query. The compiler checks the callback body too. Other receivers and named callbacks require an explicit replay decision.
 
 Keep database work unconditional. Use direct calls or literal `Promise.all` lists of the same operation kind. Hoist generated IDs and timestamps out of callbacks and guards. Read mutation results through `RETURNING`. A subsequent read requires a new stage. Dynamic query text is conservatively treated as a possible write for stage planning. An opaque guard before a mutation still needs SQL-compatible comparisons or a separate stage, even when the helper itself is replayable.

@@ -38,9 +38,24 @@ Because JavaScript suspends an `async` function at every `await`, the runtime ca
 
 ### Allowance lifetime
 
-`withAdditionalBudget` authorizes work in the callback's async context. Await all work that should use the allowance. The ordinary budget is used first, then the innermost active grant with credit remaining. Unused credit expires on resolution or rejection, including in overlapping callbacks. Spent trips stay in history. `metrics().maxRoundTrips` includes the trips already used and the capacity currently available to the caller.
+`withAdditionalBudget` authorizes work in the callback's async context. Await every operation that needs the extra credit. Unused credit expires when the callback resolves or rejects. A read still waiting for dispatch loses access to an expired allowance. Spent trips stay in history. `metrics().maxRoundTrips` includes the trips already used and the capacity currently available to the caller.
 
-`verifyContextGuards({ followUpBudget: ... })` has a separate purpose. Successful eager verification can reserve credit for a later operation after the verification call returns. See [Auth and middleware](./auth-and-middleware.md).
+The coordinator records each read's scope when the query is queued. Checking out or releasing a pooled client can extend the eight-microtask batching window. Neither event gives that client's queries the allowance of the caller that started the window.
+
+- An ordinary trip can cover concurrent reads from several callbacks and callers outside those callbacks. Successful eager verification can also reserve a shared trip with `verifyContextGuards({ followUpBudget: ... })`. See [Auth and middleware](./auth-and-middleware.md).
+- Once shared credit runs out, the coordinator groups readers by which live grants they share. A batch uses the innermost grant with credit available to every reader in that batch. A parent and its nested callback can share a parent grant.
+- Independent grants pay for separate trips, even when their reasons or SQL are identical. A caller without credit receives `RoundTripBudgetExceededError` without blocking the other readers. Key-based loaders coalesce lookups within each scope and keep that scope across awaits.
+
+For example, after a request spends its default trip, the following calls queue the same SQL. Only the read inside the callback can use the additional trip. Reversing the calls gives the same outcome for each reader.
+
+```ts
+const read = () => session.db.query("SELECT name FROM projects WHERE id = $1", [id]);
+const [approved, unrelated] = await Promise.allSettled([
+  session.withAdditionalBudget(1, "project refresh", read),
+  read(),
+]);
+// approved.status === "fulfilled" and unrelated.status === "rejected"
+```
 
 ## Recommended Playbook: Turning Waterfalls into 1 RTT
 

@@ -16,7 +16,7 @@
 5. **Layer 5 — HTTP Router Toolkits (`singletrip/hono`, `singletrip/itty`, `singletrip/express` -> `src/http/`)**
    - Structurally typed, zero-dependency HTTP adapters compatible with raw `pg`, Kysely, or Drizzle sessions.
 6. **Layer 6 — Build-Time Cross-`await` Compiler (`singletrip/compiler` & `singletrip/register` -> `src/compiler/`)**
-   - Build-time TypeScript AST transform (`transformSingleTripFused`), zero-dependency bundler plugins (`singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`), and zero-bundler `node --import singletrip/register` loader hook. Runtime layers never import `src/compiler/` (`compiler-boundary`).
+   - Build-time TypeScript AST transform (`transformSingleTripFused`), zero-dependency bundler plugins (`singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`), and zero-bundler `node --import singletrip/register` loader hook. Runtime layers never import `src/compiler/` (`compiler-boundary`). The transform reads package and method names from `compiler-contracts.json`. It traces relative TypeScript declarations on demand without importing an ORM or executing application modules. A dependency-free statement classifier in core is shared by the compiler and PostgreSQL connector.
 
 ---
 
@@ -43,15 +43,26 @@ Every ORM and SQL builder on `node-postgres` funnels through `client.query(...)`
 
 - **Transaction Control (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`):** Immediately rejected with `InteractiveTransactionForbiddenError` (`0` wire queries), blocking `drizzleDb.transaction()`, `kysely.transaction()`, and manual `BEGIN` calls alike.
 - **Reads.** The coordinator batches reads over a window of eight quiet microtasks. Enqueuing work or opening or releasing a pool lease restarts the window. An idle lease alone schedules no polling. A query delayed until a later event-loop turn may need a separate budget.
-- **Direct Writes (`INSERT`, `UPDATE`, `DELETE`):** Blocked if unverified context guards exist on the session (preventing accidental auth bypasses); otherwise executed in `1 RTT` against the session budget.
+- **Scope ownership.** `BudgetedReadQueue` records each enqueue context. A session credit can cover a mixed batch. After shared credits run out, groups split before deduplication and spend the innermost active grant shared by every member. A lease or an unrelated query cannot lend a grant by scheduling the flush first. Coalesced loaders keep their original scope too.
+- **Direct writes.** Pending context guards block direct writes. Standalone statements with data-changing CTEs and `MERGE` spend one mutation trip and run at the top level, preserving the outer result. Unsupported nested forms fail before dispatch. Guarded read loaders cannot write through the session. See [mutation semantics](./mutations-and-guarded-ctes.md).
+- **Fused capture.** A plan binds one coordinator. During capture and replay, only the runner can dispatch the unified statement. A helper cannot submit an independent plan through `executeUnifiedFusePlan`. Each structural pool or database client must carry the session binding before an operation can run. Capture rejects writes under replay-only guards and reads following writes. A failed raw mutation guard returns its original name during replay.
 
 ---
 
 ## How PostgreSQL rows reach each caller
 
-A single physical read uses the normal driver query. Multiple reads share one SQL statement via `compilePgReadEnvelope`, `offsetPgParameters` and `stripTrailingSemicolon`. Each proxied result carries column names, PostgreSQL type identifiers (OIDs) and text values. The SQL materializes each read once, uses a null record's `record_send` header for field types, and transports each row as PostgreSQL composite text. This preserves precision, SQL nulls and empty strings without guessing a type from the length of a number.
+A single physical read uses the normal driver query. For concurrent reads, `compilePgReadEnvelope`, `offsetPgParameters` and `stripTrailingSemicolon` combine multiple physical queries into one statement. The connector skips guard reuse planning when the batch has no guards.
 
-For batched proxied reads the connector sends one JSON metadata header, a newline and adjacent composite records in each text cell. `string_agg` avoids escaping every record as JSON. The decoder reads quoted fields and record boundaries directly. Embedded newlines, quotes, delimiters and backslashes remain part of the field. Guarded mutation and fused plan projections keep JSON cells and share the record parser. Queries without guards bypass guard reuse planning.
+Each typed result in a combined statement carries column names, PostgreSQL type identifiers (OIDs) and composite text records. A standalone subquery gets one materialized `_st_rows` CTE so the metadata and records come from the same execution. When a shared read, mutation or fused step already has a CTE, all three projections reference it directly. The `record_send` header of an all-null row supplies field types without converting user values to binary.
+
+| Proxied result                                           | Wire format                                                                              |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Batched read, including a read shared with a guard       | A JSON metadata header, a newline and adjacent records in one text cell                  |
+| Fused read or `RETURNING` step without a preceding guard | The same text format                                                                     |
+| Fused step gated by a guard                              | Metadata and a record array in JSON. A denied read yields `[]` through a lazy SQL `CASE` |
+| Ordinary mutation CTE with `RETURNING`                   | Metadata and a record array in JSON                                                      |
+
+The text format uses `string_agg` to avoid JSON escaping every record. PostgreSQL still constructs the entire cell before returning it, so keep result sizes bounded. Both formats use the same record parser to preserve quoted fields, embedded newlines, delimiters, backslashes, SQL nulls and empty strings. A single fused statement can carry both formats. [The projection tests](../tests/integration/pg-cte-projections.test.ts) compare them with ordinary `pg` and check that a denied guard leaves a dependent read unevaluated.
 
 After alias remapping and primary-key routing, each caller gets its own `getTypeParser(oid, "text")` result or the default `pg.types` parser. Default `int8` and `numeric` remain strings. Timestamps can become `Date` objects. Positional `rowMode: "array"` preserves repeated column names. Drizzle applies its own row mapping. Explicit low-level step projections with `columnCastModes` use their declared JSON or text casts.
 

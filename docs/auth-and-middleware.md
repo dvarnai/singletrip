@@ -88,6 +88,8 @@ return Response.json(outcome.data);
 
 > **Security Note:** On `readWithGuards`, all fused `SELECT` queries run in the same single round trip; never serialize `outcome.data` when `outcome.ok === false`, and always scope repository reads by `claims.orgId`.
 
+The read callback runs while the guards are still being checked. With any context or route guard pending, the session rejects writes from that callback, including writes after an `await`, in a coalesced loader, or in a data-changing CTE with an outer `SELECT`. The same restriction applies to the `load` callback of `verifyContextGuards`. The guard query itself can still run. Keep these callbacks read-only and use [guarded mutation steps](./mutations-and-guarded-ctes.md) for writes that depend on the result.
+
 ### Write Endpoints (`session.mutate`)
 
 Context guards registered via `session.addContextGuard` are automatically prepended ahead of `plan.guards` in `session.mutate({ guards, steps })`:

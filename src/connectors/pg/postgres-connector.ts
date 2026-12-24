@@ -1,4 +1,5 @@
 import pg from "pg";
+import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "../../core/interfaces/database-connector.ts";
 import type { ConnectorCapabilities } from "../../core/types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../../core/types/connector-mutation-response.ts";
@@ -13,6 +14,7 @@ import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
 import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
 import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
 import { parsePgReadRecords, parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
+import { PgTopLevelWrite } from "./pg-top-level-write.ts";
 
 const RAW_TEXT_TYPE_IDS = new Set<number>([
   pg.types.builtins.TEXT,
@@ -171,6 +173,31 @@ export class PostgresConnector implements DatabaseConnector {
   public async executeMutationPlan(
     plan: MutationPlanSpec,
   ): Promise<ConnectorMutationResponse> {
+    // Data-changing CTEs must remain at the top level. This path is restricted
+    // to a single proxied write after the coordinator has charged its budget.
+    const direct = plan.steps.find(
+      (step) => step.driverOptions?.singletripTopLevel !== undefined,
+    );
+    if (direct) {
+      const write = direct.driverOptions?.singletripTopLevel;
+      if (
+        plan.guards.length > 0 ||
+        plan.steps.length !== 1 ||
+        !(write instanceof PgTopLevelWrite) ||
+        direct.driverOptions?.types !== pgTextTypes
+      ) {
+        throw new UnsupportedCapabilityError(
+          "postgresql",
+          "guarded or combined top-level writes",
+        );
+      }
+      const rows = await write.execute(this.client, direct);
+      return {
+        ok: true,
+        failedGuards: [],
+        stepRows: { [direct.name]: rows as readonly (readonly unknown[])[] },
+      };
+    }
     const compiled = compilePgMutationPlan(plan);
     const response = await this.client.query({
       text: compiled.sql,
@@ -244,7 +271,14 @@ export class PostgresConnector implements DatabaseConnector {
 
     const stepRows: Record<string, readonly unknown[]> = {};
     for (const [index, step] of plan.steps.entries()) {
-      stepRows[step.id] = parseJsonRowsPayload(row[index + 2], step);
+      const cell = row[index + 2];
+      stepRows[step.id] =
+        !step.gateOnGuardId &&
+        step.hasReturning &&
+        step.driverOptions?.types === pgTextTypes &&
+        typeof cell === "string"
+          ? parsePgReadRecords(cell, step.resultMode)
+          : parseJsonRowsPayload(cell, step);
     }
 
     return {

@@ -8,6 +8,7 @@ import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
 import { describePgStatement } from "./pg-sql-classifier.ts";
 import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
+import { PgTopLevelWrite } from "./pg-top-level-write.ts";
 import type { PgQueryConfig } from "./types/pg-query-config.ts";
 import type { PgQueryResult } from "./types/pg-query-result.ts";
 
@@ -37,6 +38,7 @@ function buildQueryResult<TRow>(
   rows: readonly unknown[],
   command: PgQueryResult["command"],
   types?: PgQueryConfig["types"],
+  affected?: number,
 ): PgQueryResult<TRow> {
   const preservedRows =
     extractCteStepId(rows) !== null
@@ -44,7 +46,7 @@ function buildQueryResult<TRow>(
       : (decodePgFields(rows, types) as TRow[]);
   return {
     rows: preservedRows,
-    rowCount: rows.length,
+    rowCount: affected ?? rows.length,
     command,
     oid: 0,
     fields: [],
@@ -141,16 +143,23 @@ export class SingleTripPgClient {
   }
 
   private async executeConfig<TRow>(config: PgQueryConfig): Promise<PgQueryResult<TRow>> {
-    const { kind: statementKind, label } = describePgStatement(config.text);
-    if (statementKind === "transaction-control") {
+    const statement = describePgStatement(config.text);
+    if (statement.kind === "transaction-control") {
       throw new InteractiveTransactionForbiddenError();
+    }
+    if (statement.unsupported) {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "multiple statements or unsupported WITH syntax",
+      );
     }
 
     const params = config.values ?? [];
+    const { label, topLevel, hasReturning } = statement;
     const resultMode = config.rowMode === "array" ? "array" : "object";
-    const verb = normalizePgCommand(label.split(":")[0]?.toUpperCase() ?? "SELECT");
+    const verb = normalizePgCommand(statement.command);
 
-    if (statementKind === "read") {
+    if (statement.kind === "read") {
       return this.coordinator.enqueueRead<PgQueryResult<TRow>>({
         label,
         payload: { sql: config.text, params },
@@ -160,18 +169,22 @@ export class SingleTripPgClient {
       });
     }
 
-    if (
-      this.coordinator.hasUnverifiedContextGuards &&
-      !this.coordinator.isInsideFusePlan
-    ) {
+    const fused = this.coordinator.isInsideFusePlan;
+    if (topLevel && fused) {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "WITH writes and MERGE in a fused plan",
+      );
+    }
+    if (this.coordinator.hasUnverifiedContextGuards && !fused) {
       throw new Error(
         "Direct driver writes cannot execute while unverified context guards exist on the session. " +
           "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",
       );
     }
 
-    const hasReturning = /\breturning\b/iu.test(config.text);
     const payload = { sql: config.text, params };
+    const direct = topLevel ? new PgTopLevelWrite() : undefined;
     const outcome = await this.coordinator.mutate({
       steps: {
         [label]: {
@@ -181,10 +194,11 @@ export class SingleTripPgClient {
             unguardedQuery: payload,
             buildGuardedQuery: () => payload,
             resultMode,
-            driverOptions: { types: pgTextTypes },
+            driverOptions: { types: pgTextTypes, singletripTopLevel: direct },
             columnCastModes: [],
             hasReturning,
-            decodeRows: (rows) => buildQueryResult<TRow>(rows, verb, config.types),
+            decodeRows: (rows) =>
+              buildQueryResult<TRow>(rows, verb, config.types, direct?.rowCount),
           }),
         },
       },

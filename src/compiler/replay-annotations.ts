@@ -1,9 +1,9 @@
 import ts from "typescript";
-import { unwrapExpression } from "./database-operation.ts";
+import { unwrapExpression } from "./unwrap-expression.ts";
 
 // Scan trivia as tokens so text inside strings, line comments or another
 // comment cannot accidentally grant permission to replay.
-function hasMarker(node: ts.Node, source: ts.SourceFile, marker: string): boolean {
+export function hasMarker(node: ts.Node, source: ts.SourceFile, marker: string): boolean {
   const trivia = source.text.slice(node.getFullStart(), node.getStart(source));
   if (!trivia.includes(marker)) {
     return false;
@@ -58,12 +58,13 @@ export function isBarrierStatement(stmt: ts.Statement, source: ts.SourceFile): b
   );
 }
 
-export function isReplayable(
+function hasReplayMarker(
   node: ts.Expression,
   stmt: ts.Statement,
   source: ts.SourceFile,
+  marker: string,
 ): boolean {
-  const marked = (target: ts.Node) => hasMarker(target, source, "@singletrip-replayable");
+  const marked = (target: ts.Node) => hasMarker(target, source, marker);
   // Only the outer call in a chain can own trivia at the start of the chain.
   // Its arguments and receiver calls must pass their own independent checks.
   if (
@@ -91,6 +92,45 @@ export function isReplayable(
     break;
   }
   return marked(current) || (directExpression(stmt) === current && marked(stmt));
+}
+
+export function isReplayable(
+  node: ts.Expression,
+  stmt: ts.Statement,
+  source: ts.SourceFile,
+): boolean {
+  return (
+    hasReplayMarker(node, stmt, source, "@singletrip-replayable") ||
+    (ts.isCallExpression(node) &&
+      hasReplayMarker(node, stmt, source, "@singletrip-replayable write"))
+  );
+}
+
+// A name can only impose additional restrictions. It never grants permission
+// to call the helper. The runtime verifies captured step kinds independently.
+export function isWriteHelper(node: ts.CallExpression): boolean {
+  const stmt = ts.findAncestor(node, ts.isStatement);
+  if (!stmt) {
+    return false;
+  }
+  const source = node.getSourceFile();
+  if (hasReplayMarker(node, stmt, source, "@singletrip-replayable write")) {
+    return true;
+  }
+  const target = unwrapExpression(node.expression);
+  const name = ts.isIdentifier(target)
+    ? target.text
+    : ts.isPropertyAccessExpression(target)
+      ? target.name.text
+      : ts.isElementAccessExpression(target) &&
+          ts.isStringLiteral(target.argumentExpression)
+        ? target.argumentExpression.text
+        : "";
+  return (
+    /^(?:insert|update|delete|create|upsert|save|remove|mutate|write)(?:$|[A-Z_])/u.test(
+      name,
+    ) && hasReplayMarker(node, stmt, source, "@singletrip-replayable")
+  );
 }
 
 export function isTrustedReturn(

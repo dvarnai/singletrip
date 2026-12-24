@@ -47,78 +47,76 @@ WHERE (m.org_id = $1 AND m.role = $2) LIMIT 1;
 ```sql
 select "members"."id", "members"."email" from "members"
 where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
--- Executed ONCE inside 1 RTT; 2 redundant index scans eliminated!
+-- One physical query serves all three callers.
 ```
 
 ---
 
 ### Pass 2: Guard-from-Read 1-Row CTE Reuse (`planReadEnvelopeGuardReuse`)
 
-- **Layer:** `singletrip/pg` (`parseSimplePgSelect`, `planReadEnvelopeGuardReuse`).
-- **Behavior:** When a batch (such as `session.readWithGuards(...)`) contains both a 1-row PK/`LIMIT 1` read (`SELECT "id", "email", "role" FROM "members" WHERE "id" = $1 LIMIT 1`) and a guard filtering the exact same table and PK value (`WHERE "id" = $1 AND "role" = $2`), `compilePgReadEnvelope` hoists the read into `WITH "_st_shared_r*"` and evaluates the guard directly over that 1-row CTE—eliminating the duplicate B-tree index probe on `"members"`.
+In a `session.readWithGuards(...)` batch, `planReadEnvelopeGuardReuse` can share a read bounded to one row with a guard on the same table. The guard must include the read's equality conditions and matching parameter values. The read must also project the columns needed by the guard's remaining predicates. The optimizer skips this pass when there are no guards.
 
-**Before Pass 2 (`2` separate B-tree index scans on `"members"` in `EXPLAIN ANALYZE`):**
+**Separate lookups before reuse**
 
 ```sql
-SELECT
-  -- r0 (auth guard): Index Scan #1 on members_pkey
-  COALESCE(to_json(ARRAY(
-    ... FROM (SELECT 1 FROM "members" WHERE "id" = $1 AND "role" = $2) AS "_st_q0"
-  )), '[]'::json) AS "r0",
-  -- r1 (viewer read): Index Scan #2 on members_pkey
-  COALESCE(to_json(ARRAY(
-    ... FROM (SELECT "id", "email", "role" FROM "members" WHERE "id" = $3 LIMIT 1) AS "_st_q1"
-  )), '[]'::json) AS "r1"
--- params: [actorId, "admin", actorId]
+SELECT 1 FROM "members" WHERE "id" = $1 AND "role" = $2;
+SELECT "id", "email", "role" FROM "members" WHERE "id" = $1 LIMIT 1;
 ```
 
-**After Pass 2 (`1` B-tree index scan on `"members"` shared by both the data projection and the residual `"role" = $2` guard):**
+**One shared lookup after reuse**
+
+`compilePgReadEnvelope` binds the read once. The guard tests the role on that same row. This example abbreviates the guard's JSON encoding and shows the typed data projection in full.
 
 ```sql
 WITH "_st_shared_r1" AS (
   SELECT "id", "email", "role" FROM "members" WHERE "id" = $1 LIMIT 1
 )
 SELECT
-  -- r0 (auth guard): evaluates residual predicate in-memory over the 1-row CTE!
-  COALESCE(to_json(ARRAY(
-    ... FROM (SELECT 1 FROM "_st_shared_r1" WHERE "_st_shared_r1"."role" = $2) AS "_st_q0"
-  )), '[]'::json) AS "r0",
-  -- r1 (viewer read): reads directly from "_st_shared_r1"
-  COALESCE(to_json(ARRAY(
-    ... FROM "_st_shared_r1" AS "_st_q1"
-  )), '[]'::json) AS "r1"
+  to_json(ARRAY(SELECT 1 FROM "_st_shared_r1" WHERE "role" = $2)) AS "r0",
+  (SELECT json_build_object(
+     'names', (SELECT ARRAY(SELECT json_object_keys(row_to_json(q.*)))
+               FROM "_st_shared_r1" q LIMIT 1),
+     'types', (SELECT encode(record_send(ROW(m.*)), 'hex')
+               FROM (VALUES (0)) seed LEFT JOIN "_st_shared_r1" m ON false)
+   )::text || chr(10) || coalesce(string_agg(ROW(r.*)::text, ''), '')
+   FROM "_st_shared_r1" r) AS "r1"
 -- params: [actorId, "admin"]
 ```
+
+The metadata and records reference `_st_shared_r1` directly. This avoids copying the shared result into another materialized CTE. An execution plan can show several scans of the shared row while accessing the underlying table only once. The [equivalence tests](../tests/integration/optimizer-guard-equivalence.test.ts) compare enabled and disabled plans for passing, failing and missing records.
 
 ---
 
 ### Pass 3: Schema-Aware PK Coalescing & Projection Merging (`planPkPointLookupCoalescing`)
 
-- **Layer:** `singletrip/pg` (consuming generic `TableOptimizerMetadata` / `SchemaMetadataProvider` from `singletrip` core—populated via `introspectPgSchemaMetadata(pool)` for raw `pg` / Kysely / Knex, a custom `SchemaMetadataProvider`, or `DrizzleSchemaMetadataProvider` in `singletrip/drizzle`).
-- **Behavior:** Automatically acts like a zero-boilerplate `DataLoader` even when callers write direct `SELECT` queries without a `CoalescingRepository`:
-  - Merges concurrent single-table PK point-lookups (`WHERE "id" = $1`, `WHERE "id" = $2`)—even across heterogeneous callers (e.g. a Kysely object-mode query alongside a raw `pg` or Drizzle query!) and different column subsets (`{ id, name }` vs `{ id, credits, revenue_cents }`)—into **one `SELECT <union_cols> FROM "T" WHERE "T"."id" = ANY($1)`** scan and demultiplexes each caller's requested columns in memory.
+`singletrip/pg` can merge concurrent lookups on a single-column primary key, including requests from Kysely, raw `pg` and Drizzle with different projections. Supply `TableOptimizerMetadata` through `introspectPgSchemaMetadata(pool)`, your own `SchemaMetadataProvider`, or `DrizzleSchemaMetadataProvider` in `singletrip/drizzle`. A `SELECT *` lookup requires the table's column list in order.
 
-**Before Pass 3 (Kysely requesting `(id, name)` for `orgAlpha` + raw `pg` requesting `(id, credits)` for `orgBeta`):**
+**Two concurrent lookups before merging**
 
 ```sql
-SELECT
-  COALESCE(to_json(ARRAY(
-    ... FROM (select "id", "name" from "organizations" where "id" = $1) AS "_st_q0"
-  )), '[]'::json) AS "r0",
-  COALESCE(to_json(ARRAY(
-    ... FROM (SELECT "id", "credits" FROM "organizations" WHERE "id" = $2) AS "_st_q1"
-  )), '[]'::json) AS "r1"
--- params: [orgAlphaId, orgBetaId]
+SELECT "id", "name" FROM "organizations" WHERE "id" = $1;    -- orgAlphaId
+SELECT "id", "credits" FROM "organizations" WHERE "id" = $1; -- orgBetaId
 ```
 
-**After Pass 3 (`1` unioned `= ANY($1)` PK index scan; each caller receives only its own projected columns and row format):**
+**One lookup for distinct inputs after merging**
 
 ```sql
-SELECT "id", "name", "credits"
-FROM "organizations"
-WHERE "organizations"."id" = ANY($1)
+WITH "_st_pk_rows" AS MATERIALIZED (
+  SELECT "id", "name", "credits"
+  FROM "organizations"
+  WHERE "organizations"."id" = ANY($1)
+)
+SELECT r.*, k.position::text FROM "_st_pk_rows" r
+JOIN pg_catalog.unnest($1) WITH ORDINALITY AS k(value, position)
+  ON r."id" = k.value
 -- params: [[orgAlphaId, orgBetaId]]
 ```
+
+PostgreSQL evaluates the table lookup once and joins the matches to the typed input array. Its equality operator determines which positions match each row. For example, `1` and `1.00` can match the same numeric key, and different UUID spellings can find the same row. The connector uses the private position to route each result, restores the requested column order and aliases, and applies each caller's parsers. Object rows preserve aliases such as `__proto__` as own properties. Array rows retain positional order. Missing keys return empty row arrays.
+
+Identical inputs share a position. If all inputs are identical, the lookup uses `= $1` directly. Null keys, possible array literals beginning with `{` or `[`, and unsupported query shapes keep their original scalar queries in the same round trip. The optimizer groups strings, numbers and bigints separately. A low-level driver parser that could change the private position prevents merging distinct keys. Custom parsers passed to `session.db.query` run after routing and remain supported.
+
+PostgreSQL chooses the scan type. [The routing tests](../tests/integration/pg-pk-routing.test.ts) compare results with ordinary `pg` and use `EXPLAIN ANALYZE` to check that the merged query scans each tested table once.
 
 ---
 
@@ -174,7 +172,7 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 ## Guardrails: Where `singletrip` Defers to PostgreSQL `pg_statistic`
 
 1. **No Intra-Query `JOIN` Reordering or Index Hints:** Static schema metadata lacks value histograms, Most-Common-Values skew, and table cardinality (`pg_statistic`). Single-query join order and index selection remain 100% owned by PostgreSQL's cost-based planner.
-2. **Bounded guard reuse.** Pass 2 shares only reads bounded to one row. The planner skips guard reuse entirely for batches without guards. The typed result envelope still materializes its inputs. Each batched proxy read returns one metadata header followed by adjacent PostgreSQL records. Parser selection stays local to each caller after result routing. Keep result sets small.
+2. **Result size.** Pass 2 shares only reads bounded to one row. Each independent typed subquery still needs a materialized input for its metadata and records. Bound CTEs already supply that input. Both text and JSON projections collect the entire result in a single cell, so keep result sets small. See [PostgreSQL row transport](./architecture.md#how-postgresql-rows-reach-each-caller) for the formats used by each path.
 
 ---
 

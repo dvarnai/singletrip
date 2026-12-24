@@ -48,6 +48,16 @@ export class RoundTripBudgetTracker {
     return getBudgetScopes().flatMap((scope) => this.allowances.get(scope) ?? []);
   }
 
+  /** Group reads at dispatch time, after expired callback grants have been removed. */
+  public readBatchKey(scopes: readonly symbol[]): symbol | undefined {
+    if (this.remainingBaseTrips > 0 || this.followUps.length > 0) {
+      return undefined;
+    }
+    // The outermost usable grant identifies the largest group that can share
+    // a trip. A reader with no such grant stays in the unscoped group.
+    return scopes.findLast((scope) => (this.allowances.get(scope)?.remaining ?? 0) > 0);
+  }
+
   private claimTrip(labels: readonly string[]): string | undefined {
     const active = this.activeAllowances;
     // Inside a callback spend the normal budget, then the innermost grant.

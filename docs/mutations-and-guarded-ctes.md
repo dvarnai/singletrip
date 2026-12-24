@@ -11,6 +11,36 @@ Calling `session.db.transaction(...)` (or `kysely.transaction()` / `BEGIN` over 
 - **Universal `guards` Input:** Every guard in `session.mutate({ guards, steps })` accepts a Drizzle query builder, a Kysely query builder, or a `pgSql` / `{ sql, params }` object directly via `normalizeQuerySource`—no `.toSQL()` or `.compile()` calls needed.
 - **Direct Driver Writes (`SingleTripPgClient`):** Single unguarded writes executed directly through `pgSession.db.query("INSERT ...")`, Drizzle `session.db.insert(...)`, or Kysely `kysely.insertInto(...).execute()` consume `1 RTT` from the session budget, and automatically reject if unverified context guards exist on the session (preventing accidental auth bypasses).
 
+## Choosing how to run a `WITH` statement
+
+`classifyPgStatement` checks the command that starts each CTE body and the outer command. Leading comments, string literals and quoted identifiers do not count as commands. A `SELECT` with `FOR UPDATE OF … SKIP LOCKED`, `NOWAIT` or `FOR NO KEY UPDATE` remains a read. It can share a batch and returns its rows. The lock ends with the PostgreSQL statement, so a later driver call cannot rely on it.
+
+| SQL shape                                                          | Execution                                                                                                                 |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Read-only CTEs with an outer `SELECT`                              | Use `db.query` in a batch or a fused method.                                                                              |
+| A CTE containing a write, even if the outer query is a `SELECT`    | Use a standalone `db.query`. PostgreSQL requires the data-changing CTE at the top level.                                  |
+| Read-only CTEs followed by an outer `INSERT`, `UPDATE` or `DELETE` | Use a standalone `db.query`, or supply an explicit guarded raw mutation step. Put the guard predicate on the outer write. |
+| `MERGE`                                                            | Use a standalone `db.query`. PostgreSQL 16 cannot nest it in a generated CTE.                                             |
+
+For example, this statement debits credits and projects only the changed rows. It costs one mutation trip. The returned command is `SELECT`.
+
+```ts
+const result = await pgSession.db.query(
+  `WITH debited AS (
+     UPDATE organizations
+     SET credits = credits - 1
+     WHERE id = $1 AND credits > 0
+     RETURNING id, credits
+   )
+   SELECT id, credits FROM debited`,
+  [orgId],
+);
+```
+
+These standalone writes preserve the driver's row count, column order in array mode, and per-query parsers. They require a free trip and no pending context guards. If a separate authorization check is appropriate, [verify guards eagerly](./auth-and-middleware.md) and explicitly authorize the follow-up trip. For an atomic check and write, use `session.mutate` with the guarded steps below.
+
+`SingleTripPgClient` rejects `WITH` writes and `MERGE` during fusion before dispatch. It also rejects multiple statements in one query and `WITH` syntax it cannot classify. The raw step factory rejects data-changing CTE bodies and `MERGE` in either builder because both builders must produce nestable SQL. `injectPgWriteGuardPredicate` raises `UnsupportedCapabilityError` when it cannot insert a guard. Supply a guarded builder for a supported outer write, or split the work into ordinary guarded steps.
+
 ---
 
 ## Anatomy of a Compiled Guarded CTE

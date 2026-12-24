@@ -1,8 +1,12 @@
+import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { PendingCoalescerBucket } from "./types/pending-coalescer-bucket.ts";
 
 export class KeyCoalescer {
-  private readonly buckets = new Map<string, PendingCoalescerBucket>();
+  private readonly buckets = new Map<
+    readonly symbol[],
+    Map<string, PendingCoalescerBucket>
+  >();
   private coalescedCount = 0;
 
   public get totalCoalescedLookups(): number {
@@ -20,7 +24,15 @@ export class KeyCoalescer {
     onFirstEnqueue: () => void,
   ): Promise<TValue | null> {
     const wasEmpty = this.buckets.size === 0;
-    let bucket = this.buckets.get(bucketKey) as
+    // A loader can enqueue several queries across awaits. Do not mix keys
+    // from callers whose grants differ, even if they request the same key.
+    const scopes = getBudgetScopes();
+    let scoped = this.buckets.get(scopes);
+    if (!scoped) {
+      scoped = new Map();
+      this.buckets.set(scopes, scoped);
+    }
+    let bucket = scoped.get(bucketKey) as
       PendingCoalescerBucket<TKey, TValue> | undefined;
 
     if (!bucket) {
@@ -28,7 +40,7 @@ export class KeyCoalescer {
         loader,
         waiters: new Map(),
       };
-      this.buckets.set(bucketKey, bucket as PendingCoalescerBucket);
+      scoped.set(bucketKey, bucket as PendingCoalescerBucket);
     } else {
       this.coalescedCount += 1;
     }
@@ -47,11 +59,15 @@ export class KeyCoalescer {
   }
 
   public dispatchAll(): void {
-    const snapshot = [...this.buckets.values()];
+    const snapshot = [...this.buckets];
     this.buckets.clear();
 
-    for (const bucket of snapshot) {
-      void this.dispatchBucket(bucket);
+    for (const [scopes, buckets] of snapshot) {
+      runWithBudgetScopes(scopes, () => {
+        for (const bucket of buckets.values()) {
+          void this.dispatchBucket(bucket);
+        }
+      });
     }
   }
 

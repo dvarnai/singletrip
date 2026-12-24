@@ -192,7 +192,12 @@ describe("Optimizer equivalence and compiled guards on PostgreSQL 16", () => {
           ),
       });
       expect(comparison.disabled.sql).not.toContain("_st_shared_r");
+      expect(comparison.disabled.sql).toContain('"_st_rows" AS MATERIALIZED');
       expect(comparison.enabled.sql).toContain("_st_shared_r");
+      expect(comparison.enabled.sql).not.toContain('"_st_rows"');
+      expect(comparison.enabled.sql).toContain('LEFT JOIN "_st_shared_r1" m ON false');
+      expect(comparison.enabled.sql).toContain('FROM "_st_shared_r1" r');
+      expect(comparison.enabled.sql).toContain("string_agg(ROW(");
     },
   );
 
