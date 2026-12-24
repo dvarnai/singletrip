@@ -1,10 +1,24 @@
-# Cross-`await` Query Fusion (`@fused`, `"use singletrip"`, & `singletrip/compiler`)
+# Compiler-assisted cross-`await` fusion
 
-`singletrip` includes a build-time TypeScript AST transform (`singletrip/compiler`) and cooperative symbolic CTE runtime (`@fused` & `"use singletrip"`) that automatically compiles sequential `READ -> CHECK (JS) -> READ -> CHECK (JS) -> WRITE` `async/await` methods into **1-RTT PostgreSQL CTE plans** across Drizzle, Kysely, `CoalescingRepository`, and raw `node-postgres` (`pg`).
+Use this experimental feature when you want to keep sequential `await` calls and JavaScript checks. For example, `getOrg(deal.orgId)` needs a field from `await getDeal(dealId)`. For supported queries, the compiler can pass that field between reads inside one PostgreSQL statement. The default budget remains one round trip.
 
----
+If you can start independent reads together or express that lookup as a join, follow [Eliminating waterfalls at runtime](./eliminating-waterfalls.md). Those techniques work with an ordinary SingleTrip session and require no source transformation.
 
-**Experimental.** Prefer explicit batching for independent reads. Fusion runs a capture pass with symbolic database rows and a replay pass with actual rows. Application code in the stage can execute twice. Keep I/O, logging, counters and other effects outside the stage. Use a fresh request-scoped session and deterministic control flow.
+## Do I need `session.mutate` inside `@fused`?
+
+**No.** In a compiled workflow, use ordinary supported queries on the same session. For example, the `purchaseDeal` method below reads the member and organization, checks their fields and calls `session.db.insert` and `session.db.update` directly. The compiler turns supported early exits into SQL guards. When the guards pass, the writes execute once in the same statement. Pending session context guards join the plan automatically.
+
+Use `session.mutate({ guards, steps })` inside a compiled workflow only when you want an explicit plan, such as an existing set of named guards and steps. SingleTrip captures it as a write in the current stage. Put its guards before the first write because they apply to the entire stage.
+
+If the entire operation already fits in a single `UPDATE … WHERE … RETURNING` or one explicit `session.mutate` call, see the [runtime examples](./eliminating-waterfalls.md#what-the-session-batches-automatically). Neither requires fusion. Outside fusion the session rejects a direct driver write while context guards are pending. For independent reads, starting them together on the same session is enough.
+
+## What enables fusion
+
+1. **Opt in** with `@fused` on a class or method, or `"use singletrip"` in a function or module. Both select code for the same compiler.
+2. **Run the transform** with a bundler plugin, a custom build script or `node --import singletrip/register`. The Node hook compiles on import, even without a separate build step.
+3. **Keep replay safe.** The runtime captures queries with symbolic rows, executes the SQL once per reached stage and replays JavaScript with real rows. Application code can run twice. Use a fresh request-scoped session and keep I/O, logging, counters and other effects outside the stage.
+
+The compiler supports typed session queries across Drizzle, Kysely, raw `pg` and supported repository methods. If a dependency cannot be expressed safely in one stage, restructure it or explicitly allow a stage boundary.
 
 ## 1. Zero-Indentation Developer Entrypoints
 
@@ -165,9 +179,9 @@ Keep SQL text in a literal or a `const` string. The compiler follows string alia
 
 On a session-bound Drizzle database, direct ``db.execute(sql`SELECT 1 AS n`)`` also preserves the raw result’s `rows` and `rowCount`. Import `sql` from `drizzle-orm`. Only a complete static template is inferred for `execute`. An interpolation could introduce an arbitrary SQL fragment. Prefer parameterized raw `query` or a typed builder when inputs vary.
 
-## 2. Bundler Setup (`singletrip/compiler`)
+## 2. Compiler setup (`singletrip/compiler`)
 
-Install the optional `typescript` peer (5.7.2 or later) where the transform runs. That includes the deployed Node process when using `singletrip/register`. Enable the compiler plugin in your bundler so `@fused` and `"use singletrip"` lower to `executeCompiledFusePlan` + `fuseGuard` calls at build time:
+Install the optional `typescript` peer (5.7.2 or later) wherever the transform runs. For a build-time transform, enable one of the plugins below. For [Node.js without a bundler](#plain-nodejs-without-a-bundler-singletripregister), install TypeScript in the deployed process and load the import hook.
 
 ### Vite & Vitest (`singleTripVitePlugin`)
 
@@ -211,7 +225,7 @@ tsx --import singletrip/register src/server.ts
 
 `singletrip/register` uses Node's built-in synchronous `module.registerHooks` API to transform `@fused` Stage-3 classes and `"use singletrip"` modules on import—including transpiling TypeScript Stage-3 decorators automatically so stock `node` runs `.ts` files directly with zero build step.
 
-If a `@fused` method runs _without_ compile-time transformation (for example in an ad-hoc `tsx` CLI script), it throws `UntransformedFuseError` by default so missing bundler configuration is caught immediately; pass `@fused({ untransformed: "staged", maxStages: 3 })` to opt into automatic staged budget fallback outside the bundler.
+Without the transform, `"use singletrip"` has no effect and an untransformed `@fused` method throws `UntransformedFuseError` by default. The explicit `@fused({ untransformed: "staged", maxStages: 3 })` fallback runs the original method with additional trip allowance. Sequential queries can then make separate database calls.
 
 ---
 
