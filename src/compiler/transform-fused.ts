@@ -5,6 +5,7 @@ import {
   partitionFusedStatements,
 } from "./cfg-stage-partitioner.ts";
 import { emitMultiStageBody } from "./multi-stage-emitter.ts";
+import { methodStagesFor, parseFusedDecoratorMaxStages } from "./replay-decorators.ts";
 import { validateReplayMutations } from "./replay-mutations.ts";
 import { assertReplaySafe } from "./replay-safety.ts";
 import { buildPatchedSourceMap } from "./source-map-v3.ts";
@@ -23,39 +24,6 @@ function parseDirectiveMaxStages(stmt: ts.Statement | undefined): number | null 
   }
   const match = /^use singletrip:\s*maxStages\s*=\s*(\d+)$/u.exec(text);
   return match?.[1] ? Number(match[1]) : null;
-}
-
-function parseFusedDecoratorMaxStages(node: ts.HasDecorators): number | null {
-  const decorators = ts.canHaveDecorators(node) ? ts.getDecorators(node) : undefined;
-  if (!decorators) {
-    return null;
-  }
-  for (const dec of decorators) {
-    if (ts.isIdentifier(dec.expression) && dec.expression.text === "fused") {
-      return 1;
-    }
-    if (
-      ts.isCallExpression(dec.expression) &&
-      ts.isIdentifier(dec.expression.expression) &&
-      dec.expression.expression.text === "fused"
-    ) {
-      const firstArg = dec.expression.arguments[0];
-      if (firstArg && ts.isObjectLiteralExpression(firstArg)) {
-        for (const prop of firstArg.properties) {
-          if (
-            ts.isPropertyAssignment(prop) &&
-            ts.isIdentifier(prop.name) &&
-            prop.name.text === "maxStages" &&
-            ts.isNumericLiteral(prop.initializer)
-          ) {
-            return Number(prop.initializer.text);
-          }
-        }
-      }
-      return 1;
-    }
-  }
-  return null;
 }
 
 function hasAsyncModifier(node: ts.Node): boolean {
@@ -313,7 +281,11 @@ function collectFusedTargetPatches(options: {
       const className = node.name?.text ?? "AnonymousClass";
       for (const member of node.members) {
         if (ts.isMethodDeclaration(member)) {
-          const methodStages = parseFusedDecoratorMaxStages(member) ?? classStages;
+          const methodStages = methodStagesFor(
+            member,
+            classStages,
+            parseDirectiveMaxStages(member.body?.statements[0]),
+          );
           const methodName = member.name.getText(options.sourceFile);
           tryCompileFunction(member, `${className}.${methodName}`, methodStages);
         }

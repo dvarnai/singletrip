@@ -14,13 +14,32 @@ Decorate individual `async` service methods—or an entire service `class`—wit
 
 ```ts
 import { eq, sql } from "drizzle-orm";
-import { fused, generateUuidV7 } from "singletrip";
-import type { DrizzlePgSession } from "singletrip/drizzle";
+import { fused, generateUuidV7, replayable } from "singletrip";
+import { DrizzleTableRepository } from "singletrip/drizzle";
+import type { DrizzlePgSession, PgMutationStepFactory } from "singletrip/drizzle";
 
 type AppSession = DrizzlePgSession<typeof crmSchema>;
 class UnauthorizedError extends Error {}
 class ForbiddenError extends Error {}
 class ConflictError extends Error {}
+
+@replayable
+class MemberRepository extends DrizzleTableRepository<
+  typeof members,
+  typeof members.id,
+  AppSession["db"],
+  PgMutationStepFactory
+> {
+  constructor(session: AppSession) {
+    super({
+      session,
+      name: "members",
+      table: members,
+      idColumn: members.id,
+      extractId: (row) => row.id,
+    });
+  }
+}
 
 @fused
 export class DealCheckoutService {
@@ -30,8 +49,8 @@ export class DealCheckoutService {
     cost: number,
     title: string,
   ) {
-    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
+    const memberRepo = new MemberRepository(session);
+    const member = await memberRepo.findById(actorId);
     if (!member) {
       throw new UnauthorizedError();
     }
@@ -77,7 +96,7 @@ export class DealCheckoutService {
   3. **Transitive IoC-injected repositories or collaborating services** (`private readonly memberRepo: MemberRepository`—discovered up to 3 object-graph levels deep on `this`).
   4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = /* @singletrip-replayable */ st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
   5. **Direct or destructured method arguments** (`session` or `{ session }`).
-- **Nested services.** An inner single-stage method on the same coordinator can join the outer plan if it has no barrier. Mark each audited call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
+- **Nested services.** An inner single-stage method on the same coordinator can join the outer plan if it has no barrier. Declare the method replayable after auditing it, or mark the call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
 - **Deterministic Memoization:** Calls to `generateUuidV7()` imported from `singletrip`, `randomUUID()` imported from `node:crypto` or `crypto`, global `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
 
 ### B. `"use singletrip"` Directive for Route Handlers & Standalone Functions
@@ -322,16 +341,82 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 
 **Breaking change for fused code.** The compiler used to issue a warning and assume that unknown awaits were safe. Now `transformSingleTripFused` throws `UnfusableBarrierError` with the original file and one-based source line. The Node preload, Vite, Rollup and esbuild enforce the same rule. A larger stage budget does not silence this error.
 
-Choose based on what a call actually does.
+### When to declare a method
 
-| Call                                                               | How to write it                                                                                   |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| Supported database operation                                       | Use a directly awaited or returned query. The compiler recognizes the database call chain.        |
-| Deterministic helper, including a nested fused service             | Place `/* @singletrip-replayable */` immediately before the call. It may run twice.               |
-| External effect, including logs, a network call or a queue publish | Keep it outside the transformed function or use a separate `/* @singletrip-barrier */` statement. |
-| Unknown constructor, tag, method, optional call or callback        | Inspect its behavior. Mark the individual invocation only when repeating it is safe.              |
+A typed session query already carries a database contract. SingleTrip captures it as a plan step and supplies its result on replay. The JavaScript surrounding it may still execute twice. A method that sends a notification after a query needs different handling from one that just returns the query.
 
-### Explicit permission to replay
+| Method behavior                                                    | Declaration                     | Comment fallback on a call                          |
+| ------------------------------------------------------------------ | ------------------------------- | --------------------------------------------------- |
+| Direct recognized query or a method that transparently returns one | None                            | None                                                |
+| Deterministic helper or audited repository read                    | `@replayable`                   | `/* @singletrip-replayable */`                      |
+| Audited helper that captures mutations                             | `@replayable({ writes: true })` | `/* @singletrip-replayable write */`                |
+| Network, logging or another effect outside capture and replay      | `@barrier`                      | `/* @singletrip-barrier */` on a separate statement |
+
+Import these Stage 3 decorators from `singletrip`. In this example the compiler recognizes the stock lookup directly. The write checks availability in SQL, so a concurrent reservation cannot take the last unit twice. A trailing barrier receives the actual returned IDs and sends a notice only for a successful change.
+
+```ts
+import { barrier, fused, replayable } from "singletrip";
+import type { PgSingleTripSession } from "singletrip/pg";
+
+class Inventory {
+  constructor(private readonly request: PgSingleTripSession) {}
+
+  stock(id: string) {
+    return this.request.db.query<{ available: number }>(
+      "SELECT available FROM stock WHERE id = $1",
+      [id],
+    );
+  }
+
+  @replayable({ writes: true })
+  async claim(id: string) {
+    const changed = await this.request.db.query<{ id: string }>(
+      "UPDATE stock SET available = available - 1 WHERE id = $1 AND available > 0 RETURNING id",
+      [id],
+    );
+    return changed.rows;
+  }
+}
+
+class ReservationWorkflow {
+  constructor(
+    private readonly inventory: Inventory,
+    private readonly notify: (id: string) => Promise<void>,
+  ) {}
+
+  @barrier
+  async confirm(rows: readonly { id: string }[]) {
+    if (rows[0]) {
+      await this.notify(rows[0].id);
+    }
+  }
+
+  @fused
+  async reserve(id: string) {
+    const before = await this.inventory.stock(id);
+    const changed = await this.inventory.claim(id);
+    await this.confirm(changed);
+    return { before: before.rows, changed };
+  }
+}
+```
+
+The query and update share a snapshot and one trip. A notification failure happens after the database statement. A retry can invoke the notification again. Use an idempotency key or a transactional outbox when delivery matters.
+
+### What the compiler can infer
+
+For a visible concrete class, the compiler can inspect an undecorated method consisting of exactly `return query` or `return await query`. The query must use a supported session receiver such as `this.request.db` on a typed `PgSingleTripSession` or `DrizzlePgSession`. Literals, identifiers, data properties, simple arrays and objects, and recognized SQL operators are supported. The same guard and snapshot rules apply to an inferred update as to a directly written update.
+
+Default arguments, extra statements, callback logic, unknown calls and constructing a session inside the method stop inference. A SQL-looking method name alone grants no permission. Calling a plain driver, sending mail or changing application state during capture can have lasting effects. Keep these out of replayable helpers. The compiler relies on accurate runtime types, ordinary data properties and the implementation it can see. Avoid side-effecting getters, proxies and runtime substitutions.
+
+### Declaring a helper
+
+- `@replayable` and `@replayable()` mark a deterministic method. For an audited write use `@replayable({ writes: true })`. The option must be a literal boolean on a method. Use the same session throughout the workflow. Review the entire implementation, including callbacks, because the decorator is your assertion that executing the JavaScript twice is safe.
+- `@barrier` and `@barrier()` mark a method that executes once when reached outside replay. Use a separate top-level call, assignment to a new local, or return. Await asynchronous effects. Hoist queries and other helpers out of its arguments. The runtime rejects calls to the decorated method during capture or replay, including indirect calls.
+- A method with its own contract keeps its original body inside a class decorated with `@fused`. A barrier method cannot itself be a fused workflow. Use one replay contract per declaration.
+- The compiler follows named imports, including aliases, and namespace imports of the decorators from `singletrip`. It resolves method declarations through typed parameters, fields, constructor parameter properties, immutable aliases and concrete classes imported from relative TypeScript modules. Use the standard Stage 3 decorator transform and run the plugin before erasing types or decorators. `singletrip/register` also transpiles TypeScript modules containing only these decorators.
+
+### Comment fallback
 
 ```ts
 import type { PgSingleTripSession } from "singletrip/pg";
@@ -389,9 +474,9 @@ Create the session outside fusion. The compiler traces `const` results of `creat
 
 ### Auditing application code
 
-An empty, undecorated subclass of global `Error` inherits its constructor. For a class with additional behavior, mark each construction or put `/* @singletrip-replayable */` directly before the class declaration after auditing its constructor, field initializers and base class. On a direct subclass of `CoalescingRepository` or `DrizzleTableRepository`, this class marker also covers inherited `findById` and `findByIds` on a `const` initialized with `new`. Audit the loader as well. Overrides and custom methods require their own decisions. Keep logging, notifications and updates to shared state outside audited code.
+An empty, undecorated subclass of global `Error` inherits its constructor. For a class with additional behavior, use `@replayable` on the class after auditing its constructor, field initializers and base class. The existing `/* @singletrip-replayable */` declaration comment also works. On a direct subclass of `CoalescingRepository` or `DrizzleTableRepository` the class contract covers inherited `findById` and `findByIds`, including on an injected repository. Audit the loader as well. Overrides and custom methods are checked individually. Keep logging, notifications and updates to shared state outside audited code.
 
-Use `await /* @singletrip-replayable write */ applyChanges(input)` for a deterministic helper that captures a mutation. Typed `session.mutate(plan)` is a write automatically. Inline steps can use `session.step.raw(...)` on `PgSingleTripSession` or the Drizzle session’s `insert`, `update` and `delete` step builders. Arguments and callbacks still undergo replay checks. For compatibility the compiler treats marked helpers named `insert`, `create`, `save`, `update`, `delete`, `remove`, `mutate`, `upsert` or `write` and names such as `createDeal` as possible writes. The name alone never authorizes replay.
+Prefer `@replayable({ writes: true })` for mutation methods. Use `await /* @singletrip-replayable write */ applyChanges(input)` for a deterministic helper without a visible method declaration. Typed `session.mutate(plan)` is a write automatically. Inline steps can use `session.step.raw(...)` on `PgSingleTripSession` or the Drizzle session’s `insert`, `update` and `delete` step builders. Arguments and callbacks still undergo replay checks. For compatibility the compiler treats comment-marked helpers named `insert`, `create`, `save`, `update`, `delete`, `remove`, `mutate`, `upsert` or `write` and names such as `createDeal` as possible writes. The name alone never authorizes replay.
 
 - Use a top-level `if` with a direct `return` or `throw` for a guard before a mutation. A JavaScript-only check needs a separate stage. A barrier before a write or a fresh read after a write also requires explicit stage capacity.
 - Before dispatch the runtime checks the actual captured steps, including nested helpers. A write in a read-only stage, a write with a replay-only guard, a read following a write or a different coordinator fails with `UnfusableBarrierError`. Static checks cannot inspect arbitrary helper bodies or undo external effects.

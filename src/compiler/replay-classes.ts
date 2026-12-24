@@ -2,24 +2,10 @@ import ts from "typescript";
 import { declaration, isGlobal } from "./local-bindings.ts";
 import { queryBuilders } from "./query-contracts.ts";
 import { resolveNamedImport } from "./relative-declarations.ts";
-import { hasMarker } from "./replay-annotations.ts";
-
-function classOf(target: ts.Expression) {
-  if (!ts.isIdentifier(target)) {
-    return undefined;
-  }
-  const decl = declaration(target);
-  if (!decl) {
-    return undefined;
-  }
-  const value =
-    ts.isImportSpecifier(decl) && !ts.isTypeOnlyImportDeclaration(decl)
-      ? resolveNamedImport(decl, new Set())
-      : decl;
-  return value && typeof value !== "string" && ts.isClassDeclaration(value)
-    ? value
-    : undefined;
-}
+import { hasMarker } from "./replay-marker.ts";
+import { replayDecorator } from "./replay-decorators.ts";
+import { constructorClass, instanceClass } from "./receiver-class.ts";
+import type { ReplayContract } from "./types/replay-contract.ts";
 
 function baseOf(cls: ts.ClassDeclaration) {
   return cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)
@@ -27,16 +13,15 @@ function baseOf(cls: ts.ClassDeclaration) {
 }
 
 function marked(cls: ts.ClassDeclaration) {
-  return hasMarker(cls, cls.getSourceFile(), "@singletrip-replayable");
+  return (
+    replayDecorator(cls) === "replay" ||
+    hasMarker(cls, cls.getSourceFile(), "@singletrip-replayable")
+  );
 }
 
 export function isReplayableClass(node: ts.NewExpression): boolean {
-  const cls = classOf(node.expression);
-  if (
-    !cls ||
-    cls.getSourceFile().isDeclarationFile ||
-    cls.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword)
-  ) {
+  const cls = constructorClass(node.expression);
+  if (!cls) {
     return false;
   }
   if (marked(cls)) {
@@ -54,45 +39,14 @@ export function isReplayableClass(node: ts.NewExpression): boolean {
   );
 }
 
-function repositoryClass(target: ts.Expression) {
-  if (!ts.isIdentifier(target)) {
-    return undefined;
-  }
-  const variable = declaration(target);
-  if (
-    !variable ||
-    !ts.isVariableDeclaration(variable) ||
-    !ts.isVariableDeclarationList(variable.parent) ||
-    !(variable.parent.flags & ts.NodeFlags.Const) ||
-    !variable.initializer ||
-    !ts.isNewExpression(variable.initializer)
-  ) {
-    return undefined;
-  }
-  return classOf(variable.initializer.expression);
-}
-
-// The marker audits the constructor and loader together. Only inherited
-// read methods on a directly constructed instance can share that decision.
-export function isAuditedLookup(node: ts.CallExpression): boolean {
-  const target = node.expression;
-  if (
-    !ts.isPropertyAccessExpression(target) ||
-    !["findById", "findByIds"].includes(target.name.text)
-  ) {
+function inheritedLookup(cls: ts.ClassDeclaration, name: string): boolean {
+  if (!["findById", "findByIds"].includes(name) || !marked(cls)) {
     return false;
   }
-  const cls = repositoryClass(target.expression);
+  // The inherited plural lookup delegates to findById on this instance.
   if (
-    !cls ||
-    !marked(cls) ||
-    cls.members.some(
-      (member) =>
-        member.name &&
-        (ts.isComputedPropertyName(member.name) ||
-          ((ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) &&
-            member.name.text === target.name.text)),
-    )
+    name === "findByIds" &&
+    cls.members.some((member) => matches(member, "findById", false))
   ) {
     return false;
   }
@@ -110,4 +64,70 @@ export function isAuditedLookup(node: ts.CallExpression): boolean {
   }
   const origin = resolveNamedImport(binding, new Set());
   return typeof origin === "string" && queryBuilders.repositoryBases.includes(origin);
+}
+
+function matches(member: ts.ClassElement, name: string, isStatic: boolean): boolean {
+  const key = member.name;
+  return (
+    !!key &&
+    !!(ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static) === isStatic &&
+    (ts.isComputedPropertyName(key) ||
+      ((ts.isIdentifier(key) || ts.isPrivateIdentifier(key) || ts.isStringLiteral(key)) &&
+        key.text === name))
+  );
+}
+
+const calls = new WeakMap<ts.CallExpression, ReturnType<typeof resolveCall>>();
+
+function resolveCall(node: ts.CallExpression): {
+  readonly contract: ReplayContract | "read" | null;
+  readonly method?: ts.MethodDeclaration;
+} {
+  const target = node.expression;
+  if (!ts.isPropertyAccessExpression(target)) {
+    return { contract: null };
+  }
+  const owner = target.expression;
+  const direct = ts.isIdentifier(owner) ? constructorClass(owner) : undefined;
+  const cls = direct ?? instanceClass(owner);
+  if (!cls) {
+    return { contract: null };
+  }
+  const isStatic =
+    !!direct ||
+    (owner.kind === ts.SyntaxKind.ThisKeyword &&
+      !!ts.findAncestor(
+        node,
+        (p) =>
+          ts.isMethodDeclaration(p) &&
+          p.parent === cls &&
+          !!(ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static),
+      ));
+  const members = cls.members.filter((member) =>
+    matches(member, target.name.text, isStatic),
+  );
+  if (!members.length && !isStatic && inheritedLookup(cls, target.name.text)) {
+    return { contract: "read" };
+  }
+  const method = members[0];
+  if (
+    members.length !== 1 ||
+    !method ||
+    !ts.isMethodDeclaration(method) ||
+    !method.body ||
+    ts.isComputedPropertyName(method.name)
+  ) {
+    return { contract: null };
+  }
+  return { method, contract: replayDecorator(method) };
+}
+
+export function methodContract(node: ts.CallExpression) {
+  const cached = calls.get(node);
+  if (cached) {
+    return cached;
+  }
+  const result = resolveCall(node);
+  calls.set(node, result);
+  return result;
 }

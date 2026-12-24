@@ -2,7 +2,12 @@ import ts from "typescript";
 import { databaseOperation, isBuilderChain } from "./database-operation.ts";
 import { databaseReceiver } from "./database-receiver.ts";
 import { declaration } from "./local-bindings.ts";
-import { queryBuilders, sqlExpressions, sqlTags } from "./query-contracts.ts";
+import {
+  importedOperator,
+  queryBuilders,
+  sqlExpressions,
+  sqlTags,
+} from "./query-contracts.ts";
 
 function insideDatabaseCall(node: ts.Node, stmt: ts.Statement): boolean {
   let parent = node.parent;
@@ -13,24 +18,6 @@ function insideDatabaseCall(node: ts.Node, stmt: ts.Statement): boolean {
     parent = parent.parent;
   }
   return false;
-}
-
-function importedOperator(
-  target: ts.Expression,
-  authorized: ReadonlySet<string>,
-): boolean {
-  if (!ts.isIdentifier(target)) {
-    return false;
-  }
-  const decl = declaration(target);
-  if (!decl || !ts.isImportSpecifier(decl) || ts.isTypeOnlyImportDeclaration(decl)) {
-    return false;
-  }
-  const spec = decl.parent.parent.parent.moduleSpecifier;
-  return (
-    ts.isStringLiteral(spec) &&
-    authorized.has(spec.text + ":" + (decl.propertyName ?? decl.name).text)
-  );
 }
 
 function parameterMethod(

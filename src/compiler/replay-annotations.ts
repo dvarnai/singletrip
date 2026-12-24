@@ -1,37 +1,7 @@
 import ts from "typescript";
+import { methodContract } from "./replay-classes.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
-
-// Scan trivia as tokens so text inside strings, line comments or another
-// comment cannot accidentally grant permission to replay.
-export function hasMarker(node: ts.Node, source: ts.SourceFile, marker: string): boolean {
-  const trivia = source.text.slice(node.getFullStart(), node.getStart(source));
-  if (!trivia.includes(marker)) {
-    return false;
-  }
-  const scanner = ts.createScanner(
-    ts.ScriptTarget.Latest,
-    false,
-    ts.LanguageVariant.Standard,
-    trivia,
-  );
-  let matched = false;
-  for (
-    let token = scanner.scan();
-    token !== ts.SyntaxKind.EndOfFileToken;
-    token = scanner.scan()
-  ) {
-    if (
-      token === ts.SyntaxKind.WhitespaceTrivia ||
-      token === ts.SyntaxKind.NewLineTrivia
-    ) {
-      continue;
-    }
-    matched =
-      token === ts.SyntaxKind.MultiLineCommentTrivia &&
-      scanner.getTokenText().slice(2, -2).trim() === marker;
-  }
-  return matched;
-}
+import { hasMarker } from "./replay-marker.ts";
 
 export function directExpression(stmt: ts.Statement): ts.Expression | undefined {
   if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.length === 1) {
@@ -43,13 +13,25 @@ export function directExpression(stmt: ts.Statement): ts.Expression | undefined 
   return undefined;
 }
 
+export function directCall(stmt: ts.Statement): ts.CallExpression | undefined {
+  const raw = directExpression(stmt);
+  if (!raw) {
+    return undefined;
+  }
+  const expr = unwrapExpression(raw);
+  const target = ts.isAwaitExpression(expr) ? unwrapExpression(expr.expression) : expr;
+  return ts.isCallExpression(target) ? target : undefined;
+}
+
 export function isBarrierStatement(stmt: ts.Statement, source: ts.SourceFile): boolean {
   const raw = directExpression(stmt);
   if (!raw) {
     return false;
   }
   const expr = unwrapExpression(raw);
+  const call = directCall(stmt);
   return (
+    (!!call && methodContract(call).contract === "barrier") ||
     hasMarker(stmt, source, "@singletrip-barrier") ||
     hasMarker(raw, source, "@singletrip-barrier") ||
     hasMarker(expr, source, "@singletrip-barrier") ||
@@ -100,6 +82,7 @@ export function isReplayable(
   source: ts.SourceFile,
 ): boolean {
   return (
+    (ts.isCallExpression(node) && methodContract(node).contract === "replay") ||
     hasReplayMarker(node, stmt, source, "@singletrip-replayable") ||
     (ts.isCallExpression(node) &&
       hasReplayMarker(node, stmt, source, "@singletrip-replayable write"))
@@ -114,7 +97,10 @@ export function isWriteHelper(node: ts.CallExpression): boolean {
     return false;
   }
   const source = node.getSourceFile();
-  if (hasReplayMarker(node, stmt, source, "@singletrip-replayable write")) {
+  if (
+    methodContract(node).contract === "write" ||
+    hasReplayMarker(node, stmt, source, "@singletrip-replayable write")
+  ) {
     return true;
   }
   const target = unwrapExpression(node.expression);

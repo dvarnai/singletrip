@@ -102,6 +102,7 @@ function checkFusedExamples() {
     example("README.md", "async function kyselyDebitWithDirective("),
     ...[
       "class DealCheckoutService",
+      "class ReservationWorkflow",
       "function debitForRoute(",
       "function loadLabel(",
       "function countRows(",
@@ -121,6 +122,7 @@ function checkFusedExamples() {
       "}",
     ].join("\n"),
   ]);
+  return snippets.length;
 }
 
 function checkPackedInspector() {
@@ -160,6 +162,8 @@ function checkConsumer() {
   prepareExamples();
   for (const file of [
     "entrypoints.mts",
+    "decorated-repository.mts",
+    "decorated-workflow.mts",
     "application.mts",
     "routers.mts",
     "drizzle.mts",
@@ -187,19 +191,27 @@ function checkConsumer() {
     cpSync(join(root, location), join(consumer, location), { recursive: true });
   }
   checkPackedInspector();
-  checkFusedExamples();
-  run([...tsc, "--noEmit", "entrypoints.mts"]);
+  const fusionExamples = checkFusedExamples();
+  run([
+    ...tsc,
+    "--noEmit",
+    "--allowImportingTsExtensions",
+    "entrypoints.mts",
+    "decorated-workflow.mts",
+  ]);
   // Drizzle's declarations also reference unrelated optional database drivers.
   run([...tsc, "--skipLibCheck", "drizzle.mts"]);
   run(["--import", "singletrip/register", "entrypoints.mts"]);
+  run(["--import", "singletrip/register", "decorated-workflow.mts"]);
   run(["drizzle.mjs"]);
+  return { fusionExamples };
 }
 
 try {
   installPackage();
-  checkConsumer();
+  const { fusionExamples } = checkConsumer();
   console.log(
-    "Verified nine packed entrypoints, the debug inspector, application contracts, seven typed examples and six fusion examples.",
+    `Verified nine packed entrypoints, Stage 3 decorators across modules, the debug inspector, application contracts, seven typed examples and ${fusionExamples} fusion examples.`,
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { localBindings } from "./local-bindings.ts";
 
@@ -8,7 +9,9 @@ function relativeSource(source: ts.SourceFile, path: string): ts.SourceFile | nu
   dependencies.set(source, files);
   const resolved = ts.resolveModuleName(
     path,
-    source.fileName,
+    source.fileName.startsWith("file:")
+      ? fileURLToPath(source.fileName)
+      : source.fileName,
     {
       moduleResolution: ts.ModuleResolutionKind.Bundler,
       allowImportingTsExtensions: true,

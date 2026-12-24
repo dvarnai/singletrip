@@ -1,5 +1,6 @@
 import { UntransformedFuseError } from "./errors/untransformed-fuse-error.ts";
 import { discoverFuseCoordinator } from "./fuse-plan-runner.ts";
+import { hasReplayContract } from "./replay-decorators.ts";
 import type { AsyncMethod } from "./types/async-method.ts";
 import type { FusedOptions } from "./types/fused-options.ts";
 
@@ -46,6 +47,9 @@ function decorateClass<TClass extends abstract new (...args: never[]) => object>
     const descriptor = Object.getOwnPropertyDescriptor(proto, key);
     if (descriptor && typeof descriptor.value === "function") {
       const fn = descriptor.value as AsyncMethod;
+      if (hasReplayContract(fn)) {
+        continue;
+      }
       if (
         fn.constructor.name === "AsyncFunction" ||
         (fn as unknown as { __singletripCompiled?: boolean }).__singletripCompiled

@@ -36,6 +36,7 @@ export type { MutationStepDescriptor } from "./core/interfaces/mutation-step-des
 export type { SchemaMetadataProvider } from "./core/interfaces/schema-metadata-provider.ts";
 export { KeyCoalescer } from "./core/key-coalescer.ts";
 export { normalizeQuerySource } from "./core/query-source.ts";
+export { barrier, replayable } from "./core/replay-decorators.ts";
 export { SingleTripCoordinator } from "./core/single-trip-coordinator.ts";
 export { SingleTripSession } from "./core/single-trip-session.ts";
 export {

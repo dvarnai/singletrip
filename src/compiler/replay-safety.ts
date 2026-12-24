@@ -9,11 +9,12 @@ import {
 } from "./database-operation.ts";
 import {
   directExpression,
+  directCall,
   isBarrierStatement,
   isReplayable,
   isWriteHelper,
 } from "./replay-annotations.ts";
-import { isReplayableClass } from "./replay-classes.ts";
+import { isReplayableClass, methodContract } from "./replay-classes.ts";
 import { isQueryExpression } from "./query-expressions.ts";
 import { isGlobal } from "./local-bindings.ts";
 import {
@@ -162,26 +163,61 @@ function checkInvocation(
       source,
       'Call to "' +
         callName(target) +
-        '" may run twice during capture and replay. For queries use a typed session proxy. Mark this call /* @singletrip-replayable */ only if safe to repeat. ' +
-        "Move effects outside fusion or put them in a separate /* @singletrip-barrier */ statement.",
+        '" may run twice during capture and replay. For queries use a typed session proxy. Use @replayable on the method or /* @singletrip-replayable */ here only if safe to repeat. ' +
+        "Move effects outside fusion, decorate a method with @barrier or use a separate /* @singletrip-barrier */ statement.",
     );
+  }
+}
+
+function checkBarrierNode(
+  node: ts.Node,
+  stmt: ts.Statement,
+  source: ts.SourceFile,
+  checkArguments: boolean,
+): void {
+  if (
+    ts.isCallExpression(node) &&
+    (databaseOperation(node) ||
+      isWriteHelper(node) ||
+      (checkArguments && methodContract(node).contract === "replay"))
+  ) {
+    reject(
+      node,
+      source,
+      "Keep database calls in a separate statement from @barrier or /* @singletrip-barrier */.",
+    );
+  }
+  if (
+    checkArguments &&
+    (ts.isCallExpression(node) ||
+      ts.isNewExpression(node) ||
+      ts.isTaggedTemplateExpression(node))
+  ) {
+    checkInvocation(node, stmt, source);
   }
 }
 
 function assertStatementSafe(stmt: ts.Statement, source: ts.SourceFile): void {
   const barrier = isBarrierStatement(stmt, source);
+  const root = directCall(stmt);
+  const declaredBarrier = root && methodContract(root).contract === "barrier";
   const visit = (node: ts.Node): void => {
     if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) {
       return;
     }
+    if (
+      ts.isCallExpression(node) &&
+      node !== root &&
+      methodContract(node).contract === "barrier"
+    ) {
+      reject(
+        node,
+        source,
+        "Use @barrier calls in a separate top-level statement outside capture and replay.",
+      );
+    }
     if (barrier) {
-      if (ts.isCallExpression(node) && databaseOperation(node)) {
-        reject(
-          node,
-          source,
-          "Keep database calls in a separate statement from /* @singletrip-barrier */.",
-        );
-      }
+      checkBarrierNode(node, stmt, source, !!declaredBarrier && node !== root);
     } else if (
       ts.isAwaitExpression(node) &&
       !ts.isCallExpression(unwrapExpression(node.expression))
