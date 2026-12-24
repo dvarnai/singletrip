@@ -1,52 +1,10 @@
 import ts from "typescript";
 import { databaseReceiver } from "./database-receiver.ts";
-import { directQuery } from "./direct-query.ts";
-import { importedOperator, sqlExpressions, sqlTags } from "./query-contracts.ts";
+import { directQuery, queryKind } from "./direct-query.ts";
+import { QueryWrapperValues } from "./query-wrapper-values.ts";
 import { decoratorName } from "./replay-decorators.ts";
+import type { QueryWrapperValue } from "./types/query-wrapper-value.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
-
-// Inspect the *entire* wrapper. Do not infer safety from a SQL-looking call
-// somewhere inside a method, a method name or a declared Promise result.
-function dataArgument(arg: ts.Expression): boolean {
-  const expr = unwrapExpression(arg);
-  if (
-    ts.isIdentifier(expr) ||
-    ts.isLiteralExpression(expr) ||
-    expr.kind === ts.SyntaxKind.TrueKeyword ||
-    expr.kind === ts.SyntaxKind.FalseKeyword ||
-    expr.kind === ts.SyntaxKind.NullKeyword
-  ) {
-    return true;
-  }
-  if (ts.isPropertyAccessExpression(expr)) {
-    return dataArgument(expr.expression);
-  }
-  if (ts.isObjectLiteralExpression(expr)) {
-    return expr.properties.every(
-      (prop) =>
-        (ts.isShorthandPropertyAssignment(prop) && !prop.objectAssignmentInitializer) ||
-        (ts.isPropertyAssignment(prop) &&
-          !ts.isComputedPropertyName(prop.name) &&
-          dataArgument(prop.initializer)),
-    );
-  }
-  if (ts.isArrayLiteralExpression(expr)) {
-    return expr.elements.every(dataArgument);
-  }
-  if (ts.isCallExpression(expr)) {
-    return (
-      importedOperator(expr.expression, sqlExpressions) &&
-      expr.arguments.every(dataArgument)
-    );
-  }
-  if (ts.isTaggedTemplateExpression(expr) && importedOperator(expr.tag, sqlTags)) {
-    return (
-      ts.isNoSubstitutionTemplateLiteral(expr.template) ||
-      expr.template.templateSpans.every((span) => dataArgument(span.expression))
-    );
-  }
-  return false;
-}
 
 function safeReceiver(owner: ts.Expression): boolean {
   // A known factory can bind a session outside a workflow. Constructing it
@@ -75,8 +33,8 @@ function safeReceiver(owner: ts.Expression): boolean {
   );
 }
 
-function simpleCall(call: ts.CallExpression): boolean {
-  if (call.questionDotToken || !call.arguments.every(dataArgument)) {
+function simpleCall(call: ts.CallExpression, values: QueryWrapperValues): boolean {
+  if (call.questionDotToken || !call.arguments.every((arg) => values.argument(arg))) {
     return false;
   }
   const target = call.expression;
@@ -84,37 +42,109 @@ function simpleCall(call: ts.CallExpression): boolean {
     return false;
   }
   const owner = target.expression;
-  return ts.isCallExpression(owner) ? simpleCall(owner) : safeReceiver(owner);
+  if (ts.isCallExpression(owner)) {
+    return simpleCall(owner, values);
+  }
+  if (target.name.text === "query") {
+    // The second or third argument can be a driver callback. Its name alone
+    // provides no evidence that invoking it during both passes is safe.
+    const params = call.arguments[1];
+    if (call.arguments.length > 2 || (params && values.inspect(params) !== "array")) {
+      return false;
+    }
+  }
+  return safeReceiver(owner);
 }
 
-function inspect(method: ts.MethodDeclaration): "read" | "write" | null {
-  const statements = method.body?.statements;
-  if (
-    statements?.length !== 1 ||
-    method.asteriskToken ||
-    ts.getDecorators(method)?.some((dec) => decoratorName(dec) !== "replayable") ||
-    method.parameters.some((p) => !!p.initializer || !ts.isIdentifier(p.name))
-  ) {
-    return null;
+export function directResultKind(call: ts.CallExpression): QueryWrapperValue {
+  const target = call.expression;
+  if (!ts.isPropertyAccessExpression(target) || target.name.text === "mutate") {
+    return "opaque";
   }
-  const stmt = statements[0];
-  if (!stmt || !ts.isReturnStatement(stmt) || !stmt.expression) {
-    return null;
+  if (target.name.text === "query") {
+    return "result";
   }
-  const returned = unwrapExpression(stmt.expression);
-  const expr = ts.isAwaitExpression(returned)
-    ? unwrapExpression(returned.expression)
-    : returned;
-  return ts.isCallExpression(expr) && simpleCall(expr) ? directQuery(expr) : null;
+  return ["findFirst", "executeTakeFirst", "executeTakeFirstOrThrow"].includes(
+    target.name.text,
+  )
+    ? "row"
+    : "rows";
 }
 
-const cache = new WeakMap<ts.MethodDeclaration, "read" | "write" | null>();
-export function inferQueryMethod(method: ts.MethodDeclaration): "read" | "write" | null {
+// Walk the entire method in order. A repository call occupies one position in
+// the outer stage, so it must describe reads or one terminal write, never both.
+function inspect(statements: readonly ts.Statement[]): {
+  operation: "read" | "write";
+  result: QueryWrapperValue;
+} | null {
+  const state: { operation: "read" | "write" | null } = { operation: null };
+  const values = new QueryWrapperValues();
+  const query = (call: ts.CallExpression): QueryWrapperValue | null => {
+    if (!simpleCall(call, values)) {
+      return null;
+    }
+    const result = directResultKind(call);
+    let kind = directQuery(call);
+    const sql = call.arguments[0];
+    if (kind && result === "result" && sql) {
+      kind = queryKind(values.literal(sql) ?? sql);
+    }
+    if (!kind || state.operation === "write" || (state.operation && kind === "write")) {
+      return null;
+    }
+    state.operation = kind;
+    return result;
+  };
+
+  for (const statement of statements) {
+    if (
+      ts.isReturnStatement(statement) &&
+      statement === statements.at(-1) &&
+      statement.expression
+    ) {
+      const expr = unwrapExpression(statement.expression);
+      const result =
+        ts.isCallExpression(expr) && directQuery(expr)
+          ? query(expr)
+          : values.inspect(expr, query);
+      const { operation } = state;
+      return result && result !== "input" && result !== "array" && operation
+        ? { operation, result }
+        : null;
+    }
+    if (
+      !ts.isVariableStatement(statement) ||
+      !(statement.declarationList.flags & ts.NodeFlags.Const)
+    ) {
+      return null;
+    }
+    for (const decl of statement.declarationList.declarations) {
+      const value = decl.initializer && values.inspect(decl.initializer, query);
+      if (!value || !values.declareBinding(decl.name, value, decl.initializer)) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+const cache = new WeakMap<ts.MethodDeclaration, ReturnType<typeof inspect>>();
+export function inferredMethod(method: ts.MethodDeclaration) {
   const known = cache.get(method);
   if (known !== undefined) {
     return known;
   }
-  const result = inspect(method);
+  const result =
+    method.body &&
+    !method.asteriskToken &&
+    !ts.getDecorators(method)?.some((dec) => decoratorName(dec) !== "replayable") &&
+    method.parameters.every((p) => !p.initializer && ts.isIdentifier(p.name))
+      ? inspect(method.body.statements)
+      : null;
   cache.set(method, result);
   return result;
+}
+
+export function inferQueryMethod(method: ts.MethodDeclaration): "read" | "write" | null {
+  return inferredMethod(method)?.operation ?? null;
 }

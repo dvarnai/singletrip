@@ -227,7 +227,20 @@ export function createCteSymbolicResult(stepId: string): unknown {
           if (isCteColumnToken(mapped)) {
             const nextCard =
               mapped.__singletripCteToken === "poisoned" ? "poisoned" : "set";
-            return [createCteColumnToken(mapped.stepId, mapped.propertyPath, nextCard)];
+            const projection = [
+              createCteColumnToken(mapped.stepId, mapped.propertyPath, nextCard),
+            ];
+            // A direct column map has exactly one value per source row. Retain
+            // that provenance so an empty-list guard becomes SQL EXISTS rather
+            // than testing the truthiness of the capture placeholder.
+            if (
+              nextCard === "set" &&
+              mapped.stepId === stepId &&
+              mapped.propertyPath.length === 1
+            ) {
+              Object.defineProperty(projection, CTE_STEP_ID_SYMBOL, { value: stepId });
+            }
+            return projection;
           }
           const tainted = isPoisonedCteValue(mapped);
           if (tainted !== null) {

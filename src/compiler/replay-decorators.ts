@@ -1,36 +1,12 @@
 import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
-import { declaration } from "./local-bindings.ts";
-import { resolveNamedImport } from "./relative-declarations.ts";
+import { resolveReference } from "./relative-declarations.ts";
+import { unwrapExpression } from "./unwrap-expression.ts";
 import type { ReplayContract } from "./types/replay-contract.ts";
 
 function decoratorOrigin(target: ts.Expression): string | undefined {
-  if (ts.isIdentifier(target)) {
-    const binding = declaration(target);
-    if (
-      !binding ||
-      !ts.isImportSpecifier(binding) ||
-      ts.isTypeOnlyImportDeclaration(binding)
-    ) {
-      return undefined;
-    }
-    const origin = resolveNamedImport(binding, new Set());
-    return typeof origin === "string" ? origin : undefined;
-  }
-  if (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression)) {
-    const binding = declaration(target.expression);
-    if (
-      binding &&
-      ts.isNamespaceImport(binding) &&
-      !ts.isTypeOnlyImportDeclaration(binding)
-    ) {
-      const specifier = binding.parent.parent.moduleSpecifier;
-      if (ts.isStringLiteral(specifier)) {
-        return specifier.text + ":" + target.name.text;
-      }
-    }
-  }
-  return undefined;
+  const origin = resolveReference(target);
+  return typeof origin === "string" ? origin : undefined;
 }
 
 export function decoratorName(dec: ts.Decorator): string | undefined {
@@ -118,59 +94,53 @@ export function hasContractDecorators(code: string, fileName: string): boolean {
   function visit(node: ts.Node): boolean {
     if (ts.isDecorator(node)) {
       const name = decoratorName(node);
-      return name === "replayable" || name === "barrier";
+      return name === "replayable" || name === "barrier" || isFusedDecorator(node);
     }
     return !!ts.forEachChild(node, visit);
   }
   return visit(source);
 }
 
-export function parseFusedDecoratorMaxStages(
-  node: ts.ClassDeclaration | ts.MethodDeclaration,
-): number | null {
-  for (const dec of ts.getDecorators(node) ?? []) {
-    const expr = dec.expression;
-    const target = ts.isCallExpression(expr) ? expr.expression : expr;
-    const name = decoratorName(dec);
-    if (
-      name !== "fused" &&
-      (name || !ts.isIdentifier(target) || target.text !== "fused")
-    ) {
+// An immutable alias may name the decorator itself or a configured factory
+// result. Preserve the actual call so its options still undergo validation.
+export function fusedApplication(
+  dec: ts.Decorator,
+): ts.Decorator | ts.CallExpression | undefined {
+  let expr = unwrapExpression(dec.expression);
+  const seen = new Set<ts.Node>();
+  let application: ts.Decorator | ts.CallExpression = dec;
+  while (!seen.has(expr)) {
+    seen.add(expr);
+    if (ts.isCallExpression(expr)) {
+      if (ts.isCallExpression(application)) {
+        return undefined;
+      }
+      application = expr;
+      expr = unwrapExpression(expr.expression);
       continue;
     }
-    const arg = ts.isCallExpression(expr) ? expr.arguments[0] : undefined;
-    if (arg && ts.isObjectLiteralExpression(arg)) {
-      for (const prop of arg.properties) {
-        if (
-          ts.isPropertyAssignment(prop) &&
-          ts.isIdentifier(prop.name) &&
-          prop.name.text === "maxStages" &&
-          ts.isNumericLiteral(prop.initializer)
-        ) {
-          return Number(prop.initializer.text);
-        }
-      }
+    const resolved = resolveReference(expr);
+    if (
+      resolved === "singletrip:fused" ||
+      (!resolved && ts.isIdentifier(expr) && expr.text === "fused")
+    ) {
+      return application;
     }
-    return 1;
+    if (
+      !resolved ||
+      typeof resolved === "string" ||
+      !ts.isVariableDeclaration(resolved) ||
+      !ts.isVariableDeclarationList(resolved.parent) ||
+      !(resolved.parent.flags & ts.NodeFlags.Const) ||
+      !resolved.initializer
+    ) {
+      return undefined;
+    }
+    expr = unwrapExpression(resolved.initializer);
   }
-  return null;
+  return undefined;
 }
 
-export function methodStagesFor(
-  member: ts.MethodDeclaration,
-  inherited: number | null,
-  directive: number | null,
-): number | null {
-  const explicit = parseFusedDecoratorMaxStages(member);
-  const contract = replayDecorator(member);
-  if (contract === "barrier" && (explicit !== null || directive !== null)) {
-    const source = member.getSourceFile();
-    const line = source.getLineAndCharacterOfPosition(member.getStart(source)).line + 1;
-    throw new UnfusableBarrierError(
-      source.fileName + ":" + String(line),
-      "An @barrier method cannot also be fused.",
-    );
-  }
-  // An explicit helper keeps its original body inside a class-wide @fused.
-  return explicit ?? (contract ? null : inherited);
+export function isFusedDecorator(dec: ts.Decorator): boolean {
+  return !!fusedApplication(dec);
 }

@@ -17,7 +17,8 @@
     "dist",
     "docs",
     "compiler-contracts.json",
-    ".agents/skills/singletrip-debug"
+    ".agents/skills/singletrip-debug",
+    ".agents/skills/singletrip-fusion"
   ],
   "exports": {
     ".": {
@@ -62,6 +63,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "inspect:fusion": "node --experimental-strip-types scripts/inspect-fusion.mjs",
     "benchmark:load": "npm run build && node scripts/benchmark-load.mjs",
     "benchmark:reads": "npm run build && node scripts/benchmark-reads.mjs",
     "prepack": "npm run build",

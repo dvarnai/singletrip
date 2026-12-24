@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { mayContainFusion } from "./fusion-opt-in.ts";
 import type { EsbuildPluginBuild } from "./interfaces/esbuild-plugin-build.ts";
 import type { SingleTripEsbuildPlugin } from "./interfaces/single-trip-esbuild-plugin.ts";
 import type { SingleTripRollupPlugin } from "./interfaces/single-trip-rollup-plugin.ts";
 import type { SingleTripVitePlugin } from "./interfaces/single-trip-vite-plugin.ts";
+import { matchesModule } from "./module-filter.ts";
 import { encodeInlineSourceMapComment } from "./source-map-v3.ts";
 import { transformSingleTripFused } from "./transform-fused.ts";
 import type { BundlerPluginOptions } from "./types/bundler-plugin-options.ts";
@@ -21,10 +23,20 @@ function shouldTransformModule(
 ): boolean {
   const include = options?.include ?? DEFAULT_INCLUDE;
   const exclude = options?.exclude ?? DEFAULT_EXCLUDE;
-  if (exclude.test(filePath)) {
-    return false;
+  return !matchesModule(exclude, filePath) && matchesModule(include, filePath);
+}
+
+function transformModule(code: string, fileName: string, options?: BundlerPluginOptions) {
+  if (!options?.onReport && !mayContainFusion(code)) {
+    return null;
   }
-  return include.test(filePath);
+  const { onReport, runtimeImportSpecifier, sourcemap } = options ?? {};
+  return transformSingleTripFused(code, {
+    fileName,
+    ...(onReport ? { onReport } : {}),
+    ...(runtimeImportSpecifier ? { runtimeImportSpecifier } : {}),
+    ...(sourcemap !== undefined ? { sourcemap } : {}),
+  });
 }
 
 function inferEsbuildLoader(filePath: string): "ts" | "tsx" | "js" | "jsx" {
@@ -51,14 +63,8 @@ export function singleTripVitePlugin(
       if (!shouldTransformModule(cleanId, options)) {
         return null;
       }
-      const result = transformSingleTripFused(code, {
-        fileName: cleanId,
-        ...(options?.sourcemap !== undefined ? { sourcemap: options.sourcemap } : {}),
-        ...(options?.runtimeImportSpecifier
-          ? { runtimeImportSpecifier: options.runtimeImportSpecifier }
-          : {}),
-      });
-      return result.transformed ? { code: result.code, map: result.map } : null;
+      const result = transformModule(code, cleanId, options);
+      return result?.transformed ? { code: result.code, map: result.map } : null;
     },
   };
 }
@@ -87,14 +93,8 @@ export function singleTripEsbuildPlugin(
           return null;
         }
         const rawSource = await readFile(args.path, "utf8");
-        const result = transformSingleTripFused(rawSource, {
-          fileName: args.path,
-          ...(options?.sourcemap !== undefined ? { sourcemap: options.sourcemap } : {}),
-          ...(options?.runtimeImportSpecifier
-            ? { runtimeImportSpecifier: options.runtimeImportSpecifier }
-            : {}),
-        });
-        if (!result.transformed) {
+        const result = transformModule(rawSource, args.path, options);
+        if (!result?.transformed) {
           return null;
         }
         const contents = result.map

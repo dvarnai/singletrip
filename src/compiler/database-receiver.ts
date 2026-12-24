@@ -1,8 +1,15 @@
 import ts from "typescript";
-import { localBindings } from "./local-bindings.ts";
+import { singleDeclaration } from "./local-bindings.ts";
 import { receiverTypes, sessionFactories } from "./query-contracts.ts";
-import { resolveExport, resolveNamedImport } from "./relative-declarations.ts";
+import {
+  concreteClass,
+  constructorClass,
+  receiverField,
+  thisClass,
+} from "./receiver-class.ts";
+import { resolveReference, resolveTypeOrigin } from "./relative-declarations.ts";
 import type { DatabaseReceiver } from "./types/database-receiver.ts";
+import type { ReceiverOrigin } from "./types/receiver-origin.ts";
 
 const clients = new Map<DatabaseReceiver, DatabaseReceiver>([
   ["sqlSession", "client"],
@@ -18,11 +25,16 @@ export function isSession(receiver: DatabaseReceiver | null): boolean {
 }
 
 function property(
-  receiver: DatabaseReceiver | undefined,
+  receiver: ReceiverOrigin | undefined,
   key: string,
-): DatabaseReceiver | undefined {
+  seen: Set<ts.Node>,
+  isStatic = false,
+): ReceiverOrigin | undefined {
   if (!receiver) {
     return undefined;
+  }
+  if (typeof receiver !== "string") {
+    return fromBinding(receiverField(receiver, key, isStatic), seen);
   }
   if (key === "db") {
     return clients.get(receiver);
@@ -37,16 +49,10 @@ function property(
 }
 
 function importedType(
-  origin: string | ts.Declaration | undefined,
+  origin: string,
   args: readonly ts.TypeNode[] | undefined,
   seen: Set<ts.Node>,
 ): DatabaseReceiver | undefined {
-  if (!origin) {
-    return undefined;
-  }
-  if (typeof origin !== "string") {
-    return ts.isTypeAliasDeclaration(origin) ? fromType(origin.type, seen) : undefined;
-  }
   const kind = receiverTypes.get(origin);
   if (kind !== "session" && kind !== "managed") {
     return kind;
@@ -76,14 +82,7 @@ function importedType(
   return "session";
 }
 
-function singleDeclaration(node: ts.Node) {
-  const declarations = localBindings(node.getSourceFile()).getSymbolAtLocation(
-    node,
-  )?.declarations;
-  return declarations?.length === 1 ? declarations[0] : undefined;
-}
-
-function fromType(type: ts.TypeNode, seen: Set<ts.Node>): DatabaseReceiver | undefined {
+function fromType(type: ts.TypeNode, seen: Set<ts.Node>): ReceiverOrigin | undefined {
   if (seen.has(type)) {
     return undefined;
   }
@@ -94,49 +93,34 @@ function fromType(type: ts.TypeNode, seen: Set<ts.Node>): DatabaseReceiver | und
   if (ts.isIndexedAccessTypeNode(type) && ts.isLiteralTypeNode(type.indexType)) {
     const key = type.indexType.literal;
     if (ts.isStringLiteral(key)) {
-      return property(fromType(type.objectType, seen), key.text);
+      return property(fromType(type.objectType, seen), key.text, seen);
     }
   }
-  if (
-    ts.isImportTypeNode(type) &&
-    !type.isTypeOf &&
-    type.qualifier &&
-    ts.isIdentifier(type.qualifier) &&
-    ts.isLiteralTypeNode(type.argument) &&
-    ts.isStringLiteral(type.argument.literal)
-  ) {
-    return importedType(
-      resolveExport(
-        type.getSourceFile(),
-        type.argument.literal.text,
-        type.qualifier.text,
-        seen,
-      ),
-      type.typeArguments,
-      seen,
-    );
+  if (ts.isTypeLiteralNode(type)) {
+    return type;
   }
-  if (!ts.isTypeReferenceNode(type) || !ts.isIdentifier(type.typeName)) {
+  if (!ts.isTypeReferenceNode(type) && !ts.isImportTypeNode(type)) {
     return undefined;
   }
-  const decl = singleDeclaration(type.typeName);
-  if (decl && ts.isImportSpecifier(decl)) {
-    return importedType(resolveNamedImport(decl, seen), type.typeArguments, seen);
+  const origin = resolveTypeOrigin(type);
+  if (typeof origin === "string") {
+    return importedType(origin, type.typeArguments, seen);
   }
-  if (decl && ts.isTypeAliasDeclaration(decl)) {
-    return fromType(decl.type, seen);
+  if (origin && ts.isTypeAliasDeclaration(origin)) {
+    return fromType(origin.type, seen);
   }
-  return undefined;
+  return origin && ts.isInterfaceDeclaration(origin) ? origin : concreteClass(origin);
 }
 
 function fromBinding(
   decl: ts.Declaration | undefined,
   seen: Set<ts.Node>,
-): DatabaseReceiver | undefined {
-  if (!decl) {
+): ReceiverOrigin | undefined {
+  if (!decl || seen.has(decl)) {
     return undefined;
   }
-  if (ts.isParameter(decl)) {
+  seen.add(decl);
+  if (ts.isParameter(decl) || ts.isPropertySignature(decl)) {
     // A caller can override a default argument. Its initializer alone cannot
     // authorize an otherwise untyped parameter.
     return decl.type && fromType(decl.type, seen);
@@ -162,12 +146,8 @@ function fromBinding(
     !decl.dotDotDotToken
   ) {
     const key = decl.propertyName ?? decl.name;
-    const container = decl.parent.parent;
-    if (
-      ts.isIdentifier(key) &&
-      (ts.isParameter(container) || ts.isVariableDeclaration(container))
-    ) {
-      return property(fromBinding(container, seen), key.text);
+    if (ts.isIdentifier(key) || ts.isStringLiteral(key)) {
+      return property(fromBinding(decl.parent.parent, seen), key.text, seen);
     }
   }
   return undefined;
@@ -176,7 +156,7 @@ function fromBinding(
 function resolveReceiver(
   node: ts.Expression,
   seen: Set<ts.Node>,
-): DatabaseReceiver | undefined {
+): ReceiverOrigin | undefined {
   if (seen.has(node)) {
     return undefined;
   }
@@ -191,32 +171,44 @@ function resolveReceiver(
   if (ts.isIdentifier(node)) {
     return fromBinding(singleDeclaration(node), seen);
   }
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-    const fn = singleDeclaration(node.expression);
-    if (fn && ts.isImportSpecifier(fn) && !ts.isTypeOnlyImportDeclaration(fn)) {
-      const origin = resolveNamedImport(fn, seen);
-      const kind = typeof origin === "string" ? sessionFactories.get(origin) : undefined;
-      if (kind === "wrapRelational") {
-        const first = node.arguments[0];
-        return first && resolveReceiver(first, seen) === "managedSql"
-          ? "managedRelational"
-          : "relationalSession";
-      }
-      return kind;
+  if (ts.isNewExpression(node)) {
+    return constructorClass(node.expression);
+  }
+  if (node.kind === ts.SyntaxKind.ThisKeyword) {
+    return thisClass(node);
+  }
+  if (ts.isCallExpression(node)) {
+    const origin = resolveReference(node.expression);
+    const kind = typeof origin === "string" ? sessionFactories.get(origin) : undefined;
+    if (kind === "wrapRelational") {
+      const first = node.arguments[0];
+      return first && resolveReceiver(first, seen) === "managedSql"
+        ? "managedRelational"
+        : "relationalSession";
     }
+    return kind;
   }
   if (ts.isPropertyAccessExpression(node)) {
-    if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
-      return fromBinding(singleDeclaration(node.name), seen);
-    }
-    return property(resolveReceiver(node.expression, seen), node.name.text);
+    const owner = resolveReceiver(node.expression, seen);
+    const isStatic =
+      node.expression.kind === ts.SyntaxKind.ThisKeyword &&
+      !!ts.findAncestor(
+        node,
+        (p) =>
+          ts.isMethodDeclaration(p) &&
+          p.parent === owner &&
+          !!(ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static),
+      );
+    return property(owner, node.name.text, seen, isStatic);
   }
   return undefined;
 }
 
-const receivers = new WeakMap<ts.Expression, DatabaseReceiver | null>();
+// Both query and method checks inspect the same receiver. Sharing the walk
+// also gives destructured dependencies and direct property access identical rules.
+const receivers = new WeakMap<ts.Expression, ReceiverOrigin | null>();
 
-export function databaseReceiver(node: ts.Expression): DatabaseReceiver | null {
+function receiverOf(node: ts.Expression) {
   const cached = receivers.get(node);
   if (cached !== undefined) {
     return cached;
@@ -224,4 +216,16 @@ export function databaseReceiver(node: ts.Expression): DatabaseReceiver | null {
   const result = resolveReceiver(node, new Set()) ?? null;
   receivers.set(node, result);
   return result;
+}
+
+export function databaseReceiver(node: ts.Expression): DatabaseReceiver | null {
+  const result = receiverOf(node);
+  return typeof result === "string" ? result : null;
+}
+
+export function instanceClass(node: ts.Expression) {
+  const result = receiverOf(node);
+  return result && typeof result !== "string" && ts.isClassDeclaration(result)
+    ? result
+    : undefined;
 }

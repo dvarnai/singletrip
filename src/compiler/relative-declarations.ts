@@ -1,107 +1,186 @@
-import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { localBindings } from "./local-bindings.ts";
+import { localBindings, singleDeclaration } from "./local-bindings.ts";
+import { projectSource } from "./project-sources.ts";
 
-const dependencies = new WeakMap<ts.SourceFile, Map<string, ts.SourceFile | null>>();
-
-function relativeSource(source: ts.SourceFile, path: string): ts.SourceFile | null {
-  const files = dependencies.get(source) ?? new Map<string, ts.SourceFile | null>();
-  dependencies.set(source, files);
-  const resolved = ts.resolveModuleName(
-    path,
-    source.fileName.startsWith("file:")
-      ? fileURLToPath(source.fileName)
-      : source.fileName,
-    {
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      allowImportingTsExtensions: true,
-    },
-    ts.sys,
-  ).resolvedModule;
-  if (
-    !resolved ||
-    resolved.isExternalLibraryImport ||
-    !/\.[cm]?tsx?$/iu.test(resolved.resolvedFileName)
-  ) {
-    return null;
-  }
-  const file = resolved.resolvedFileName;
-  const cached = files.get(file);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const text = ts.sys.readFile(file);
-  const dependency =
-    text === undefined
-      ? null
-      : ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  files.set(file, dependency);
-  if (dependency) {
-    dependencies.set(dependency, files);
-  }
-  return dependency;
+function splitName(target: ts.EntityName): string[] {
+  return ts.isIdentifier(target)
+    ? [target.text]
+    : [...splitName(target.left), target.right.text];
 }
 
-// Follow only the requested relative declaration. A fresh transform owns a
-// fresh cache, so changing a shared alias cannot leave a stale trusted type.
-export function resolveExport(
-  source: ts.SourceFile,
-  path: string,
-  name: string,
-  seen: Set<ts.Node>,
-): ts.Declaration | string | undefined {
-  if (!/^\.{1,2}\//u.test(path)) {
-    return path + ":" + name;
+// Each lookup follows just the requested name. The binder supplies explicit
+// exports and local aliases. We resolve stars ourselves because binding a file
+// with noResolve deliberately leaves all of its imported modules unresolved.
+class ReferenceResolver {
+  private readonly aliases = new Set<ts.Declaration>();
+  private readonly stars = new Map<ts.SourceFile, Set<string>>();
+
+  private readonly typesAllowed: boolean;
+
+  public constructor(typesAllowed: boolean) {
+    this.typesAllowed = typesAllowed;
   }
-  const target = relativeSource(source, path);
-  if (!target) {
-    return undefined;
+
+  public lookup(target: ts.Expression | ts.EntityName, names: string[] = []) {
+    while (ts.isPropertyAccessExpression(target) || ts.isQualifiedName(target)) {
+      if (ts.isQualifiedName(target)) {
+        names.unshift(target.right.text);
+        target = target.left;
+      } else {
+        names.unshift(target.name.text);
+        target = target.expression;
+      }
+    }
+    if (!ts.isIdentifier(target)) {
+      return undefined;
+    }
+    const binding = singleDeclaration(target);
+    return binding && this.follow(binding, names);
   }
-  const checker = localBindings(target);
-  const moduleSymbol = checker.getSymbolAtLocation(target);
-  if (!moduleSymbol) {
-    return undefined;
+
+  public module(spec: ts.Expression | undefined, names: string[]) {
+    if (!spec || !ts.isStringLiteral(spec) || names.length === 0) {
+      return null;
+    }
+    const source = projectSource(spec.getSourceFile(), spec.text);
+    if (typeof source === "string") {
+      const [name] = names;
+      return name && names.length === 1 && !name.includes(":")
+        ? source + ":" + name
+        : null;
+    }
+    return source && this.member(source, names);
   }
-  const symbol = checker
-    .getExportsOfModule(moduleSymbol)
-    .find((entry) => entry.name === name);
-  const decl = symbol?.declarations?.length === 1 ? symbol.declarations[0] : undefined;
-  if (!decl || seen.has(decl)) {
-    return undefined;
+
+  private member(source: ts.SourceFile, names: string[]) {
+    const [name, ...tail] = names;
+    if (!name) {
+      return null;
+    }
+    const symbol = localBindings(source).getSymbolAtLocation(source);
+    const explicit = symbol?.exports?.get(ts.escapeLeadingUnderscores(name));
+    if (explicit) {
+      const decl =
+        explicit.declarations?.length === 1 ? explicit.declarations[0] : undefined;
+      return decl ? this.follow(decl, tail) : null;
+    }
+    if (name === "default") {
+      return undefined;
+    }
+    return this.starExports(source, names);
   }
-  if (ts.isExportSpecifier(decl)) {
-    seen.add(decl);
-    const specifier = decl.parent.parent.moduleSpecifier;
-    if (specifier && ts.isStringLiteral(specifier)) {
-      return resolveExport(
-        target,
-        specifier.text,
+
+  // Missing (undefined) is harmless in a star branch. An ambiguous or
+  // unreadable branch (null) cannot be superseded by another star.
+  private starExports(
+    source: ts.SourceFile,
+    names: string[],
+  ): ts.Declaration | string | null | undefined {
+    const key = JSON.stringify(names);
+    const visited = this.stars.get(source) ?? new Set<string>();
+    if (visited.has(key)) {
+      return undefined;
+    }
+    visited.add(key);
+    this.stars.set(source, visited);
+    let result: ts.Declaration | string | undefined;
+    for (const stmt of source.statements) {
+      if (
+        !ts.isExportDeclaration(stmt) ||
+        stmt.exportClause ||
+        (stmt.isTypeOnly && !this.typesAllowed)
+      ) {
+        continue;
+      }
+      const candidate = this.module(stmt.moduleSpecifier, names);
+      if (candidate === null || (result && candidate && candidate !== result)) {
+        return null;
+      }
+      result ??= candidate;
+    }
+    return result;
+  }
+
+  private follow(
+    decl: ts.Declaration,
+    names: string[],
+  ): ts.Declaration | string | null | undefined {
+    if (
+      this.aliases.has(decl) ||
+      (!this.typesAllowed && ts.isTypeOnlyImportOrExportDeclaration(decl))
+    ) {
+      return undefined;
+    }
+    this.aliases.add(decl);
+    try {
+      return this.binding(decl, names);
+    } finally {
+      this.aliases.delete(decl);
+    }
+  }
+
+  private binding(
+    decl: ts.Declaration,
+    names: string[],
+  ): ts.Declaration | string | null | undefined {
+    if (ts.isImportSpecifier(decl)) {
+      return this.module(decl.parent.parent.parent.moduleSpecifier, [
         (decl.propertyName ?? decl.name).text,
-        seen,
-      );
+        ...names,
+      ]);
     }
-    const local = checker.getExportSpecifierLocalTargetSymbol(decl)?.declarations;
-    if (local?.length === 1) {
-      const first = local[0];
-      return first && ts.isImportSpecifier(first)
-        ? resolveNamedImport(first, seen)
-        : first;
+    if (ts.isImportClause(decl)) {
+      return this.module(decl.parent.moduleSpecifier, ["default", ...names]);
     }
-    return undefined;
+    if (ts.isNamespaceImport(decl)) {
+      return this.module(decl.parent.parent.moduleSpecifier, names);
+    }
+    if (ts.isNamespaceExport(decl)) {
+      return this.module(decl.parent.moduleSpecifier, names);
+    }
+    if (ts.isExportAssignment(decl)) {
+      return this.lookup(decl.expression, names);
+    }
+    if (ts.isExportSpecifier(decl)) {
+      const spec = decl.parent.parent.moduleSpecifier;
+      if (spec) {
+        return this.module(spec, [(decl.propertyName ?? decl.name).text, ...names]);
+      }
+      const local = localBindings(
+        decl.getSourceFile(),
+      ).getExportSpecifierLocalTargetSymbol(decl)?.declarations;
+      return local?.length === 1 && local[0] ? this.follow(local[0], names) : null;
+    }
+    return names.length === 0 ? decl : null;
   }
-  return decl;
 }
 
-export function resolveNamedImport(decl: ts.ImportSpecifier, seen: Set<ts.Node>) {
-  const path = decl.parent.parent.parent.moduleSpecifier;
-  if (!ts.isStringLiteral(path) || seen.has(decl)) {
+const references = new WeakMap<
+  ts.Expression | ts.EntityName,
+  ts.Declaration | string | null
+>();
+
+export function resolveReference(target: ts.Expression | ts.EntityName) {
+  const cached = references.get(target);
+  if (cached !== undefined) {
+    return cached ?? undefined;
+  }
+  const result = new ReferenceResolver(false).lookup(target);
+  references.set(target, result ?? null);
+  return result ?? undefined;
+}
+
+export function resolveTypeOrigin(node: ts.TypeReferenceNode | ts.ImportTypeNode) {
+  if (ts.isTypeReferenceNode(node)) {
+    return new ReferenceResolver(true).lookup(node.typeName) ?? undefined;
+  }
+  if (node.isTypeOf || !node.qualifier || !ts.isLiteralTypeNode(node.argument)) {
     return undefined;
   }
-  seen.add(decl);
-  return resolveExport(
-    decl.getSourceFile(),
-    path.text,
-    (decl.propertyName ?? decl.name).text,
-    seen,
+  return (
+    new ReferenceResolver(true).module(
+      node.argument.literal,
+      splitName(node.qualifier),
+    ) ?? undefined
   );
 }

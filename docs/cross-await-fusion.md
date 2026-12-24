@@ -148,6 +148,18 @@ app.post("/api/orgs/debit", async (c) => {
 
 ---
 
+### Which functions are compiled?
+
+- A method decorator selects that async method. A class decorator covers its async methods and directly initialized async fields, including arrows. Use a block body. For just one field, put the directive in the block. The Stage 3 decorator itself belongs on a method or class.
+- A directive must be the **first statement** of the module or function body. Local directives work in async declarations, expressions, arrows and object methods. A module directive selects top-level functions, async bindings, class members, directly assigned object methods and default exports. Give an inline callback its own directive. Declare collaborating workflows separately so the compiler can patch each body independently.
+- Class and module opt-ins leave synchronous helpers alone. A method marked `@barrier` or `@replayable` stays a helper under inherited fusion. Explicit opt-ins on synchronous methods, generators, missing implementations or unsupported declarations fail. A module or class opt-in with no async targets also fails.
+- Use `"use singletrip: maxStages=2"` or `@fused({ maxStages: 2 })` for an explicit stage limit. Use a positive integer literal. Spreads, dynamic options, conflicting limits, misplaced or malformed directives and nested opt-ins now produce an error at the original file and line.
+- These checks apply to source that reaches the transform. Files excluded by the bundler or loader, stripped decorators, or a missing plugin can prevent compilation. Directives and class field arrows have no independent runtime fallback. Audit entrypoints with the [compilation report](./debugging-and-sourcemaps.md#compilation-report) and verify actual trips in tests.
+
+### Raw SQL without an ORM
+
+Use a typed `PgSingleTripSession` or `SingleTripPgClient`. The [raw SQL example](../README.md#raw-sql-without-an-orm) passes a field from the first result as a bound parameter to the second query. Both reads execute in one PostgreSQL statement. A plain driver client bypasses capture. Keep it outside fusion. The [SingleTrip fusion skill](../.agents/skills/singletrip-fusion/SKILL.md) includes a guarded raw update and guidance on splitting a workflow.
+
 ## 2. Bundler Setup (`singletrip/compiler`)
 
 Install the optional `typescript` peer (5.7.2 or later) where the transform runs. That includes the deployed Node process when using `singletrip/register`. Enable the compiler plugin in your bundler so `@fused` and `"use singletrip"` lower to `executeCompiledFusePlan` + `fuseGuard` calls at build time:
@@ -345,17 +357,17 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 
 A typed session query already carries a database contract. SingleTrip captures it as a plan step and supplies its result on replay. The JavaScript surrounding it may still execute twice. A method that sends a notification after a query needs different handling from one that just returns the query.
 
-| Method behavior                                                    | Declaration                     | Comment fallback on a call                          |
-| ------------------------------------------------------------------ | ------------------------------- | --------------------------------------------------- |
-| Direct recognized query or a method that transparently returns one | None                            | None                                                |
-| Deterministic helper or audited repository read                    | `@replayable`                   | `/* @singletrip-replayable */`                      |
-| Audited helper that captures mutations                             | `@replayable({ writes: true })` | `/* @singletrip-replayable write */`                |
-| Network, logging or another effect outside capture and replay      | `@barrier`                      | `/* @singletrip-barrier */` on a separate statement |
+| Method behavior                                               | Declaration                     | Comment fallback on a call                          |
+| ------------------------------------------------------------- | ------------------------------- | --------------------------------------------------- |
+| Recognized query or inferred repository method                | None                            | None                                                |
+| Deterministic helper or audited repository read               | `@replayable`                   | `/* @singletrip-replayable */`                      |
+| Audited helper that captures mutations                        | `@replayable({ writes: true })` | `/* @singletrip-replayable write */`                |
+| Network, logging or another effect outside capture and replay | `@barrier`                      | `/* @singletrip-barrier */` on a separate statement |
 
-Import these Stage 3 decorators from `singletrip`. In this example the compiler recognizes the stock lookup directly. The write checks availability in SQL, so a concurrent reservation cannot take the last unit twice. A trailing barrier receives the actual returned IDs and sends a notice only for a successful change.
+Import these Stage 3 decorators from `singletrip`. In this example the compiler infers both the stock lookup and the update from their implementations. The write checks availability in SQL, so a concurrent reservation cannot take the last unit twice. A trailing barrier receives the actual returned IDs and sends a notice only for a successful change.
 
 ```ts
-import { barrier, fused, replayable } from "singletrip";
+import { barrier, fused } from "singletrip";
 import type { PgSingleTripSession } from "singletrip/pg";
 
 class Inventory {
@@ -368,7 +380,6 @@ class Inventory {
     );
   }
 
-  @replayable({ writes: true })
   async claim(id: string) {
     const changed = await this.request.db.query<{ id: string }>(
       "UPDATE stock SET available = available - 1 WHERE id = $1 AND available > 0 RETURNING id",
@@ -405,16 +416,20 @@ The query and update share a snapshot and one trip. A notification failure happe
 
 ### What the compiler can infer
 
-For a visible concrete class, the compiler can inspect an undecorated method consisting of exactly `return query` or `return await query`. The query must use a supported session receiver such as `this.request.db` on a typed `PgSingleTripSession` or `DrizzlePgSession`. Literals, identifiers, data properties, simple arrays and objects, and recognized SQL operators are supported. The same guard and snapshot rules apply to an inferred update as to a directly written update.
+The compiler inspects the full body of a visible concrete method. A method can return a recognized query directly, await several unconditional reads, or perform one write and return its result. The inventory update above uses a local variable and returns `changed.rows`. Its caller still gets write guards, snapshot checks and barrier checks. Supported receivers include `this.request.db` on a typed `PgSingleTripSession` or `DrizzlePgSession`.
 
-Default arguments, extra statements, callback logic, unknown calls and constructing a session inside the method stop inference. A SQL-looking method name alone grants no permission. Calling a plain driver, sending mail or changing application state during capture can have lasting effects. Keep these out of replayable helpers. The compiler relies on accurate runtime types, ordinary data properties and the implementation it can see. Avoid side-effecting getters, proxies and runtime substitutions.
+- Use `const` for query text, receiver aliases, parameters and intermediate results. You can destructure `const { rows: [member] } = await db.query(...)` and pass `member?.org_id` into a later read. Use a unique lookup or a deterministic `ORDER BY … LIMIT 1` for a scalar dependency. Pass raw query parameters as an array literal or a local `const` array so the second argument is distinguishable from a callback.
+- Return a row, a column, a simple result object or an array of one column such as `rows.map(row => row.id)`. The compiler tracks direct column projections from known query results. For a boolean projection, `if (!enabled)` tests the actual value. Use explicit comparisons for text and numeric columns. For a known list, `if (ids.length === 0) return null` can guard a write in SQL. Other lengths, ambiguous projections and list truthiness require a separate stage before a write.
+- Default arguments, branching, unknown callbacks, dynamic indices, conversions and constructing a session inside a method stop inference. Methods mixing reads with writes or multiple writes need to expose their steps to the outer workflow or carry an audited write contract.
+
+A SQL-looking method name alone grants no permission. Calling a plain driver, sending mail or changing application state during capture can have lasting effects. Keep these out of replayable helpers. The compiler relies on accurate runtime types, ordinary data properties and the implementation it can see. Avoid side-effecting getters, proxies and runtime substitutions.
 
 ### Declaring a helper
 
 - `@replayable` and `@replayable()` mark a deterministic method. For an audited write use `@replayable({ writes: true })`. The option must be a literal boolean on a method. Use the same session throughout the workflow. Review the entire implementation, including callbacks, because the decorator is your assertion that executing the JavaScript twice is safe.
 - `@barrier` and `@barrier()` mark a method that executes once when reached outside replay. Use a separate top-level call, assignment to a new local, or return. Await asynchronous effects. Hoist queries and other helpers out of its arguments. The runtime rejects calls to the decorated method during capture or replay, including indirect calls.
 - A method with its own contract keeps its original body inside a class decorated with `@fused`. A barrier method cannot itself be a fused workflow. Use one replay contract per declaration.
-- The compiler follows named imports, including aliases, and namespace imports of the decorators from `singletrip`. It resolves method declarations through typed parameters, fields, constructor parameter properties, immutable aliases and concrete classes imported from relative TypeScript modules. Use the standard Stage 3 decorator transform and run the plugin before erasing types or decorators. `singletrip/register` also transpiles TypeScript modules containing only these decorators.
+- The compiler follows named imports, including aliases, and namespace imports of the decorators from `singletrip`. It resolves method declarations through typed parameters, fields, constructor parameter properties, immutable aliases and concrete classes imported from project TypeScript modules. Use the standard Stage 3 decorator transform and run the plugin before erasing types or decorators. `singletrip/register` also transpiles TypeScript modules containing only these decorators.
 
 ### Comment fallback
 
@@ -460,7 +475,9 @@ Use the marker before the statement, immediately before `await`, or between `awa
 
 ### Receiver types and local state
 
-The compiler traces typed parameters, fields, immutable aliases and destructured `db` or `session` bindings. Named relative imports and explicit named re-exports can lead to a shared `export type AppSession = DrizzlePgSession<typeof schema>` in another TypeScript file. A custom transform must supply the real `fileName` so relative paths resolve. The transform reads declarations without running those modules.
+Pass the real source path or file URL as `fileName` in custom transforms. The resolver uses the entry file’s nearest `tsconfig.json`, including local `extends`, `baseUrl` and `paths`. It follows named, default, namespace and unambiguous star re-exports in project TypeScript sources. It reads only the requested modules without evaluating them. Aliases used at runtime still need a matching resolver in your bundler or Node setup.
+
+A typed dependency object can carry a concrete repository or session through an interface, type literal, constructor property or nested destructuring. For example, with `interface Services { readonly stock: Inventory }`, a parameter `{ stock }: Services` lets the compiler inspect `stock.claim(id)`. A method signature alone supplies no implementation to audit. Keep fields as plain data properties. Ambiguous star exports, unresolved cycles, getters, declaration-only classes and computed fields cannot establish a trusted origin.
 
 | Declaration                                                                             | Supported use                                                                                                                                                 |
 | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -470,7 +487,7 @@ The compiler traces typed parameters, fields, immutable aliases and destructured
 | `SingleTripSession<TDb>` from `singletrip`                                              | `mutate(plan)` and the operations of a recognized `TDb`                                                                                                       |
 | `NodePgDatabase` from `drizzle-orm/node-postgres` and `PgPoolLike` from `singletrip/pg` | Inject the session's database or its `asPgPool()` facade. The generated `FuseRuntimeHelper.requireBound` check rejects unbound clients before the query runs. |
 
-Create the session outside fusion. The compiler traces `const` results of `createPgSession`, `createDrizzlePgSession` and `withDrizzle`, plus `.session` on managed results of `openPgPoolSession`, `openDrizzlePgPoolSession` and `openHyperdriveSession`. It does not load a project tsconfig or follow wildcard re-exports. Plain JavaScript parameters, union types, casts, unrelated packages and local lookalikes cannot establish origin. Run the transform before stripping types and comments. Keep types accurate and plain driver calls outside fusion.
+Create the session outside fusion. The compiler traces `const` results of `createPgSession`, `createDrizzlePgSession` and `withDrizzle`, plus `.session` on managed results of `openPgPoolSession`, `openDrizzlePgPoolSession` and `openHyperdriveSession`. The resolver skips dependency implementations in `node_modules` and declaration files. Plain JavaScript parameters, union types, casts, unrelated packages and local lookalikes cannot establish origin. Run the transform before stripping types and comments. Keep types accurate and plain driver calls outside fusion.
 
 ### Auditing application code
 
@@ -480,6 +497,7 @@ Prefer `@replayable({ writes: true })` for mutation methods. Use `await /* @sing
 
 - Use a top-level `if` with a direct `return` or `throw` for a guard before a mutation. A JavaScript-only check needs a separate stage. A barrier before a write or a fresh read after a write also requires explicit stage capacity.
 - Before dispatch the runtime checks the actual captured steps, including nested helpers. A write in a read-only stage, a write with a replay-only guard, a read following a write or a different coordinator fails with `UnfusableBarrierError`. Static checks cannot inspect arbitrary helper bodies or undo external effects.
+- A direct `if` with `return` or `throw` after a write checks hydrated results in JavaScript. It cannot undo that write. This makes the workflow standalone. Further queries need a separate stage. For example, return early on an empty `RETURNING` result before sending a receipt. A nested helper that tries to register a late SQL guard fails before dispatch.
 - Put raw mutation guards before the first write. They gate the entire stage. A rejected mutation replays as `{ ok: false, failedGuards: [...] }` with the original guard name. Context guard failures still throw `GuardRejectedError`.
 
 ### Local state

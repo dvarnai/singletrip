@@ -67,6 +67,11 @@ function prepareExamples() {
   // bindings for examples that assume an existing database or schema.
   const modules = {
     quickstart: example("README.md", "export async function summary("),
+    raw: example("README.md", "export async function loadProjectTeam("),
+    reserve: example(
+      ".agents/skills/singletrip-fusion/SKILL.md",
+      "function reserveStock(",
+    ),
     allowance: [
       'declare const session: import("singletrip/pg").PgSingleTripSession;',
       "declare const id: string;",
@@ -92,6 +97,17 @@ function prepareExamples() {
       "}",
     ].join("\n"),
   };
+  const tested = readFileSync(
+    join(root, "tests/integration/fusion-examples.test.ts"),
+    "utf8",
+  ).replaceAll("\r\n", "\n");
+  for (const source of [modules.raw, modules.reserve]) {
+    const body = source.slice(source.indexOf("export async function")).trim();
+    assert.ok(
+      tested.includes(body),
+      "Keep the published raw SQL examples aligned with their PostgreSQL tests.",
+    );
+  }
   for (const [name, code] of Object.entries(modules)) {
     writeFileSync(join(consumer, `${name}.mts`), code);
   }
@@ -99,7 +115,9 @@ function prepareExamples() {
 
 function checkFusedExamples() {
   const snippets = [
+    example("README.md", "export async function loadProjectTeam("),
     example("README.md", "async function kyselyDebitWithDirective("),
+    example(".agents/skills/singletrip-fusion/SKILL.md", "function reserveStock("),
     ...[
       "class DealCheckoutService",
       "class ReservationWorkflow",
@@ -115,9 +133,12 @@ function checkFusedExamples() {
     "--eval",
     [
       'import { readFileSync } from "node:fs";',
-      'import { transformSingleTripFused } from "singletrip/compiler";',
+      'import { analyzeSingleTripFusion, transformSingleTripFused } from "singletrip/compiler";',
+      'import assert from "node:assert/strict";',
       'for (const source of JSON.parse(readFileSync("examples.json", "utf8"))) {',
-      "  const { code, transformed } = transformSingleTripFused(source);",
+      "  const { code, transformed, report } = transformSingleTripFused(source);",
+      "  assert.deepEqual(report, analyzeSingleTripFusion(source));",
+      '  assert.ok(report.some(entry => entry.status === "fused" && entry.estimatedRoundTrips > 0));',
       '  if (!transformed || !code.includes("__stExecFuse(")) throw new Error("Missing documented fused plan");',
       "}",
     ].join("\n"),
@@ -183,7 +204,15 @@ function checkConsumer() {
   ];
   // Check application code before installing either optional peer. The compiler
   // executable runs from the checkout, outside the consumer's resolution paths.
-  run([...tsc, "application.mts", "routers.mts", "debit.mts", "allowance.mts"]);
+  run([
+    ...tsc,
+    "application.mts",
+    "routers.mts",
+    "debit.mts",
+    "allowance.mts",
+    "raw.mts",
+    "reserve.mts",
+  ]);
   run(["application.mjs"]);
   run(["routers.mjs"]);
   for (const peer of ["typescript", "drizzle-orm"]) {
@@ -211,7 +240,7 @@ try {
   installPackage();
   const { fusionExamples } = checkConsumer();
   console.log(
-    `Verified nine packed entrypoints, Stage 3 decorators across modules, the debug inspector, application contracts, seven typed examples and ${fusionExamples} fusion examples.`,
+    `Verified nine packed entrypoints, Stage 3 decorators across modules, the debug inspector, application contracts, nine typed examples and ${fusionExamples} fusion examples.`,
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

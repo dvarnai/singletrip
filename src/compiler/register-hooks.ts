@@ -3,6 +3,8 @@ import moduleApi from "node:module";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
+import { mayContainFusion } from "./fusion-opt-in.ts";
+import { matchesModule } from "./module-filter.ts";
 import { hasContractDecorators } from "./replay-decorators.ts";
 import { composeV3SourceMaps, encodeInlineSourceMapComment } from "./source-map-v3.ts";
 import { transformSingleTripFused } from "./transform-fused.ts";
@@ -102,28 +104,28 @@ export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
 
   registerHooksFn({
     load(url, context, nextLoad) {
+      const delegate = () =>
+        nextLoad(url, context) as { readonly format: string; readonly source: string };
       if (!url.startsWith("file:")) {
-        return nextLoad(url, context) as {
-          readonly format: string;
-          readonly source: string;
-        };
+        return delegate();
       }
 
       const cleanUrl = url.split("?")[0] ?? url;
       const filePath = fileURLToPath(cleanUrl);
-      if (!SUPPORTED_FILE_EXT.test(filePath) || exclude.test(filePath)) {
-        return nextLoad(url, context) as {
-          readonly format: string;
-          readonly source: string;
-        };
+      if (!SUPPORTED_FILE_EXT.test(filePath) || matchesModule(exclude, filePath)) {
+        return delegate();
       }
 
       const rawSource = readFileSync(filePath, "utf8");
+      if (!options?.onReport && !mayContainFusion(rawSource)) {
+        return delegate();
+      }
       const sourceUrl = pathToFileURL(filePath).href;
       const transformed = transformSingleTripFused(rawSource, {
         fileName: sourceUrl,
         runtimeImportSpecifier: runtimeSpecifier,
         sourcemap: emitMap,
+        ...(options?.onReport ? { onReport: options.onReport } : {}),
       });
 
       // Repository modules can declare replay contracts without containing
@@ -132,10 +134,7 @@ export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
         !transformed.transformed &&
         !(TS_FILE_EXT.test(filePath) && hasContractDecorators(rawSource, sourceUrl))
       ) {
-        return nextLoad(url, context) as {
-          readonly format: string;
-          readonly source: string;
-        };
+        return delegate();
       }
 
       return {

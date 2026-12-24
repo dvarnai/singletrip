@@ -13,7 +13,8 @@ export {
   decodeSourceMapLines,
   encodeInlineSourceMapComment,
 } from "./source-map-v3.ts";
-export { transformSingleTripFused } from "./transform-fused.ts";
+export type { FusionReportEntry } from "./interfaces/fusion-report-entry.ts";
+export { analyzeSingleTripFusion, transformSingleTripFused } from "./transform-fused.ts";
 export type { BundlerPluginOptions } from "./types/bundler-plugin-options.ts";
 export type { CompilerDiagnostic } from "./types/compiler-diagnostic.ts";
 export type { DecodedSourceMapAnchor } from "./types/decoded-source-map-anchor.ts";

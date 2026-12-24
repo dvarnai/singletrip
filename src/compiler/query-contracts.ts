@@ -1,5 +1,5 @@
-import ts from "typescript";
-import { declaration } from "./local-bindings.ts";
+import type ts from "typescript";
+import { resolveReference } from "./relative-declarations.ts";
 import contracts from "../../compiler-contracts.json" with { type: "json" };
 
 // These are package and method names only. Resolving a contract must never
@@ -28,16 +28,6 @@ export function importedOperator(
   target: ts.Expression,
   authorized: ReadonlySet<string>,
 ): boolean {
-  if (!ts.isIdentifier(target)) {
-    return false;
-  }
-  const decl = declaration(target);
-  if (!decl || !ts.isImportSpecifier(decl) || ts.isTypeOnlyImportDeclaration(decl)) {
-    return false;
-  }
-  const spec = decl.parent.parent.parent.moduleSpecifier;
-  return (
-    ts.isStringLiteral(spec) &&
-    authorized.has(spec.text + ":" + (decl.propertyName ?? decl.name).text)
-  );
+  const origin = resolveReference(target);
+  return typeof origin === "string" && authorized.has(origin);
 }

@@ -1,14 +1,17 @@
 import ts from "typescript";
 import { databaseOperation, unwrapExpression } from "./database-operation.ts";
-import { declaration, importedFrom, isGlobal } from "./local-bindings.ts";
+import { declaration, isGlobal } from "./local-bindings.ts";
+import { resolveReference } from "./relative-declarations.ts";
 
 export function isMemoizedCall(node: ts.CallExpression): boolean {
   const target = node.expression;
-  if (ts.isIdentifier(target)) {
-    if (target.text === "generateUuidV7") {
-      return importedFrom(target, "singletrip");
-    }
-    return target.text === "randomUUID" && importedFrom(target, "crypto", "node:crypto");
+  const origin = resolveReference(target);
+  if (
+    origin === "singletrip:generateUuidV7" ||
+    origin === "crypto:randomUUID" ||
+    origin === "node:crypto:randomUUID"
+  ) {
+    return true;
   }
   if (!ts.isPropertyAccessExpression(target) || !ts.isIdentifier(target.expression)) {
     return false;

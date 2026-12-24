@@ -196,13 +196,39 @@ async function kyselyDebitWithDirective(
 }
 ```
 
+### Raw SQL without an ORM
+
+Use the PostgreSQL client on a request session. With the compiler enabled, these two dependent reads share one trip. Bind values with `$1`, `$2` and so on. SingleTrip captures `session.db.query` or a typed `SingleTripPgClient.query`. Keep ordinary `pg.Client` and `pg.Pool` calls outside fusion.
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function loadProjectTeam(session: PgSingleTripSession, projectId: string) {
+  "use singletrip";
+  const [project] = (
+    await session.db.query<{ team_id: string }>(
+      "SELECT team_id FROM projects WHERE id = $1",
+      [projectId],
+    )
+  ).rows;
+  if (!project) {
+    return null;
+  }
+  const team = await session.db.query<{ name: string }>(
+    "SELECT name FROM teams WHERE id = $1",
+    [project.team_id],
+  );
+  return team.rows[0] ?? null;
+}
+```
+
 ### When do I need a decorator?
 
 Use `@fused` or `"use singletrip"` on the workflow. SingleTrip captures session queries, executes their SQL once per stage and replays the surrounding JavaScript with real rows. That JavaScript can run twice. Import `replayable` and `barrier` from `singletrip` when declaring helpers.
 
 | Inside a fused workflow                                                      | How the compiler handles it                                                                                                |
 | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| A recognized typed session query or a method that just returns one           | Infers read or write automatically                                                                                         |
+| A typed session query or a repository with straight-line reads or one write  | Infers supported queries, immutable locals and simple row projections automatically                                        |
 | A deterministic helper or an audited repository lookup with additional logic | Use `@replayable` on the method                                                                                            |
 | A helper that captures writes                                                | Use `@replayable({ writes: true })` to apply guard, barrier and snapshot checks                                            |
 | A notification, log or external call                                         | Use `@barrier` on the method and invoke it in a separate statement. It runs once when reached, outside capture and replay. |
@@ -210,9 +236,15 @@ Use `@fused` or `"use singletrip"` on the workflow. SingleTrip captures session 
 A class-level `@replayable` covers construction and eligible inherited repository lookups. Custom methods need their own contract unless the compiler can infer their query. See [the repository example and inference rules](./docs/cross-await-fusion.md#when-to-declare-a-method).
 
 - Use `/* @singletrip-replayable */`, `/* @singletrip-replayable write */` or `/* @singletrip-barrier */` as a fallback for individual calls, including standalone functions. Unknown calls fail compilation with `UnfusableBarrierError`. A larger stage budget never authorizes replay.
-- A barrier between database stages requires `maxStages: 2`. A trailing barrier needs no extra trip. Capture rejects hidden writes in read-only stages, reads following writes and access through another session before dispatch. Helpers cannot submit an independent unified plan during capture or replay.
-- Import `PgSingleTripSession` from `singletrip/pg`, `DrizzlePgSession` from `singletrip/drizzle` or `Kysely` from `kysely` for typed query parameters. The compiler checks their declarations. A variable named `db`, a raw pool or a custom repository no longer grants permission to replay. Pass Kysely a pool bound to this session. Named relative type aliases, supported managed factories, Drizzle relational callbacks and Kysely expression builders are covered in the [fusion guide](./docs/cross-await-fusion.md).
+- A barrier between database stages requires `maxStages: 2`. A trailing barrier needs no extra trip. Check `RETURNING` results after writes to control subsequent work. An early return at that point cannot undo an earlier write. Capture rejects hidden writes in read-only stages, reads following writes and access through another session before dispatch. Helpers cannot submit an independent unified plan during capture or replay.
+- Import `PgSingleTripSession` from `singletrip/pg`, `DrizzlePgSession` from `singletrip/drizzle` or `Kysely` from `kysely` for typed query parameters. The compiler checks their declarations. A variable named `db`, a raw pool or a custom repository no longer grants permission to replay. Pass Kysely a pool bound to this session. TypeScript path aliases, re-exports, typed dependency objects, supported managed factories, Drizzle relational callbacks and Kysely expression builders are covered in the [fusion guide](./docs/cross-await-fusion.md).
 - Keep mutations local to a stage. Assignments to parameters, captured state, properties and array elements are rejected. Move effects into the outermost workflow. A compiled function with a barrier or multiple stages throws if invoked during capture or replay, even through a marked helper.
+
+Place `"use singletrip"` first in an async block or module. A class-level `@fused` includes async fields with block bodies. The compiler rejects misplaced directives, invalid options and unsupported explicit targets with a file and line. Keep the transform enabled for those files. See [opt-in rules](./docs/cross-await-fusion.md#which-functions-are-compiled).
+
+Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` to see which functions fused, were skipped or were rejected. The [compilation report](./docs/debugging-and-sourcemaps.md#compilation-report) includes reasons and estimated database trips. In a checkout, run `npm run --silent inspect:fusion -- src/service.ts`.
+
+The npm package includes two agent skills. Use [`singletrip-fusion`](./.agents/skills/singletrip-fusion/SKILL.md) to organize queries, select annotations and decide when to split a workflow. Use [`singletrip-debug`](./.agents/skills/singletrip-debug/SKILL.md) to inspect generated code and diagnose failures. Copy the desired folder from `node_modules/singletrip/.agents/skills/` into your project's `.agents/skills/` for discovery.
 
 The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
 
@@ -257,14 +289,14 @@ The compiler recognizes supported query syntax, direct imports of common SQL hel
 
 ### `singletrip/compiler` & `singletrip/register` (Cross-`await` AST Compiler, Bundler Plugins, & Node Loader Hook)
 
-- `singletrip/compiler`: `transformSingleTripFused`, `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`, `registerSingleTripHooks`, `composeV3SourceMaps`, `decodeSourceMapLines`, `encodeInlineSourceMapComment`.
+- `singletrip/compiler`: `analyzeSingleTripFusion`, `transformSingleTripFused`, `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`, `registerSingleTripHooks`, `composeV3SourceMaps`, `decodeSourceMapLines`, `encodeInlineSourceMapComment`.
 - `singletrip/register`: Zero-bundler Node.js ESM `--import` hook (`node --import singletrip/register server.ts`, also re-exporting `registerSingleTripHooks`) that compiles `@fused` Stage-3 classes and `"use singletrip"` `.ts`/`.js` modules on import via `module.registerHooks`.
 
 ---
 
 ## Quality Commands
 
-Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source. The packed consumer verifies application, adapter and Drizzle contracts, type-checks seven published examples and runs the compiler on seven fusion examples. A separate consumer loads a decorated repository and workflow across TypeScript modules. All nine entrypoints have source aliases for a clean checkout. The package check also runs the bundled `singletrip-debug` inspector from `node_modules/singletrip/.agents/skills/singletrip-debug/scripts/inspect-fused.mjs`. PostgreSQL tests compare the four optimizer passes with ordinary queries, then exercise the guard operators through compiled methods.
+Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source. The packed consumer verifies application, adapter and Drizzle contracts, type-checks nine published examples and checks the plans and reports for nine fusion examples. A separate consumer loads a decorated repository and workflow across TypeScript modules. All nine entrypoints have source aliases for a clean checkout. The package check also runs the bundled `singletrip-debug` inspector from `node_modules/singletrip/.agents/skills/singletrip-debug/scripts/inspect-fused.mjs`. PostgreSQL tests compare the four optimizer passes with ordinary queries, then exercise the guard operators through compiled methods.
 
 ```bash
 npm run build              # ESM JavaScript and declarations

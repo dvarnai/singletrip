@@ -1,0 +1,79 @@
+---
+name: singletrip-fusion
+description: >-
+  Design, refactor or review SingleTrip application workflows for safe PostgreSQL
+  query fusion. Use when organizing repository calls, choosing replay annotations,
+  protecting writes, or deciding where to split a workflow into database trips.
+---
+
+# Organizing SingleTrip calls
+
+Start with the business outcome. Identify which rows authorize each write, which values depend on earlier results, and what must happen exactly once per invocation. Preserve those dependencies, error paths and the required consistency even if the workflow needs another trip.
+
+## Choose a shape
+
+- **Independent reads** — Start them together on one request session. Use `Promise.all([a(), b()])` before awaiting either one. Runtime batching alone often suffices. Replace a loop of lookups with a bulk predicate or a repository batch.
+- **Dependent reads and guarded writes** — Put the sequence in one outer `@fused` async method or start an async block with `"use singletrip";`. Keep HTTP responses and unrelated work outside it. Run the compiler before erasing TypeScript, decorators or marker comments.
+- **Known SQL plan** — Consider `session.mutate` with guards and named steps when the application can express the dependency entirely in SQL. Use client-generated UUIDv7 IDs for related inserts. Interactive transactions are forbidden on the proxy.
+- **Dynamic work** — If the number or order of statements genuinely depends on application code, separate the bulk lookups, decision and follow-up work explicitly. Keep the one-trip default. Budget the smallest necessary extra scope with `session.withAdditionalBudget(1, "reason", callback)` outside fusion.
+
+## Arrange a fused method
+
+1. Create the session before entering the workflow. Use typed session clients for raw SQL or Drizzle, or Kysely wired to that session’s pool. Keep all steps on the same coordinator.
+2. Keep queries unconditional, directly awaited or returned. Use separate statements for reads and writes. Keep loops, branching queries and mixed read/write `Promise.all` calls out of the stage.
+3. Put authorization and validation **before** the first write. Prefer top-level `if` checks with a direct `throw` or `return`. Compare row fields directly. During capture the fields are symbolic. Move transformations into SQL or wait for real rows in a later stage.
+4. Bind raw values as parameters. Keep SQL text static when possible. Carry row fields into later predicates. Put concurrency-sensitive conditions on the write itself and use `RETURNING` to observe changed rows. A later SELECT in the same statement sees the earlier snapshot.
+5. Send notifications, log and update shared state after the workflow, or use a trailing barrier. Verify lazy context guards eagerly with `session.verifyContextGuards(...)` before privileged effects that precede database work. Use an outbox or idempotency key if retries could repeat an effect.
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function reserveStock(
+  session: PgSingleTripSession,
+  actorId: string,
+  itemId: string,
+) {
+  "use singletrip";
+  const {
+    rows: [member],
+  } = await session.db.query<{ org_id: string; active: boolean }>(
+    "SELECT org_id, active FROM members WHERE id = $1",
+    [actorId],
+  );
+  if (!member) {
+    return null;
+  }
+  if (!member.active) {
+    return null;
+  }
+  const changed = await session.db.query<{ available: number }>(
+    "UPDATE stock SET available = available - 1 WHERE id = $1 AND org_id = $2 AND available > 0 RETURNING available",
+    [itemId, member.org_id],
+  );
+  return changed.rows[0] ?? null;
+}
+```
+
+Check the returned row in the ordinary caller and send a receipt only on success. A missing member, a different organization or depleted stock must leave inventory unchanged.
+
+## Pick the narrowest replay contract
+
+Capture and replay can run JavaScript twice. Captured SQL executes once per reached stage. Inspect the complete helper, including callbacks, constructors, getters, nested calls and overrides.
+
+- Start without an annotation for recognized session queries and visible repository methods with immutable locals, straight-line reads **or** one write and simple row projections. Expose concrete types and the real source path to the compiler before adding exceptions.
+- Import decorators from `singletrip`. Use `@replayable` for an audited deterministic helper and `@replayable({ writes: true })` for an audited helper that captures writes. Class-level `@replayable` covers construction and eligible inherited lookups. Audit custom methods separately.
+- Use `@barrier` on an effectful method. Call it in its own top-level statement, with database calls and argument preparation already complete. Keep barriers and stage transitions in the outer workflow.
+- For a standalone helper or unavailable declaration, place the corresponding comment at the individual call, e.g. `await /* @singletrip-replayable */ lookup(id)`, `await /* @singletrip-replayable write */ apply(id)` or `/* @singletrip-barrier */ await publish(row)`. Nested calls still need checking. Never grant replay permission just to satisfy the compiler.
+
+## When one trip cannot preserve behavior
+
+- Use `@fused({ maxStages: 2 })` or `"use singletrip: maxStages=2";` for a fresh read after a write, a JavaScript-only guard before a mutation, or an external barrier between queries. A barrier before a write also requires explicit stage capacity. A trailing effect needs no extra database trip.
+- For an external decision between a lookup and an update, authorize the lookup, run the decision in a barrier, then check its result before writing. Recheck mutable permissions on the write because the first snapshot is no longer current. A SQL guard can consume a trip even when it prevents a write.
+- Stage limits only permit splits. They never authorize unsafe calls. Persisted work in an earlier stage survives a later failure. If partial success is unacceptable, redesign the operation as an atomic guarded statement or use an appropriate transaction boundary outside SingleTrip.
+- When a helper mixes reads and writes, expose the individual operations to the workflow before considering an audited contract. If a method cannot be audited or the transform cannot run, use explicit batching, a guarded plan or a named extra trip. Keep external effects outside replay.
+
+## Verify the decision
+
+Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` on the original TypeScript, or `npm run --silent inspect:fusion -- path/to/workflow.ts` in a SingleTrip checkout. Check each intended target, estimated stages and rejection reason. An estimate excludes external I/O and depends on which stages are reached.
+
+Exercise success, denied access, missing rows and failed write predicates against disposable PostgreSQL. Assert returned results, persisted state, effect counts and `session.metrics().roundTripsUsed`. Inspect generated SQL guards and source locations when the result differs. Explain any unavoidable extra trip and the consistency boundary it introduces.

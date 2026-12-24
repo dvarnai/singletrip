@@ -6,6 +6,7 @@ import {
 } from "./guard-ast-lowering.ts";
 import { expressionOperation } from "./database-operation.ts";
 import { isBarrierStatement, isTrustedReturn } from "./replay-annotations.ts";
+import { validateReplayMutations } from "./replay-mutations.ts";
 import type { AwaitOperationKind } from "./types/await-operation-kind.ts";
 import type { StagePartition } from "./types/stage-partition.ts";
 
@@ -128,12 +129,13 @@ export function hasNestedExit(statement: ts.Statement): boolean {
   );
 }
 
-function validateGuardBeforeWrite(
+function classifyMutationGuard(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
   currentDbVars: ReadonlySet<string>,
   loc: string,
   maxStages: number,
+  afterWrite: boolean,
 ): "ok" | "split-stage" {
   if (
     !ts.isIfStatement(stmt) ||
@@ -143,10 +145,15 @@ function validateGuardBeforeWrite(
     if (hasNestedExit(stmt)) {
       throw new UnfusableBarrierError(
         loc,
-        "Use a top-level if with a direct return or throw for a guard before a mutation.",
+        "Use a top-level if with a direct return or throw for a guard around a mutation.",
       );
     }
     return "ok";
+  }
+  // SQL guards gate every write in a stage. Checking RETURNING in that same
+  // stage would make the write depend on itself. Check hydrated rows in JS.
+  if (afterWrite) {
+    return "split-stage";
   }
   const lowered = tryLowerGuardExpression(
     stmt.expression,
@@ -183,13 +190,19 @@ export function partitionFusedStatements(
   let currentDbVars = new Set<string>();
   let stageCounter = 0;
 
+  const addImplicitSegment = (segment: readonly ts.Statement[]): void => {
+    // Only explicit barrier statements opt out of mutation validation.
+    validateReplayMutations(segment, sourceFile, fileName);
+    partitions.push({ kind: "barrier-segment", statements: segment });
+  };
+
   const flushCurrentStage = (): void => {
     if (currentStmts.length === 0) {
       return;
     }
     // A JS-only segment before or after a barrier consumes no database stage.
     if (!currentHasQueries) {
-      partitions.push({ kind: "barrier-segment", statements: currentStmts });
+      addImplicitSegment(currentStmts);
       currentStmts = [];
       return;
     }
@@ -245,16 +258,17 @@ export function partitionFusedStatements(
     }
 
     if (currentHasWrites || hasWriteBeforeNextBarrier(kinds, idx)) {
-      const guardCheck = validateGuardBeforeWrite(
+      const guardCheck = classifyMutationGuard(
         stmt,
         sourceFile,
         currentDbVars,
         loc,
         maxStages,
+        currentHasWrites,
       );
       if (guardCheck === "split-stage") {
         flushCurrentStage();
-        partitions.push({ kind: "barrier-segment", statements: [stmt] });
+        addImplicitSegment([stmt]);
         continue;
       }
     }
@@ -267,15 +281,12 @@ export function partitionFusedStatements(
 
   flushCurrentStage();
 
-  const fusedStageCount = partitions.filter((part) => part.kind === "fused-stage").length;
-  if (fusedStageCount > maxStages) {
-    const firstStmt = statements[0];
-    const loc = firstStmt
-      ? `${fileName}:${String(lineOf(firstStmt, sourceFile))}`
-      : fileName;
+  if (stageCounter > maxStages) {
     throw new UnfusableBarrierError(
-      loc,
-      `Method requires ${String(fusedStageCount)} database stages, exceeding configured maxStages (${String(maxStages)}).`,
+      statements[0]
+        ? `${fileName}:${String(lineOf(statements[0], sourceFile))}`
+        : fileName,
+      `Method requires ${String(stageCounter)} database stages, exceeding configured maxStages (${String(maxStages)}). Move guards before the first write where possible or explicitly allow separate stages.`,
     );
   }
 

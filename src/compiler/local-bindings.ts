@@ -1,7 +1,7 @@
 import ts from "typescript";
 
-// Bind each source in isolation. Only relative-declarations.ts follows a
-// requested import, without loading a tsconfig, libraries or runtime modules.
+// Bind each source in isolation. Only the declaration resolver follows
+// imports, without loading libraries or executing runtime modules.
 const bindings = new WeakMap<ts.SourceFile, ts.TypeChecker>();
 
 export function localBindings(source: ts.SourceFile): ts.TypeChecker {
@@ -42,25 +42,13 @@ export function declaration(id: ts.Identifier): ts.Declaration | undefined {
   )?.declarations?.[0];
 }
 
-export function isGlobal(id: ts.Identifier): boolean {
-  return !declaration(id);
+export function singleDeclaration(node: ts.Node): ts.Declaration | undefined {
+  const declarations = localBindings(node.getSourceFile()).getSymbolAtLocation(
+    node,
+  )?.declarations;
+  return declarations?.length === 1 ? declarations[0] : undefined;
 }
 
-export function importedFrom(id: ts.Identifier, ...modules: string[]): boolean {
-  const binding = declaration(id);
-  if (
-    !binding ||
-    !ts.isImportSpecifier(binding) ||
-    ts.isTypeOnlyImportDeclaration(binding)
-  ) {
-    return false;
-  }
-  const clause = binding.parent.parent;
-  const name = binding.propertyName ?? binding.name;
-  const specifier = clause.parent.moduleSpecifier;
-  return (
-    name.text === id.text &&
-    ts.isStringLiteral(specifier) &&
-    modules.includes(specifier.text)
-  );
+export function isGlobal(id: ts.Identifier): boolean {
+  return !declaration(id);
 }

@@ -1,10 +1,11 @@
 import ts from "typescript";
-import { declaration, isGlobal } from "./local-bindings.ts";
+import { isGlobal } from "./local-bindings.ts";
 import { queryBuilders } from "./query-contracts.ts";
-import { resolveNamedImport } from "./relative-declarations.ts";
+import { resolveReference } from "./relative-declarations.ts";
 import { hasMarker } from "./replay-marker.ts";
 import { replayDecorator } from "./replay-decorators.ts";
-import { constructorClass, instanceClass } from "./receiver-class.ts";
+import { constructorClass } from "./receiver-class.ts";
+import { instanceClass } from "./database-receiver.ts";
 import type { ReplayContract } from "./types/replay-contract.ts";
 
 function baseOf(cls: ts.ClassDeclaration) {
@@ -51,18 +52,7 @@ function inheritedLookup(cls: ts.ClassDeclaration, name: string): boolean {
     return false;
   }
   const base = baseOf(cls);
-  if (!base || !ts.isIdentifier(base)) {
-    return false;
-  }
-  const binding = declaration(base);
-  if (
-    !binding ||
-    !ts.isImportSpecifier(binding) ||
-    ts.isTypeOnlyImportDeclaration(binding)
-  ) {
-    return false;
-  }
-  const origin = resolveNamedImport(binding, new Set());
+  const origin = base && resolveReference(base);
   return typeof origin === "string" && queryBuilders.repositoryBases.includes(origin);
 }
 
@@ -88,7 +78,7 @@ function resolveCall(node: ts.CallExpression): {
     return { contract: null };
   }
   const owner = target.expression;
-  const direct = ts.isIdentifier(owner) ? constructorClass(owner) : undefined;
+  const direct = constructorClass(owner);
   const cls = direct ?? instanceClass(owner);
   if (!cls) {
     return { contract: null };

@@ -1,5 +1,10 @@
 import ts from "typescript";
 import type { FuseComparisonOperator } from "../core/types/fuse-comparison-operator.ts";
+import { directQuery } from "./direct-query.ts";
+import { declaration } from "./local-bindings.ts";
+import { directResultKind, inferredMethod } from "./query-wrapper.ts";
+import { methodContract } from "./replay-classes.ts";
+import { unwrapExpression } from "./unwrap-expression.ts";
 
 function unwrapParens(expr: ts.Expression): ts.Expression {
   let current = expr;
@@ -58,6 +63,80 @@ function resolveComparisonOperator(
   return negated ? pair[1] : pair[0];
 }
 
+// A single symbolic row stands in for every cardinality during capture. Only
+// an emptiness test on a known result list is equivalent to SQL EXISTS.
+function knownRows(id: ts.Identifier): boolean {
+  const binding = declaration(id);
+  if (!binding) {
+    return false;
+  }
+  const property =
+    ts.isBindingElement(binding) && ts.isObjectBindingPattern(binding.parent)
+      ? (binding.propertyName ?? binding.name)
+      : null;
+  const variable = property ? binding.parent.parent : binding;
+  if (!ts.isVariableDeclaration(variable) || !variable.initializer) {
+    return false;
+  }
+  const init = unwrapExpression(variable.initializer);
+  const access = ts.isPropertyAccessExpression(init) && init.name.text === "rows";
+  const result = awaitedResult(access ? unwrapExpression(init.expression) : init);
+  if (property) {
+    return (
+      !access &&
+      ts.isIdentifier(property) &&
+      property.text === "rows" &&
+      result === "result"
+    );
+  }
+  return access ? result === "result" : result === "rows" || result === "set";
+}
+
+function awaitedResult(awaited: ts.Expression) {
+  if (!ts.isAwaitExpression(awaited)) {
+    return undefined;
+  }
+  const call = unwrapExpression(awaited.expression);
+  if (!ts.isCallExpression(call)) {
+    return undefined;
+  }
+  if (directQuery(call)) {
+    return directResultKind(call);
+  }
+  const { method } = methodContract(call);
+  return method && inferredMethod(method)?.result;
+}
+
+// Keep a local alias of rows.length from becoming a captured JS constant.
+// Track the two paths separately because a value can appear both directly
+// and inside a length expression in the same guard.
+function readsSymbolicLength(expr: ts.Expression, dbVars: ReadonlySet<string>): boolean {
+  const plain = new Set<ts.Node>();
+  const counted = new Set<ts.Node>();
+  function visit(node: ts.Node, length: boolean): boolean {
+    const seen = length ? counted : plain;
+    if (seen.has(node) || ts.isTypeNode(node)) {
+      return false;
+    }
+    seen.add(node);
+    if (ts.isPropertyAccessExpression(node)) {
+      return visit(node.expression, length || node.name.text === "length");
+    }
+    if (ts.isIdentifier(node)) {
+      if (dbVars.has(node.text)) {
+        return length;
+      }
+      const decl = declaration(node);
+      if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
+        return visit(decl.initializer, length);
+      }
+      return false;
+    }
+    return !!ts.forEachChild(node, (child) => visit(child, length));
+  }
+  return dbVars.size > 0 && visit(expr, false);
+}
+
 function tryLowerLengthCheck(
   binary: ts.BinaryExpression,
   sourceFile: ts.SourceFile,
@@ -71,7 +150,8 @@ function tryLowerLengthCheck(
     ts.isIdentifier(binary.left.expression) &&
     dbVars.has(binary.left.expression.text) &&
     ts.isNumericLiteral(binary.right) &&
-    binary.right.text === "0"
+    binary.right.text === "0" &&
+    knownRows(binary.left.expression)
   ) {
     const targetText = binary.left.expression.getText(sourceFile);
     const op = binary.operatorToken.kind;
@@ -104,10 +184,10 @@ function operandIsCompilable(expr: ts.Expression, dbVars: ReadonlySet<string>): 
   }
   const clean = unwrapParens(expr);
   if (ts.isIdentifier(clean)) {
-    return true;
+    return !knownRows(clean);
   }
   if (ts.isPropertyAccessExpression(clean)) {
-    return operandIsCompilable(clean.expression, dbVars);
+    return clean.name.text !== "length" && operandIsCompilable(clean.expression, dbVars);
   }
   return false;
 }
@@ -177,7 +257,7 @@ function tryLowerBinaryExpression(
   }
 
   const sqlOp = resolveComparisonOperator(tok, negated);
-  if (!sqlOp) {
+  if (!sqlOp || readsSymbolicLength(binary, dbVars)) {
     return null;
   }
   if (
@@ -221,6 +301,10 @@ export function tryLowerGuardExpression(
     return tryLowerBinaryExpression(expr, sourceFile, dbVars, negated, guardIdent);
   }
 
+  if (readsSymbolicLength(expr, dbVars)) {
+    return null;
+  }
+
   if (
     ts.isCallExpression(expr) &&
     ts.isPropertyAccessExpression(expr.expression) &&
@@ -235,18 +319,28 @@ export function tryLowerGuardExpression(
     return `${guardIdent}.inList(${candidateCode}, ${listCode}, ${negated ? "true" : "false"})`;
   }
 
-  const referencedDbVar = expressionReferencesVars(expr, dbVars);
-  if (!referencedDbVar) {
-    const text = expr.getText(sourceFile);
-    return negated ? `${guardIdent}.notExists(${text})` : `${guardIdent}.exists(${text})`;
-  }
+  return lowerTruthiness(expr, sourceFile, dbVars, negated, guardIdent);
+}
 
-  if (ts.isIdentifier(expr)) {
-    const text = expr.getText(sourceFile);
-    return negated ? `${guardIdent}.notExists(${text})` : `${guardIdent}.exists(${text})`;
+function lowerTruthiness(
+  expr: ts.Expression,
+  sourceFile: ts.SourceFile,
+  dbVars: ReadonlySet<string>,
+  negated: boolean,
+  guardIdent: string,
+): string | null {
+  const referenced = expressionReferencesVars(expr, dbVars);
+  // Both [] and a populated list are truthy. SQL EXISTS is not equivalent.
+  if (referenced && ts.isIdentifier(expr) && knownRows(expr)) {
+    return null;
   }
-
-  if (ts.isPropertyAccessExpression(expr) && operandIsCompilable(expr, dbVars)) {
+  // A projected scalar can be false even when the query returned a row.
+  // The boolean builders also handle row references and concrete values.
+  if (
+    !referenced ||
+    ts.isIdentifier(expr) ||
+    (ts.isPropertyAccessExpression(expr) && operandIsCompilable(expr, dbVars))
+  ) {
     const text = expr.getText(sourceFile);
     return negated ? `${guardIdent}.isNotTrue(${text})` : `${guardIdent}.isTrue(${text})`;
   }

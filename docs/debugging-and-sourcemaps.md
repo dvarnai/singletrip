@@ -30,7 +30,7 @@ The esbuild adapter evaluates JavaScript filters in JavaScript, including expres
 
 For a rejected query, check the receiver’s type and its import in the transformed file. For a rejected assignment, check whether the target belongs to another stage or an outer scope. If `assertStandaloneFusePlan` throws at runtime, move the nested barrier or stage split to the outermost workflow. Marking the parent call replayable cannot bypass that check.
 
-An unrecognized call now throws `UnfusableBarrierError` during transformation. Check its `location` and `reason`. Check whether the helper returns a single recognized session query. For more complex helpers, verify that the compiler can see the concrete class and its `@replayable`, `@replayable({ writes: true })` or `@barrier` declaration imported from `singletrip`. Check `hasWrites` and the location of each barrier in the generated code. For individual calls, the `/* @singletrip-replayable */`, `/* @singletrip-replayable write */` and `/* @singletrip-barrier */` comments remain available. The marker must reach the compiler before comments are stripped. See [the replay rules](./cross-await-fusion.md).
+An unrecognized call now throws `UnfusableBarrierError` during transformation. Check its `location` and `reason`. Check whether the helper uses [supported repository code](./cross-await-fusion.md#what-the-compiler-can-infer), and whether the compiler can follow its imports. For more complex helpers, verify that the compiler can see the concrete class and its `@replayable`, `@replayable({ writes: true })` or `@barrier` declaration imported from `singletrip`. Check `hasWrites` and the location of each barrier in the generated code. For individual calls, the `/* @singletrip-replayable */`, `/* @singletrip-replayable write */` and `/* @singletrip-barrier */` comments remain available. The marker must reach the compiler before comments are stripped. See [the replay rules](./cross-await-fusion.md).
 
 ### Plain Node.js Without a Bundler (`singletrip/register`)
 
@@ -38,6 +38,35 @@ When running `.ts` or `.js` files directly via `node --import singletrip/registe
 
 1. `registerSingleTripHooks` automatically calls Node's built-in `process.setSourceMapsEnabled(true)` (no extra `--enable-source-maps` flag needed unless disabled via `registerSingleTripHooks({ sourcemap: false })`).
 2. For `.ts` files, `registerSingleTripHooks` chains `transformSingleTripFused`'s V3 source map through TypeScript's `ts.transpileModule` source map via `composeV3SourceMaps(upstream, downstream)` and embeds the composed inline map—so thrown errors and Node Inspector (`--inspect`) breakpoints report **exact original `.ts` line numbers**.
+
+### Compilation report
+
+Use `analyzeSingleTripFusion` to audit a source file without running the application or returning executable code. Supply the original TypeScript and real path so imports can be resolved.
+
+```ts
+import { readFileSync } from "node:fs";
+import { analyzeSingleTripFusion } from "singletrip/compiler";
+
+const fileName = "src/inventory.ts";
+const source = readFileSync(fileName, "utf8");
+const report = analyzeSingleTripFusion(source, { fileName });
+console.table(report);
+if (report.some((entry) => entry.status === "rejected")) process.exitCode = 1;
+```
+
+In a SingleTrip checkout, run `npm run --silent inspect:fusion -- src/inventory.ts src/orders.ts` to print the same report as JSON. It exits with 1 for a rejection and 2 for an input error.
+
+Each `FusionReportEntry` gives the `file`, one-based `line`, `targetName`, `status`, `estimatedRoundTrips` and `reason`.
+
+| Status     | Meaning                                                                                                                                        |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fused`    | Compilation succeeded for this target. Each planned database stage counts as one trip. Query-free methods and barrier-only methods have zero.  |
+| `skipped`  | An async function had no applicable opt-in, or an inherited opt-in left a synchronous helper or declared helper alone. The estimate is `null`. |
+| `rejected` | The line identifies the failing code. No valid plan exists for this target. The estimate is `null`.                                            |
+
+The estimate assumes all stages run. A guard may stop the workflow sooner. Opaque helper calls may capture no queries, and external services have their own latency. Verify dispatches using `session.metrics()`. The estimate neither changes the budget nor guarantees a trip count.
+
+`transformSingleTripFused` exposes the same `report` on success. Set `onReport(entry)` on the transform, a bundler plugin or `registerSingleTripHooks` to receive all entries before a rejection throws `UnfusableBarrierError`. A single rejection blocks output for the whole module. Include and exclude filters still control which files reach adapters. To check for missing plugin coverage, compare the standalone analysis with what the build reports.
 
 ### Programmatic Source-Map Helpers (`singletrip/compiler`)
 
@@ -102,6 +131,8 @@ Server-Timing: singletrip;desc="1 RTT (2 stmts, 3 coalesced, 2 deduped)"
 A trip is charged before the connector executes and can include a failed attempt. Use a query recorder for actual driver calls and PostgreSQL execution plans for scan counts. Unused callback allowances expire on both success and failure.
 
 ## 4. Inspecting Transformed Code & Using the `singletrip-debug` Agent Skill
+
+For new code, use the [`singletrip-fusion` skill](../.agents/skills/singletrip-fusion/SKILL.md) to plan call order, stages and annotation choices. Copy its folder from `node_modules/singletrip/.agents/skills/` into the project’s `.agents/skills/` if needed. The package checks its raw SQL example against the PostgreSQL integration suite.
 
 The npm package includes the [`singletrip-debug` skill](../.agents/skills/singletrip-debug/SKILL.md), its [error playbook](../.agents/skills/singletrip-debug/references/error-playbook.md) and a command-line inspector. The inspector reads the source file and prints generated code and source mappings without running your application. It needs the optional TypeScript peer.
 

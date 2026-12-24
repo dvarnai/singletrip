@@ -1,5 +1,5 @@
-export type RegisterHooksOptions = {
-  readonly runtimeImportSpecifier?: string;
+import type { TransformFusedOptions } from "./transform-fused-options.ts";
+
+export type RegisterHooksOptions = Omit<TransformFusedOptions, "fileName"> & {
   readonly exclude?: RegExp;
-  readonly sourcemap?: boolean;
 };

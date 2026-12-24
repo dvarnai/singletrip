@@ -86,6 +86,15 @@ export class ActiveFusePlanSession implements FuseInterceptor {
     this.boundCoordinator?.setFuseInterceptor(undefined);
   }
 
+  private assertGuardBeforeWrites(location: string): void {
+    if (this.writeCounter > 0) {
+      throw new UnfusableBarrierError(
+        location,
+        "Declare mutation guards before the first write or split the workflow into stages.",
+      );
+    }
+  }
+
   public createHelper(targetName: string): FuseRuntimeHelper {
     // Both passes enter helpers in call order. The number of physical SQL steps
     // is already final on replay and can also change through read deduplication.
@@ -113,6 +122,7 @@ export class ActiveFusePlanSession implements FuseInterceptor {
         if (this.mode !== "capture") {
           return;
         }
+        this.assertGuardBeforeWrites(targetName);
         const sanitized = hintName.replaceAll(/[^A-Za-z0-9_]/gu, "_");
         const id = `_st_g${String(this.guardCounter)}_${sanitized}`;
         this.guardCounter += 1;
@@ -300,15 +310,10 @@ export class ActiveFusePlanSession implements FuseInterceptor {
 
     if (planInput.guards) {
       for (const [guardName, source] of Object.entries(planInput.guards)) {
+        this.assertGuardBeforeWrites("session.mutate");
         const sanitized = guardName.replaceAll(/[^A-Za-z0-9_]/gu, "_");
         const id = `_st_g${String(this.guardCounter)}_${sanitized}`;
         this.guardCounter += 1;
-        if (this.writeCounter > 0) {
-          throw new UnfusableBarrierError(
-            "session.mutate",
-            "Declare mutation guards before the first write or split the workflow into stages.",
-          );
-        }
         this.mutationGuardNames.set(id, guardName);
         this.guards.push({ id, rawQuery: normalizeQuerySource(source) });
         this.sequence.push({ type: "guard", id });

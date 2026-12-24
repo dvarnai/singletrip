@@ -10,7 +10,7 @@ function isRelational(kind: string | null) {
   return kind === "relational" || kind === "relationalClient";
 }
 
-function queryKind(arg: ts.Expression | undefined): "read" | "write" {
+export function queryKind(arg: ts.Expression | undefined): "read" | "write" {
   if (arg && ts.isObjectLiteralExpression(arg)) {
     const field = arg.properties.find(
       (prop) =>
