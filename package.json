@@ -20,7 +20,8 @@
     "./cloudflare": "./src/platforms/cloudflare/index.ts",
     "./hono": "./src/http/hono/index.ts",
     "./itty": "./src/http/itty/index.ts",
-    "./express": "./src/http/express/index.ts"
+    "./express": "./src/http/express/index.ts",
+    "./compiler": "./src/compiler/index.ts"
   },
   "engines": {
     "node": ">=22"
@@ -39,10 +40,14 @@
     "pg": "^8.20.0"
   },
   "peerDependencies": {
-    "drizzle-orm": ">=0.45.0"
+    "drizzle-orm": ">=0.45.0",
+    "typescript": ">=5.5.0"
   },
   "peerDependenciesMeta": {
     "drizzle-orm": {
+      "optional": true
+    },
+    "typescript": {
       "optional": true
     }
   },

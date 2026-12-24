@@ -8,7 +8,8 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 
 ## Documentation
 
-- [Architecture & Read Fusion](./docs/architecture.md) — 5-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
+- [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
+- [Cross-`await` Query Fusion (`@fused` & `"use singletrip"`)](./docs/cross-await-fusion.md) — Zero-indentation compile-time + symbolic CTE lowering of sequential `READ -> CHECK -> READ / WRITE` TypeScript into 1-RTT SQL across Drizzle, Kysely, and raw `pg`.
 - [Eliminating `READ -> CHECK -> READ / WRITE` Waterfalls](./docs/eliminating-waterfalls.md) — Backwards compatibility for legacy multi-RTT flows and 5 patterns for refactoring sequential JS checks into 1-RTT SQL guards and fused reads.
 - [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
 - [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard` (accepting raw SQL, Drizzle, or Kysely queries), and eager `verifyContextGuards`.
@@ -19,7 +20,7 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 
 ### Proposed Design Plans (Roadmap)
 
-- [Cross-`await` Query Fusion Plan (`@fused` & `"use singletrip"`)](./docs/cross-await-fusion-plan.md) — Proposed compiler + symbolic `CteColumnToken` architecture for lowering sequential `async/await` methods into 1-RTT CTEs.
+- [Cross-`await` Query Fusion Design Spec (Implemented)](./docs/cross-await-fusion-plan.md) — Architectural design notes for `@fused`, `"use singletrip"`, and symbolic `CteColumnToken` lowering.
 - [Batch & CTE Query Optimizer Plan](./docs/batch-query-optimizer-plan.md) — Proposed multi-query deduplication, guard-read sharing, schema-aware PK coalescing, and cross-CTE composite-key pushdown passes.
 
 ---
@@ -105,6 +106,40 @@ app.post("/api/deals", async (c) => {
 });
 ```
 
+### Style C: Sequential `async/await` Fusion (`@fused` & `"use singletrip"` + `singletrip/compiler`)
+
+Enable `singleTripVitePlugin()` or `singleTripEsbuildPlugin()` from `singletrip/compiler` and write normal sequential `READ -> JS CHECK -> DEPENDENT READ -> WRITE` TypeScript—compiled automatically into **1 atomic Guarded CTE round trip**:
+
+```ts
+import { eq, sql } from "drizzle-orm";
+import { fused } from "singletrip";
+
+@fused
+export class BillingService {
+  public async debitOrgForDeal(session: AppSession, dealId: string, cost: number) {
+    const deal = await session.db.query.deals.findFirst({ where: eq(deals.id, dealId) });
+    if (!deal) {
+      throw new NotFoundError();
+    }
+
+    const org = await session.db.query.organizations.findFirst({
+      where: eq(organizations.id, deal.orgId),
+    });
+    if (!org || org.credits < cost) {
+      throw new ConflictError("Insufficient credits");
+    }
+
+    const [updated] = await session.db
+      .update(organizations)
+      .set({ credits: sql`${organizations.credits} - ${cost}` })
+      .where(eq(organizations.id, org.id))
+      .returning();
+
+    return { deal, updated };
+  }
+}
+```
+
 ---
 
 ## Public Exports Summary
@@ -113,15 +148,16 @@ app.post("/api/deals", async (c) => {
 
 - `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
 - `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
+- `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
 - `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
-- `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`.
+- `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`.
 
 ### `singletrip/pg` (ORM-Agnostic `node-postgres` Engine)
 
 - `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool` — Pure `pg` session & pool constructors.
 - `SingleTripPgClient` — Drop-in `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads from any ORM and blocks `BEGIN` transactions.
 - `pgSql` & `PgRawStepFactory` — Parameterized SQL template tag and raw CTE mutation step factory.
-- `PostgresConnector`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
+- `PostgresConnector`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
 
 ### `singletrip/drizzle` (First-Party Drizzle ORM Layer)
 
@@ -138,6 +174,11 @@ app.post("/api/deals", async (c) => {
 - `singletrip/hono`: `createHonoSingleTrip`, `singleTripHonoErrorHandler`.
 - `singletrip/itty`: `createIttySingleTrip`, `singleTripIttyErrorHandler`.
 - `singletrip/express`: `createExpressSingleTrip`, `singleTripExpressErrorHandler`.
+
+### `singletrip/compiler` (Build-Time Cross-`await` AST Compiler & Bundler Plugins)
+
+- `transformSingleTripFused` — Syntactic TypeScript AST transform lowering `@fused` classes/methods and `"use singletrip"` functions/files into 1-RTT CTE plans.
+- `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin` — Zero-dependency bundler plugins for Vite/Vitest, esbuild/Cloudflare `wrangler`, and Rollup.
 
 ---
 

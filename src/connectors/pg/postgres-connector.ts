@@ -2,10 +2,13 @@ import pg from "pg";
 import type { DatabaseConnector } from "../../core/interfaces/database-connector.ts";
 import type { ConnectorCapabilities } from "../../core/types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../../core/types/connector-mutation-response.ts";
+import type { ConnectorUnifiedPlanResponse } from "../../core/types/connector-unified-plan-response.ts";
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
+import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
+import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
 
 const RAW_TEXT_TYPE_IDS = new Set<number>([
   pg.types.builtins.TIMESTAMPTZ,
@@ -48,6 +51,7 @@ export class PostgresConnector implements DatabaseConnector {
     supportsReadFusion: true,
     supportsAtomicMutationPlan: true,
     supportsReturning: true,
+    supportsUnifiedFusePlan: true,
   };
 
   private readonly client: PgDriverClient;
@@ -149,6 +153,45 @@ export class PostgresConnector implements DatabaseConnector {
     return {
       ok: true,
       failedGuards: [],
+      stepRows,
+    };
+  }
+
+  public async executeUnifiedPlan(
+    plan: UnifiedFusePlanSpec,
+  ): Promise<ConnectorUnifiedPlanResponse> {
+    const compiled = compilePgFusePlan(plan);
+    const response = await this.client.query({
+      text: compiled.sql,
+      values: compiled.params,
+      rowMode: "array",
+      types: { getTypeParser: arrayModeTextTypeParser },
+    });
+
+    const row = (response.rows[0] as readonly unknown[] | undefined) ?? [];
+    const ok = Boolean(row[0]);
+    const rawGuards: unknown =
+      typeof row[1] === "string" ? (JSON.parse(row[1]) as unknown) : row[1];
+    const guardFlags = Array.isArray(rawGuards) ? (rawGuards as readonly unknown[]) : [];
+
+    const failedGuards: string[] = [];
+    if (!ok) {
+      for (const [index, guard] of plan.guards.entries()) {
+        if (!guardFlags[index]) {
+          failedGuards.push(guard.id);
+          break;
+        }
+      }
+    }
+
+    const stepRows: Record<string, readonly unknown[]> = {};
+    for (const [index, step] of plan.steps.entries()) {
+      stepRows[step.id] = parseJsonRowsPayload(row[index + 2]);
+    }
+
+    return {
+      ok,
+      failedGuards,
       stepRows,
     };
   }

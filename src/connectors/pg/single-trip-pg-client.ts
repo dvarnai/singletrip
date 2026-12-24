@@ -1,6 +1,7 @@
 import { InteractiveTransactionForbiddenError } from "../../core/errors/interactive-transaction-forbidden-error.ts";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
+import { extractCteStepId } from "../../core/symbolic-cte-proxy.ts";
 import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
 import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
@@ -34,8 +35,10 @@ function buildQueryResult<TRow>(
   rows: readonly unknown[],
   command: PgQueryResult["command"],
 ): PgQueryResult<TRow> {
+  const preservedRows =
+    extractCteStepId(rows) !== null ? (rows as unknown as TRow[]) : ([...rows] as TRow[]);
   return {
-    rows: [...rows] as TRow[],
+    rows: preservedRows,
     rowCount: rows.length,
     command,
     oid: 0,
@@ -151,7 +154,10 @@ export class SingleTripPgClient {
       });
     }
 
-    if (this.coordinator.hasUnverifiedContextGuards) {
+    if (
+      this.coordinator.hasUnverifiedContextGuards &&
+      !this.coordinator.isInsideFusePlan
+    ) {
       throw new Error(
         "Direct driver writes cannot execute while unverified context guards exist on the session. " +
           "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",

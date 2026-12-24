@@ -8,8 +8,14 @@ import { GuardRejectedError } from "../../core/errors/guard-rejected-error.ts";
 import { InteractiveTransactionForbiddenError } from "../../core/errors/interactive-transaction-forbidden-error.ts";
 import { RoundTripBudgetExceededError } from "../../core/errors/round-trip-budget-exceeded-error.ts";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
+import type { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
 import { SingleTripSession } from "../../core/single-trip-session.ts";
+import { createCteSymbolicResult } from "../../core/symbolic-cte-proxy.ts";
 import type { ManagedSession } from "../../core/types/managed-session.ts";
+import {
+  buildDrizzleQueryColumnMap,
+  prepareDrizzleSchemaForFuse,
+} from "./drizzle-fuse-metadata.ts";
 import { PgMutationStepFactory } from "./pg-mutation-step-factory.ts";
 import type { DrizzlePgPoolSessionRequest } from "./types/drizzle-pg-pool-session-request.ts";
 import type { DrizzlePgSession } from "./types/drizzle-pg-session.ts";
@@ -31,7 +37,11 @@ function unwrapSingleTripError(error: unknown): unknown {
   return error;
 }
 
-function patchDrizzleSessionErrors(session: PgSession): void {
+function patchDrizzleSessionErrors(
+  session: PgSession,
+  coordinator: SingleTripCoordinator,
+  schemaColumnMap: Readonly<Record<string, string>>,
+): void {
   const mutableSession = session as unknown as {
     prepareQuery: (...args: readonly unknown[]) => {
       execute: (placeholderValues?: Record<string, unknown>) => Promise<unknown>;
@@ -39,9 +49,22 @@ function patchDrizzleSessionErrors(session: PgSession): void {
   };
   const originalPrepareQuery = mutableSession.prepareQuery.bind(session);
   mutableSession.prepareQuery = (...args: readonly unknown[]) => {
+    const queryColumnMap = buildDrizzleQueryColumnMap(args[1], schemaColumnMap);
     const prepared = originalPrepareQuery(...args);
     const originalExecute = prepared.execute.bind(prepared);
     prepared.execute = async (placeholderValues?: Record<string, unknown>) => {
+      if (coordinator.isInsideFuseCapture) {
+        coordinator.setNextQueryFuseMetadata({
+          fieldToColumnMap: queryColumnMap,
+          rawSymbolic: true,
+        });
+        await originalExecute(placeholderValues);
+        const capturedId = (
+          coordinator.activeFuseInterceptor as
+            { readonly lastCapturedStepId?: string } | undefined
+        )?.lastCapturedStepId;
+        return capturedId ? createCteSymbolicResult(capturedId) : [];
+      }
       try {
         return await originalExecute(placeholderValues);
       } catch (error: unknown) {
@@ -74,7 +97,8 @@ function buildDrizzleSessionFromPg<
     }
   )._.session;
 
-  patchDrizzleSessionErrors(internalSession);
+  const schemaColumnMap = prepareDrizzleSchemaForFuse(options?.schema);
+  patchDrizzleSessionErrors(internalSession, pgSession.coordinator, schemaColumnMap);
 
   const step = new PgMutationStepFactory(dialect, internalSession);
 

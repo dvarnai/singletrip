@@ -22,6 +22,8 @@ if (org.credits < 1) {
 
 Because JavaScript suspends an `async` function at every `await`, the runtime cannot see `getDeal` until `getMember` returns over the network, and cannot see `getOrg` until `getDeal` returns.
 
+> **Automatic Compile-Time Option (`@fused` & `"use singletrip"`):** When using `singletrip/compiler` (`singleTripVitePlugin` / `singleTripEsbuildPlugin`), you can decorate service classes/methods with `@fused` or add `"use singletrip";` to route handlers and let `singletrip` compile sequential `READ -> CHECK (JS) -> READ / WRITE` code into a **1-RTT CTE plan automatically**—see [Cross-`await` Query Fusion](./cross-await-fusion.md). When working without a build plugin, follow the runtime playbook below.
+
 ---
 
 ## How `singletrip` Handles Legacy Waterfalls Today

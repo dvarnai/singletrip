@@ -1,12 +1,12 @@
 # Architecture & Read Fusion
 
-`singletrip` is organized as a **5-layer ORM-agnostic directed acyclic graph** enforced mechanically by `scripts/quality/check-architecture.mjs`:
+`singletrip` is organized as a **6-layer ORM-agnostic directed acyclic graph** enforced mechanically by `scripts/quality/check-architecture.mjs`:
 
 1. **Layer 1 — Core (`singletrip` -> `src/core/`)**
    - 100% ORM-agnostic, database-agnostic, and platform-agnostic.
-   - Owns `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `SingleTripSession`, `normalizeQuerySource` (accepting `{ sql, params }`, `.toSQL()`, or `.compile()`), `generateUuidV7`, `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, and typed guardrail errors (`GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`).
+   - Owns `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `SingleTripSession`, `fused` / `executeCompiledFusePlan` / `fuseGuard` / symbolic `CteColumnToken` proxies, `normalizeQuerySource` (accepting `{ sql, params }`, `.toSQL()`, or `.compile()`), `generateUuidV7`, `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, and typed guardrail errors (`GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`).
 2. **Layer 2 — Driver Connectors (`singletrip/pg` -> `src/connectors/pg/`)**
-   - Pure `node-postgres` (`pg`) engine (`PostgresConnector`, `SingleTripPgClient`, `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool`, `pgSql`, `PgRawStepFactory`).
+   - Pure `node-postgres` (`pg`) engine (`PostgresConnector`, `SingleTripPgClient`, `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool`, `pgSql`, `PgRawStepFactory`, `compilePgFusePlan`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`).
    - Zero Drizzle or Cloudflare/Hyperdrive dependencies (`orm-boundary`, `orm-leak`, and `platform-leak` enforce this).
 3. **Layer 3 — First-Party ORM Layers (`singletrip/drizzle` -> `src/orm/drizzle/`)**
    - Built on official `drizzle-orm/node-postgres` (`drizzle({ client })`) over `SingleTripPgClient` (`withDrizzle`, `createDrizzlePgSession`, `openDrizzlePgPoolSession`, `withDrizzlePgPoolSession`, `DrizzleTableRepository`, `primaryUuidV7`, `PgMutationStepFactory`).
@@ -15,6 +15,8 @@
    - ORM-agnostic Cloudflare Workers + Hyperdrive integration (`openHyperdriveSession`, `withHyperdriveSession`) built on `singletrip/pg` (`poolMax: 1`). Compose with `withDrizzle(...)` when using Drizzle.
 5. **Layer 5 — HTTP Router Toolkits (`singletrip/hono`, `singletrip/itty`, `singletrip/express` -> `src/http/`)**
    - Structurally typed, zero-dependency HTTP adapters compatible with raw `pg`, Kysely, or Drizzle sessions.
+6. **Layer 6 — Build-Time Cross-`await` Compiler (`singletrip/compiler` -> `src/compiler/`)**
+   - Build-time-only TypeScript AST transform (`transformSingleTripFused`) and zero-dependency bundler plugins (`singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`). Runtime layers never import `src/compiler/` (`compiler-boundary`).
 
 ---
 

@@ -8,6 +8,7 @@ export type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 export type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 export type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
 export { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
+export { camelToSnakeCase, compilePgFusePlan } from "./pg-fuse-compiler.ts";
 export {
   offsetPgParameters,
   stripPgCommentsAndLiterals,
@@ -16,6 +17,7 @@ export {
 export { PgRawStepFactory } from "./pg-raw-step-factory.ts";
 export { classifyPgStatement, summarizePgLabel } from "./pg-sql-classifier.ts";
 export { pgSql } from "./pg-sql-tag.ts";
+export { injectPgWriteGuardPredicate } from "./pg-write-guard-injector.ts";
 export { PostgresConnector } from "./postgres-connector.ts";
 export { SingleTripPgClient } from "./single-trip-pg-client.ts";
 export type { OpenPgPoolConfig } from "./types/open-pg-pool-config.ts";

@@ -1,0 +1,170 @@
+# Cross-`await` Query Fusion (`@fused`, `"use singletrip"`, & `singletrip/compiler`)
+
+`singletrip` includes a build-time TypeScript AST transform (`singletrip/compiler`) and cooperative symbolic CTE runtime (`@fused` & `"use singletrip"`) that automatically compiles sequential `READ -> CHECK (JS) -> READ -> CHECK (JS) -> WRITE` `async/await` methods into **1-RTT PostgreSQL CTE plans** across Drizzle, Kysely, `CoalescingRepository`, and raw `node-postgres` (`pg`).
+
+---
+
+## 1. Zero-Indentation Developer Entrypoints
+
+### A. Stage-3 `@fused` Class & Method Decorator
+
+Decorate individual `async` service methods—or an entire service `class`—with `@fused` from `singletrip`:
+
+```ts
+import { eq, sql } from "drizzle-orm";
+import { fused, generateUuidV7 } from "singletrip";
+
+@fused
+export class DealCheckoutService {
+  public async purchaseDeal(
+    session: AppSession,
+    actorId: string,
+    cost: number,
+    title: string,
+  ) {
+    const memberRepo = new MemberRepository(session);
+    const member = await memberRepo.findById(actorId);
+    if (!member) {
+      throw new UnauthorizedError();
+    }
+    if (member.role !== "admin") {
+      throw new ForbiddenError(`Role ${member.role} cannot purchase deals`);
+    }
+
+    // Dependent lookup using `member.orgId` from the previous await!
+    const org = await session.db.query.organizations.findFirst({
+      where: eq(organizations.id, member.orgId),
+    });
+    if (!org || !org.active || org.credits < cost) {
+      throw new ConflictError("Insufficient active credits");
+    }
+
+    const dealId = generateUuidV7();
+    const [createdDeal] = await session.db
+      .insert(deals)
+      .values({
+        id: dealId,
+        orgId: org.id,
+        ownerId: member.id,
+        title,
+        amountCents: cost * 10_000,
+      })
+      .returning();
+
+    const [updatedOrg] = await session.db
+      .update(organizations)
+      .set({ credits: sql`${organizations.credits} - ${cost}` })
+      .where(eq(organizations.id, org.id))
+      .returning();
+
+    return { dealId, createdDeal, updatedOrg };
+  }
+}
+```
+
+- **Automatic `session` Discovery (`discoverFuseCoordinator`):** Resolves the active `SingleTripSession` automatically from method arguments (including destructured `{ session }` parameters) or `this.session`.
+- **Re-Entrant Service Composition:** If an outer `@fused` method `await`s an inner `@fused` helper/service method on the same `session`, the inner method joins the outer CTE plan rather than flushing early—executing the entire call graph in **1 wire round trip**.
+- **Deterministic Memoization:** Calls to `generateUuidV7()`, `randomUUID()`, `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
+
+### B. `"use singletrip"` Directive for Route Handlers & Standalone Functions
+
+Where TypeScript syntax does not allow `@decorators` (standalone `async function`s, arrow functions, or inline Hono / `itty-router` / Express handlers), add `"use singletrip";` at the top of the function body or at the top of the file:
+
+```ts
+app.post("/api/orgs/debit", async (c) => {
+  "use singletrip";
+  const pgSession = st.getSession(c);
+
+  const deal = await kysely
+    .selectFrom("deals")
+    .select(["id", "org_id", "title"])
+    .where("id", "=", c.req.param("dealId"))
+    .executeTakeFirst();
+  if (!deal) {
+    return c.json({ code: "not_found" }, 404);
+  }
+
+  const org = await kysely
+    .selectFrom("organizations")
+    .select(["id", "credits"])
+    .where("id", "=", deal.org_id)
+    .executeTakeFirst();
+  if (!org || org.credits < 1) {
+    return c.json({ code: "insufficient_credits" }, 409);
+  }
+
+  const updated = await kysely
+    .updateTable("organizations")
+    .set((eb) => ({ credits: eb("credits", "-", 1) }))
+    .where("id", "=", org.id)
+    .returning(["id", "credits"])
+    .executeTakeFirst();
+
+  return c.json({ deal, updated });
+});
+```
+
+---
+
+## 2. Bundler Setup (`singletrip/compiler`)
+
+Enable the zero-runtime-weight compiler plugin in your bundler so `@fused` and `"use singletrip"` lower to `executeCompiledFusePlan` + `fuseGuard` calls at build time:
+
+### Vite & Vitest (`singleTripVitePlugin`)
+
+```ts
+import { singleTripVitePlugin } from "singletrip/compiler";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  plugins: [singleTripVitePlugin()],
+});
+```
+
+### Cloudflare Workers / `wrangler` / esbuild (`singleTripEsbuildPlugin`)
+
+```ts
+import { build } from "esbuild";
+import { singleTripEsbuildPlugin } from "singletrip/compiler";
+
+await build({
+  entryPoints: ["src/worker.ts"],
+  bundle: true,
+  format: "esm",
+  outfile: "dist/worker.js",
+  plugins: [singleTripEsbuildPlugin()],
+});
+```
+
+### Rollup & Programmatic Transform (`singleTripRollupPlugin` & `transformSingleTripFused`)
+
+`singletrip/compiler` also exports `singleTripRollupPlugin(options)` for Rollup pipelines and `transformSingleTripFused(code, options)` for custom build scripts.
+
+If a `@fused` method runs _without_ compile-time transformation (for example in an ad-hoc `tsx` CLI script), it throws `UntransformedFuseError` by default so missing bundler configuration is caught immediately; pass `@fused({ untransformed: "staged", maxStages: 3 })` to opt into automatic staged budget fallback outside the bundler.
+
+---
+
+## 3. How Cross-`await` Lowering Works
+
+1. **Symbolic `CteColumnToken` Capture (`createCteRowRef`, `createCteSymbolicResult`, `createCteColumnToken`, `isCteColumnToken`, `extractCteStepId`):**
+   - During capture (`0` network I/O), each query records its SQL + parameters and yields a symbolic Proxy.
+   - Property reads like `member.orgId` (scalar) or `dealList.map((d) => d.ownerId)` (set) emit `CteColumnToken` sentinels that pass straight through Drizzle, Kysely, `CoalescingRepository`, or raw `pg` into `compilePgFusePlan`, which substitutes `(SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1)` or `SELECT "_st_r0"."owner_id" FROM "_st_r0"` (for `IN` / `= ANY`).
+   - ORM-agnostic column resolution maps `fieldToColumnMap`, `SessionOptions.columnNameResolver` (e.g. `camelToSnakeCase`), and automatic SQL projection snake_case detection.
+2. **Pure-Read Methods (`0` Writes):**
+   - All dependent reads fuse into **1 CTE round trip**, and the original JavaScript body (including arbitrary custom helper functions, closures, and error classes) replays verbatim in memory (`0ms`).
+3. **Read-Guard-Write Methods (`1+` Writes):**
+   - Every `if (<abortCondition>) throw/return` before a write is negated via De Morgan's laws into `FuseGuardAst` (`fuseGuard`), compiled into lazy `CASE WHEN` `_st_g*` CTEs, and gated on every `INSERT` / `UPDATE` / `DELETE` via `injectPgWriteGuardPredicate` + target-table TOCTOU `WHERE` predicate pushdown.
+   - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
+   - Because read CTE rows return in the same 1-RTT JSON envelope even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
+
+---
+
+## 4. Safety Rails & Multi-Stage Splitting (`@fused({ maxStages: 2 })`)
+
+By default (`maxStages: 1`), `singletrip/compiler` throws a compile-time `UnfusableBarrierError` if:
+
+- A non-SQL async call (`fetch`, `crypto.subtle.*`, `argon2`, `bcrypt`, `stripe`, or `/* @singletrip-barrier */`) precedes a database write.
+- A database `SELECT` appears _after_ a mutation (which would otherwise read PostgreSQL's pre-statement MVCC snapshot instead of `.returning()`).
+- An `if (...)` guard before a write passes a database row into an opaque non-SQL JavaScript function.
+
+When an endpoint legitimately spans a non-SQL async step between reading and writing (e.g. WebCrypto digest or password hash verification), annotate `@fused({ maxStages: 2 })` (or `"use singletrip: maxStages=2"`): the compiler automatically splits Stage 1 (`RTT #1`) and Stage 2 (`RTT #2` via `withAdditionalBudget` with `allowanceReason: "fused:stage-2"`).

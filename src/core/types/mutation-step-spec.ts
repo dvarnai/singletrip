@@ -8,6 +8,7 @@ export type MutationStepSpec<TResult = unknown> = {
   readonly buildGuardedQuery: (guardPredicateSql: string) => CompiledQueryPayload;
   readonly resultMode?: "array" | "object";
   readonly columnCastModes: readonly ("json" | "text")[];
+  readonly fieldToColumnMap?: Readonly<Record<string, string>>;
   readonly hasReturning: boolean;
   readonly decodeRows: (rows: readonly unknown[]) => TResult;
 };

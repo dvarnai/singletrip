@@ -1,6 +1,6 @@
 # Cross-`await` Query Fusion Plan (`@fused`, `"use singletrip"`, & `singletrip/compiler`)
 
-**Status:** Proposed Design & Implementation Plan  
+**Status:** Implemented (see [Cross-`await` Query Fusion Guide](./cross-await-fusion.md))  
 **Target:** Compile sequential `READ -> CHECK (JS) -> READ -> CHECK (JS) -> WRITE` TypeScript `async/await` methods and route handlers into **1-RTT PostgreSQL CTE plans** across Drizzle, Kysely, and raw `node-postgres` (`pg`)—with **zero wrapper nesting** via Stage-3 `@fused` decorators and `"use singletrip"` directives.
 
 ---

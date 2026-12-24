@@ -8,6 +8,7 @@ const REQUIRED_DOC_FILES = [
   "AGENTS.md",
   "README.md",
   "docs/architecture.md",
+  "docs/cross-await-fusion.md",
   "docs/eliminating-waterfalls.md",
   "docs/mutations-and-guarded-ctes.md",
   "docs/auth-and-middleware.md",
@@ -23,6 +24,7 @@ const PUBLIC_ENTRYPOINTS = [
   "src/http/hono/index.ts",
   "src/http/itty/index.ts",
   "src/http/express/index.ts",
+  "src/compiler/index.ts",
 ];
 
 function isTypeOwner(file) {
@@ -108,12 +110,46 @@ function checkLayerImport(file, specifier, node, report) {
     );
   }
 
+  if (specifier === "typescript" && !file.startsWith("src/compiler/") && !isTest(file)) {
+    report(
+      node,
+      "compiler-boundary",
+      "The TypeScript compiler dependency belongs strictly inside src/compiler/ so runtime Worker bundles carry zero compiler weight.",
+    );
+  }
+
   if (!specifier.startsWith(".")) {
     return;
   }
   const resolved = path.posix.normalize(
     path.posix.join(path.posix.dirname(file), specifier),
   );
+
+  if (
+    !file.startsWith("src/compiler/") &&
+    !isTest(file) &&
+    resolved.startsWith("src/compiler/")
+  ) {
+    report(
+      node,
+      "compiler-boundary",
+      "Runtime layers (core, connectors, ORM, platforms, HTTP) cannot depend on the build-time src/compiler/ layer.",
+    );
+  }
+
+  if (
+    file.startsWith("src/compiler/") &&
+    (resolved.startsWith("src/connectors/") ||
+      resolved.startsWith("src/orm/") ||
+      resolved.startsWith("src/platforms/") ||
+      resolved.startsWith("src/http/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "Build-time compiler layer (src/compiler/) must stay ORM-agnostic, driver-agnostic, and platform-agnostic (only src/core/ contracts allowed).",
+    );
+  }
 
   if (
     file.startsWith("src/core/") &&

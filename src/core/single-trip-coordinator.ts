@@ -1,10 +1,12 @@
-import { RoundTripBudgetExceededError } from "./errors/round-trip-budget-exceeded-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
+import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
 import { normalizeQuerySource } from "./query-source.ts";
+import { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
+import type { ConnectorUnifiedPlanResponse } from "./types/connector-unified-plan-response.ts";
 import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
 import type { InferredStepResults } from "./types/inferred-step-results.ts";
 import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
@@ -13,36 +15,67 @@ import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
 import type { PendingReadEntry } from "./types/pending-read-entry.ts";
 import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
-import type { RoundTripRecord } from "./types/round-trip-record.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
 import type { SessionOptions } from "./types/session-options.ts";
+import type { UnifiedFusePlanSpec } from "./types/unified-fuse-plan-spec.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
 export class SingleTripCoordinator {
   private static readonly QUIESCENCE_TICKS = 8;
   private readonly connector: DatabaseConnector;
+  private readonly budget: RoundTripBudgetTracker;
   private readonly coalescer = new KeyCoalescer();
   private readonly contextGuards = new Map<string, QuerySource>();
   private readonly verifiedContextGuards = new Set<string>();
   private readonly pendingReads: PendingReadEntry[] = [];
-  private readonly history: RoundTripRecord[] = [];
-  private maxRoundTrips: number;
-  private roundTripsUsed = 0;
-  private statementsExecuted = 0;
   private flushScheduled = false;
   private quietTicksRemaining = 0;
   private activeClientLeases = 0;
-  private activeAllowanceReason: string | undefined;
-  private pendingFollowUpReason: string | undefined;
-  private pendingFollowUpRemaining = 0;
+  private readonly columnNameResolver: ((jsProperty: string) => string) | undefined;
+  private fuseInterceptor: FuseInterceptor | undefined;
+  private pendingFuseColumnMap: Readonly<Record<string, string>> | undefined;
+  private pendingFuseRawSymbolic = false;
 
   public constructor(connector: DatabaseConnector, options?: SessionOptions) {
-    const configuredMax = options?.maxRoundTrips ?? 1;
-    if (!Number.isInteger(configuredMax) || configuredMax < 0) {
-      throw new Error("maxRoundTrips must be a non-negative integer.");
-    }
     this.connector = connector;
-    this.maxRoundTrips = configuredMax;
+    this.budget = new RoundTripBudgetTracker(options?.maxRoundTrips ?? 1);
+    this.columnNameResolver = options?.columnNameResolver;
+  }
+
+  public get activeFuseInterceptor(): FuseInterceptor | undefined {
+    return this.fuseInterceptor;
+  }
+
+  public get isInsideFusePlan(): boolean {
+    return this.fuseInterceptor !== undefined;
+  }
+
+  public get isInsideFuseCapture(): boolean {
+    return this.fuseInterceptor?.mode === "capture";
+  }
+
+  public setFuseInterceptor(interceptor: FuseInterceptor | undefined): void {
+    this.fuseInterceptor = interceptor;
+    this.pendingFuseColumnMap = undefined;
+    this.pendingFuseRawSymbolic = false;
+  }
+
+  public setNextQueryFuseMetadata(metadata: {
+    readonly fieldToColumnMap?: Readonly<Record<string, string>>;
+    readonly rawSymbolic?: boolean;
+  }): void {
+    this.pendingFuseColumnMap = metadata.fieldToColumnMap;
+    this.pendingFuseRawSymbolic = metadata.rawSymbolic ?? false;
+  }
+
+  public collectPendingContextGuards(): readonly MutationGuardSpec[] {
+    return this.collectGuards();
+  }
+
+  public markContextGuardsVerified(): void {
+    for (const name of this.contextGuards.keys()) {
+      this.verifiedContextGuards.add(name);
+    }
   }
 
   public get hasUnverifiedContextGuards(): boolean {
@@ -78,6 +111,13 @@ export class SingleTripCoordinator {
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
+    if (this.fuseInterceptor) {
+      const colMap = this.pendingFuseColumnMap;
+      const rawSymbolic = this.pendingFuseRawSymbolic;
+      this.pendingFuseColumnMap = undefined;
+      this.pendingFuseRawSymbolic = false;
+      return this.fuseInterceptor.onEnqueueRead(item, colMap, rawSymbolic);
+    }
     return new Promise<TResult>((resolve, reject) => {
       this.pendingReads.push({
         item,
@@ -94,6 +134,9 @@ export class SingleTripCoordinator {
     key: TKey,
     loader: CoalescedBatchLoader<TKey, TValue>,
   ): Promise<TValue | null> {
+    if (this.fuseInterceptor) {
+      return this.fuseInterceptor.onCoalesce(bucketKey, key, loader);
+    }
     return this.coalescer.enqueue(bucketKey, key, loader, () => {
       this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.scheduleMicrotaskFlush();
@@ -120,89 +163,31 @@ export class SingleTripCoordinator {
       );
     }
 
-    const guardPromises = mergedGuards.map(async (guard) => {
-      const hasRow = await this.enqueueRead<boolean>({
-        label: `guard:${guard.name}`,
-        payload: guard.query,
-        resultMode: "array",
-        decodeRows: (rows) => rows.length > 0,
-      });
-      return { name: guard.name, passed: hasRow };
-    });
-
-    const loadPromise: Promise<TData> = options?.load
-      ? options.load()
-      : Promise.resolve(undefined as TData);
-
-    const [guardOutcomes, data] = await Promise.all([
-      Promise.all(guardPromises),
-      loadPromise,
-    ]);
-
-    const failedGuards = guardOutcomes
-      .filter((entry) => !entry.passed)
-      .map((entry) => entry.name);
-
-    if (failedGuards.length > 0) {
-      return {
-        ok: false,
-        failedGuards,
-      };
+    const outcome = await this.evaluateGuardsAndReads(
+      mergedGuards,
+      options?.load ?? (() => Promise.resolve(undefined as TData)),
+    );
+    if (!outcome.ok) {
+      return outcome;
     }
 
     if (!options?.retainGuardsForFollowUp) {
-      for (const name of this.contextGuards.keys()) {
-        this.verifiedContextGuards.add(name);
-      }
+      this.markContextGuardsVerified();
     }
-
     if (options?.followUpBudget) {
-      this.maxRoundTrips += options.followUpBudget.additionalTrips;
-      this.pendingFollowUpReason = options.followUpBudget.reason;
-      this.pendingFollowUpRemaining += options.followUpBudget.additionalTrips;
+      this.budget.grantFollowUpBudget(
+        options.followUpBudget.additionalTrips,
+        options.followUpBudget.reason,
+      );
     }
-
-    return {
-      ok: true,
-      data,
-    };
+    return outcome;
   }
 
-  public async readWithGuards<TData>(
+  public readWithGuards<TData>(
     guards: Readonly<Record<string, QuerySource>>,
     executeReads: () => Promise<TData>,
   ): Promise<GuardedReadOutcome<string, TData>> {
-    const mergedGuards = this.collectGuards(guards);
-    const guardPromises = mergedGuards.map(async (guard) => {
-      const hasRow = await this.enqueueRead<boolean>({
-        label: `guard:${guard.name}`,
-        payload: guard.query,
-        resultMode: "array",
-        decodeRows: (rows) => rows.length > 0,
-      });
-      return { name: guard.name, passed: hasRow };
-    });
-
-    const [guardOutcomes, data] = await Promise.all([
-      Promise.all(guardPromises),
-      executeReads(),
-    ]);
-
-    const failedGuards = guardOutcomes
-      .filter((entry) => !entry.passed)
-      .map((entry) => entry.name);
-
-    if (failedGuards.length > 0) {
-      return {
-        ok: false,
-        failedGuards,
-      };
-    }
-
-    return {
-      ok: true,
-      data,
-    };
+    return this.evaluateGuardsAndReads(this.collectGuards(guards), executeReads);
   }
 
   public async mutate<
@@ -215,6 +200,13 @@ export class SingleTripCoordinator {
   >(
     planInput: MutationPlanInput<TGuards, TSteps>,
   ): Promise<MutationOutcome<string, InferredStepResults<TSteps>>> {
+    if (this.fuseInterceptor) {
+      const colMap = this.pendingFuseColumnMap;
+      const rawSymbolic = this.pendingFuseRawSymbolic;
+      this.pendingFuseColumnMap = undefined;
+      this.pendingFuseRawSymbolic = false;
+      return this.fuseInterceptor.onMutate(planInput, colMap, rawSymbolic);
+    }
     if (!this.connector.capabilities.supportsAtomicMutationPlan) {
       throw new UnsupportedCapabilityError(
         this.connector.dialectName,
@@ -236,58 +228,87 @@ export class SingleTripCoordinator {
       ...steps.map((step) => `mutate:${step.name}`),
     ];
 
-    this.consumeRoundTrip("mutation-plan", guards.length + steps.length, labels);
+    this.budget.consume("mutation-plan", guards.length + steps.length, labels);
 
     const response = await this.connector.executeMutationPlan({ guards, steps });
     if (!response.ok) {
-      return {
-        ok: false,
-        failedGuards: response.failedGuards,
-      };
+      return { ok: false, failedGuards: response.failedGuards };
     }
 
     const decodedResults: Record<string, unknown> = {};
     for (const step of steps) {
-      const rawRows = response.stepRows[step.name] ?? [];
-      decodedResults[step.name] = step.decodeRows(rawRows);
+      decodedResults[step.name] = step.decodeRows(response.stepRows[step.name] ?? []);
     }
-
-    return {
-      ok: true,
-      results: decodedResults as InferredStepResults<TSteps>,
-    };
+    return { ok: true, results: decodedResults as InferredStepResults<TSteps> };
   }
 
-  public async withAdditionalBudget<TResult>(
+  public async executeUnifiedFusePlan(
+    plan: UnifiedFusePlanSpec,
+  ): Promise<ConnectorUnifiedPlanResponse> {
+    if (
+      !this.connector.capabilities.supportsUnifiedFusePlan ||
+      !this.connector.executeUnifiedPlan
+    ) {
+      throw new UnsupportedCapabilityError(
+        this.connector.dialectName,
+        "supportsUnifiedFusePlan",
+      );
+    }
+    const labels = [
+      ...plan.guards.map((guard) => `guard:${guard.id}`),
+      ...plan.steps.map((step) => step.label),
+    ];
+    const hasWrites = plan.steps.some((step) => step.kind === "write");
+    const kind = hasWrites
+      ? "mutation-plan"
+      : plan.steps.length + plan.guards.length > 1
+        ? "read-fused"
+        : "read-single";
+    this.budget.consume(kind, plan.guards.length + plan.steps.length, labels);
+
+    const effectivePlan: UnifiedFusePlanSpec =
+      this.columnNameResolver && !plan.columnNameResolver
+        ? { ...plan, columnNameResolver: this.columnNameResolver }
+        : plan;
+
+    return this.connector.executeUnifiedPlan(effectivePlan);
+  }
+
+  public withAdditionalBudget<TResult>(
     additionalTrips: number,
     reason: string,
     action: () => Promise<TResult>,
   ): Promise<TResult> {
-    if (!Number.isInteger(additionalTrips) || additionalTrips <= 0) {
-      throw new Error("additionalTrips must be a positive integer.");
-    }
-    if (!reason.trim()) {
-      throw new Error("withAdditionalBudget requires a non-empty reason.");
-    }
-    this.maxRoundTrips += additionalTrips;
-    const previousReason = this.activeAllowanceReason;
-    this.activeAllowanceReason = reason;
-    try {
-      return await action();
-    } finally {
-      this.activeAllowanceReason = previousReason;
-    }
+    return this.budget.withAdditionalBudget(additionalTrips, reason, action);
   }
 
   public metrics(): SessionMetrics {
-    return {
-      dialect: this.connector.dialectName,
-      roundTripsUsed: this.roundTripsUsed,
-      maxRoundTrips: this.maxRoundTrips,
-      statementsExecuted: this.statementsExecuted,
-      coalescedLookups: this.coalescer.totalCoalescedLookups,
-      history: [...this.history],
-    };
+    return this.budget.snapshot(
+      this.connector.dialectName,
+      this.coalescer.totalCoalescedLookups,
+    );
+  }
+
+  private async evaluateGuardsAndReads<TData>(
+    mergedGuards: readonly MutationGuardSpec[],
+    executeReads: () => Promise<TData>,
+  ): Promise<GuardedReadOutcome<string, TData>> {
+    const guardPromises = mergedGuards.map(async (guard) => {
+      const passed = await this.enqueueRead<boolean>({
+        label: `guard:${guard.name}`,
+        payload: guard.query,
+        resultMode: "array",
+        decodeRows: (rows) => rows.length > 0,
+      });
+      return { name: guard.name, passed };
+    });
+
+    const [guardOutcomes, data] = await Promise.all([
+      Promise.all(guardPromises),
+      executeReads(),
+    ]);
+    const failedGuards = guardOutcomes.filter((g) => !g.passed).map((g) => g.name);
+    return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
   }
 
   private collectGuards(
@@ -326,14 +347,12 @@ export class SingleTripCoordinator {
       });
       return;
     }
-
     if (this.activeClientLeases > 0) {
       queueMicrotask(() => {
         this.runMicrotaskPhase();
       });
       return;
     }
-
     if (this.quietTicksRemaining > 0) {
       this.quietTicksRemaining -= 1;
       queueMicrotask(() => {
@@ -341,12 +360,10 @@ export class SingleTripCoordinator {
       });
       return;
     }
-
     this.flushScheduled = false;
     if (this.pendingReads.length === 0) {
       return;
     }
-
     const batch = this.pendingReads.splice(0, this.pendingReads.length);
     void this.executeFlushedReads(batch);
   }
@@ -354,7 +371,6 @@ export class SingleTripCoordinator {
   private async executeFlushedReads(batch: readonly PendingReadEntry[]): Promise<void> {
     const labels = batch.map((entry) => entry.item.label);
     const kind = batch.length > 1 ? "read-fused" : "read-single";
-
     try {
       if (batch.length > 1 && !this.connector.capabilities.supportsReadFusion) {
         throw new UnsupportedCapabilityError(
@@ -362,7 +378,7 @@ export class SingleTripCoordinator {
           "supportsReadFusion",
         );
       }
-      this.consumeRoundTrip(kind, batch.length, labels);
+      this.budget.consume(kind, batch.length, labels);
       const results = await this.connector.executeReadBatch(
         batch.map((entry) => entry.item),
       );
@@ -374,44 +390,5 @@ export class SingleTripCoordinator {
         entry.reject(error);
       }
     }
-  }
-
-  private consumeRoundTrip(
-    kind: RoundTripRecord["kind"],
-    statementCount: number,
-    labels: readonly string[],
-  ): void {
-    if (this.roundTripsUsed >= this.maxRoundTrips) {
-      throw new RoundTripBudgetExceededError({
-        maxRoundTrips: this.maxRoundTrips,
-        roundTripsUsed: this.roundTripsUsed,
-        attemptedLabels: labels,
-        history: [...this.history],
-      });
-    }
-    this.roundTripsUsed += 1;
-    this.statementsExecuted += statementCount;
-    const effectiveReason = this.activeAllowanceReason ?? this.pendingFollowUpReason;
-    if (!this.activeAllowanceReason && this.pendingFollowUpRemaining > 0) {
-      this.pendingFollowUpRemaining -= 1;
-      if (this.pendingFollowUpRemaining === 0) {
-        this.pendingFollowUpReason = undefined;
-      }
-    }
-    const record: RoundTripRecord = effectiveReason
-      ? {
-          index: this.roundTripsUsed,
-          kind,
-          statementCount,
-          labels,
-          allowanceReason: effectiveReason,
-        }
-      : {
-          index: this.roundTripsUsed,
-          kind,
-          statementCount,
-          labels,
-        };
-    this.history.push(record);
   }
 }

@@ -12,34 +12,40 @@ failing quality gates.
   and the owning guide under `docs/` in the same change.
 - `scripts/quality/check-architecture.mjs` enforces that `AGENTS.md`, `README.md`, and
   all core `docs/*.md` files exist, contain no broken local file links, and document
-  every public runtime export across all 7 entrypoints (`src/index.ts`,
+  every public runtime export across all 8 entrypoints (`src/index.ts`,
   `src/connectors/pg/index.ts`, `src/orm/drizzle/index.ts`,
   `src/platforms/cloudflare/index.ts`, `src/http/hono/index.ts`,
-  `src/http/itty/index.ts`, and `src/http/express/index.ts`). An undocumented export or
-  stale guide is unfinished work.
+  `src/http/itty/index.ts`, `src/http/express/index.ts`, and
+  `src/compiler/index.ts`). An undocumented export or stale guide is unfinished work.
 
 ## Required architectural boundaries
 
-- **Strict 5-layer ORM-agnostic dependency DAG:**
+- **Strict 6-layer ORM-agnostic dependency DAG:**
   1. **Core (`src/core/`):** 100% ORM-agnostic, database-agnostic, and
      platform-agnostic (`SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`,
-     `normalizeQuerySource`, `generateUuidV7`, budgets, guards). Cannot import `pg`,
-     `drizzle-orm`, or any other layer.
+     `normalizeQuerySource`, `fused`, `executeCompiledFusePlan`, `generateUuidV7`,
+     budgets, guards). Cannot import `pg`, `drizzle-orm`, `typescript`, or any other
+     layer.
   2. **Driver Connectors (`src/connectors/pg/`):** Pure `node-postgres` (`pg`) driver
-     proxy (`SingleTripPgClient`), `pgSql`, and SQL envelope/CTE compiler. Must work
-     with any ORM or SQL builder (raw `pg`, Kysely, Knex, Drizzle) with zero
+     proxy (`SingleTripPgClient`), `pgSql`, and SQL envelope/CTE/fuse compilers. Must
+     work with any ORM or SQL builder (raw `pg`, Kysely, Knex, Drizzle) with zero
      `drizzle-orm` or Cloudflare/Hyperdrive references (`orm-leak`, `orm-boundary`, and
      `platform-leak` enforce this).
   3. **First-Party ORM Layers (`src/orm/drizzle/`):** First-party Drizzle integration
      built on official `drizzle-orm/node-postgres` + `src/connectors/pg/` without
-     subclassing private Drizzle `PgSession` internals. Cannot depend on platforms or
-     HTTP adapters.
+     subclassing private Drizzle `PgSession` internals. Cannot depend on platforms, HTTP
+     adapters, or `src/compiler/`.
   4. **First-Party Platform Integrations (`src/platforms/cloudflare/`):** ORM-agnostic
      Cloudflare Workers + Hyperdrive lifecycle built on `src/connectors/pg/`. Cannot
-     import `drizzle-orm` or HTTP adapters.
+     import `drizzle-orm`, HTTP adapters, or `src/compiler/`.
   5. **HTTP Framework Toolkits (`src/http/`):** ORM-agnostic, dialect-agnostic,
      platform-agnostic, and structurally typed with zero hard runtime imports of `hono`,
      `itty-router`, or `express`.
+  6. **Build-Time Compiler (`src/compiler/`):** ORM-agnostic TypeScript AST transform
+     (`transformSingleTripFused`) and bundler plugins (`singleTripVitePlugin`,
+     `singleTripEsbuildPlugin`, `singleTripRollupPlugin`). May only depend on `src/core/`
+     and `typescript`; runtime layers must never import `src/compiler/` so Worker bundles
+     carry zero compiler weight (`compiler-boundary` enforces this).
 - **1-RTT request budget by default:** Every `SingleTripSession` defaults to
   `maxRoundTrips: 1`. Do not weaken the default budget.
 - **No interactive transactions:** `BEGIN` / `START TRANSACTION` over
