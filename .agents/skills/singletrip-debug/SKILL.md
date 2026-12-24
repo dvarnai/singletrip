@@ -20,7 +20,7 @@ Run the bundled inspection script against any `.ts` or `.js` file containing `@f
 node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
 ```
 
-- **If compilation fails with `UnfusableBarrierError`:** Read the printed `location` (`file:line`) and consult [error-playbook.md](./references/error-playbook.md) to determine whether to push the logic into SQL (`1 RTT`) or annotate `@fused({ maxStages: 2 })`.
+- **If compilation fails with `UnfusableBarrierError`:** Read the printed `location` (`file:line`) and consult [error-playbook.md](./references/error-playbook.md) to identify the failing call. Only mark a helper `/* @singletrip-replayable */` if it is safe to invoke twice. Move effects outside fusion or use `/* @singletrip-barrier */` and set `maxStages` for the database stages.
 - **If compilation succeeds:** Verify:
   - `hasWrites: true` is present whenever the method mutates data (ensuring preceding `if (...) throw/return` blocks lower into `__st.registerGuard(...)` SQL CTE guards).
   - Post-`await` pure JavaScript formatting/loops sit _below_ `if (__st.isCapturing) { return undefined as never; }` so they only execute on hydrated replay rows.

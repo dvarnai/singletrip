@@ -37,7 +37,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       export class DealService {
         @fused
         public async createDeal(session: unknown, actorId: string, cost: number) {
-          const member = await getMember(session, actorId);
+          const member = await /* @singletrip-replayable */ getMember(session, actorId);
           if (!member || member.role !== "admin") {
             throw new Error("forbidden");
           }
@@ -86,7 +86,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       export async function badOpaqueGuard(session: unknown, id: string) {
         "use singletrip";
         const org = await session.db.query.organizations.findFirst();
-        if (!customPolicyEngine.canMutate(org)) {
+        if (!(/* @singletrip-replayable */ customPolicyEngine.canMutate(org))) {
           throw new Error("denied");
         }
         await session.db.update(organizations).set({ credits: 0 });
@@ -94,7 +94,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
     `;
     expect(() =>
       transformSingleTripFused(opaqueGuardBeforeWrite, { fileName: "opaque.ts" }),
-    ).toThrow(UnfusableBarrierError);
+    ).toThrow(/non-SQL JavaScript operation/u);
   });
 
   it("allows opaque JS checks in pure-read functions and partitions multi-stage @fused({ maxStages: 2 }) methods", () => {
@@ -102,7 +102,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       export async function readOnlyCheck(session: unknown, id: string) {
         "use singletrip";
         const deal = await session.db.query.deals.findFirst();
-        if (!customPolicyEngine.canView(deal)) {
+        if (!(/* @singletrip-replayable */ customPolicyEngine.canView(deal))) {
           throw new Error("denied");
         }
         const org = await session.db.query.organizations.findFirst();
@@ -122,7 +122,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
         public async verifyAndAudit(session: unknown, token: Uint8Array) {
           const member = await session.db.query.members.findFirst();
           if (!member) throw new Error("missing");
-          const digest = await crypto.subtle.digest("SHA-256", token);
+          const digest = await /* @singletrip-barrier */ crypto.subtle.digest("SHA-256", token);
           const [log] = await session.db.insert(auditLogs).values({ hash: digest.byteLength }).returning();
           return { member, log };
         }
@@ -250,7 +250,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       "  const item = await session.db.query.items.findFirst();",
       "  if (!item)",
       '    throw new Error("MISSING_ITEM");',
-      "  const result = await fetch(item.url);",
+      "  const result = await /* @singletrip-barrier */ fetch(item.url);",
       "  const saved = await session.db.update(items).set({ status: result.status });",
       "  if (!saved) {",
       '    throw new Error("MISSING_UPDATE");',
@@ -309,44 +309,6 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
         await session.db.update(items).set({ title });
       }`;
       expect(() => transformSingleTripFused(source)).toThrow(UnfusableBarrierError);
-    }
-  });
-
-  it("reports each unclassified await at its original line without changing the fused plan", () => {
-    const source = [
-      "async function ordinary() { await ignored(); }",
-      "async function route(session) {",
-      '  "use singletrip";',
-      "  const lookup = async () => await ignoredInCallback();",
-      "  const member = await session.db.query.members.findFirst();",
-      "  const label =",
-      '    await formatLabel(member, "private argument");',
-      "  return label;",
-      "}",
-      "@fused class Audit {",
-      "  async run(session) {",
-      "    const details = await this.lookupDetails(session);",
-      "    await session.db.insert(logs).values({ details });",
-      "  }",
-      "}",
-    ].join("\r\n");
-    const result = transformSingleTripFused(source, {
-      fileName: "services/audit.ts",
-      sourcemap: false,
-    });
-    expect(result.transformed).toBe(true);
-    expect(result.code).toContain("hasWrites: true");
-    expect(result.code).not.toContain("stageAllowance");
-    expect(result.diagnostics.map(({ file, line }) => ({ file, line }))).toEqual([
-      { file: "services/audit.ts", line: 7 },
-      { file: "services/audit.ts", line: 12 },
-    ]);
-    expect(result.diagnostics[0]?.message).toContain("formatLabel");
-    expect(result.diagnostics[1]?.message).toContain("lookupDetails");
-    for (const diagnostic of result.diagnostics) {
-      expect(diagnostic.message).toContain("may run twice");
-      expect(diagnostic.message).toContain("/* @singletrip-barrier */");
-      expect(diagnostic.message).not.toContain("private argument");
     }
   });
 

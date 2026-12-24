@@ -4,6 +4,10 @@ Four passes can reduce duplicate work within a batch. The examples below show th
 
 ---
 
+### How to verify a rewrite
+
+`tests/fixtures/compare-optimizer-pass.ts` runs the same fixture with plain `pg` and with a selected pass disabled and enabled. `tests/integration/optimizer-guard-equivalence.test.ts` checks returned data, persisted state, dispatch counts and evidence of the rewrite for all four passes. Its guard cases exercise every comparison operator through transformed methods and PostgreSQL, including boolean, null, membership and missing-row cases.
+
 ## The Four Optimizer Passes
 
 ### Pass 1: AST-Canonical & Lexical Statement Deduplication (`deduplicatePendingReads`)

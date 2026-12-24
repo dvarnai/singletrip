@@ -4,6 +4,10 @@
 
 Thrown at compile time (`transformSingleTripFused`) or symbolic capture time (`executeCompiledFusePlan`) when an operation cannot execute safely inside a single 1-RTT PostgreSQL CTE statement.
 
+### Calls without a replay contract
+
+A call that may run twice is a compilation error. Inspect its source line and arguments. Only mark an audited, repeatable helper with `/* @singletrip-replayable */` immediately before the call. For an effect, move it outside fusion or put `/* @singletrip-barrier */` on a separate statement. Stage count alone never authorizes replay.
+
 ### Cause A: Tainted JavaScript Transformation Fed Into a Downstream SQL Parameter
 
 - **Symptom:** `Downstream SQL parameter depends on a JavaScript transformation or coercion of symbolic CTE reference "_st_r0.orgId"` (e.g. ``const key = `ws_${member.orgId}`; await db.select()...where(eq(t.key, key))`` or `member.email.toLowerCase()`).
@@ -18,7 +22,7 @@ Thrown at compile time (`transformSingleTripFused`) or symbolic capture time (`e
 ### Cause C: Non-SQL Async Call (`fetch`, `crypto.subtle`, `argon2`, `bcrypt`, `stripe`) Before a Write
 
 - **1-RTT Fix:** If the external call does not depend on the DB read, move it _before_ the `@fused` method; if it is a post-commit webhook/notification, move it _after_ the `@fused` write (or use eager `await session.verifyContextGuards()` before external side effects).
-- **2-RTT Fix (legitimate `READ -> EXTERNAL ASYNC -> WRITE`):** Annotate `@fused({ maxStages: 2 })` (or `"use singletrip: maxStages=2"`).
+- **2-RTT Fix (legitimate `READ -> EXTERNAL ASYNC -> WRITE`):** Mark the external statement with `/* @singletrip-barrier */` and use `@fused({ maxStages: 2 })` or `"use singletrip: maxStages=2"`.
 
 ### Cause D: Opaque JS Function Inside a Pre-Write `if (...) throw/return` Guard
 

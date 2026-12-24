@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import {
+  CoalescingRepository,
+  generateUuidV7,
+  GuardRejectedError,
+  InteractiveTransactionForbiddenError,
+  RoundTripBudgetExceededError,
+  unwrapGuardedOutcome,
+} from "singletrip";
+import type { ManagedSession, SessionMetrics } from "singletrip";
+import { openHyperdriveSession, withHyperdriveSession } from "singletrip/cloudflare";
+import {
+  createPgSession,
+  openPgPoolSession,
+  PgRawStepFactory,
+  pgSql,
+  SingleTripPgClient,
+  withPgPoolSession,
+} from "singletrip/pg";
+import type { PgDriverClient, PgQueryResult, PgSingleTripSession } from "singletrip/pg";
+import { summary } from "./quickstart.mjs";
+
+// Keep the README example callable with the documented argument and return shape.
+const loadSummary: (orgId: string) => Promise<{
+  org: { name: string } | undefined;
+  total: string | undefined;
+  trips: number;
+}> = summary;
+assert.equal(typeof loadSummary, "function");
+
+const id: string = generateUuidV7();
+assert.equal(id[14], "7");
+let dispatches = 0;
+const client: PgDriverClient = {
+  query({ values }) {
+    dispatches++;
+    assert.deepEqual(values, [id]);
+    return Promise.resolve({ rows: [{ id }] });
+  },
+};
+const session: PgSingleTripSession = createPgSession({ client });
+assert.ok(session.db instanceof SingleTripPgClient);
+assert.ok(session.step instanceof PgRawStepFactory);
+const lease = await session.db.asPgPool().connect();
+await assert.rejects(lease.query("BEGIN"), InteractiveTransactionForbiddenError);
+lease.release();
+assert.equal(dispatches, 0);
+
+const read = (): Promise<PgQueryResult<{ id: string }>> =>
+  session.db.query({ text: "SELECT id FROM projects WHERE id = $1", values: [id] });
+const [a, b] = await Promise.all([read(), read()]);
+assert.deepEqual(a.rows, [{ id }]);
+assert.deepEqual(b.rows, a.rows);
+await assert.rejects(read(), RoundTripBudgetExceededError);
+assert.equal(dispatches, 1);
+const metrics: SessionMetrics = session.metrics();
+assert.equal(metrics.maxRoundTrips, 1);
+assert.equal(metrics.roundTripsUsed, 1);
+assert.equal(metrics.logicalStatements, 2);
+assert.equal(metrics.statementsExecuted, 1);
+assert.equal(metrics.deduplicatedStatements, 1);
+const extra = await session.withAdditionalBudget(1, "report", read);
+assert.equal(extra.rows[0]?.id, id);
+assert.equal(session.metrics().history[1]?.allowanceReason, "report");
+
+const auth = createPgSession({ client });
+auth.addContextGuard("auth:session", pgSql`SELECT 1 FROM sessions WHERE id = ${id}`);
+assert.equal(auth.metrics().roundTripsUsed, 0);
+const viewer: string = auth.unwrap(
+  await auth.verifyContextGuards({
+    load: () => Promise.resolve(id),
+    followUpBudget: { additionalTrips: 1, reason: "persist" },
+  }),
+);
+assert.equal(viewer, id);
+assert.equal(auth.metrics().maxRoundTrips, 2);
+const denied = createPgSession({ client: { query: async () => ({ rows: [] }) } });
+const blocked = await denied.readWithGuards({ access: pgSql`SELECT 1 WHERE false` }, () =>
+  Promise.resolve(id),
+);
+assert.deepEqual(blocked, { ok: false, failedGuards: ["access"] });
+assert.throws(() => unwrapGuardedOutcome(blocked), GuardRejectedError);
+
+class Projects extends CoalescingRepository<{ id: string }, string> {
+  public loads = 0;
+  protected override loadByIds(keys: readonly string[]) {
+    this.loads++;
+    return Promise.resolve(
+      new Map(keys.filter((key) => key === id).map((key) => [key, { id: key }])),
+    );
+  }
+}
+const repo = new Projects(session, "projects");
+const [one, many] = await Promise.all([
+  repo.findById(id),
+  repo.findByIds(["missing", id]),
+]);
+assert.deepEqual(one, { id });
+assert.deepEqual(many, [{ id }]);
+assert.equal(repo.loads, 1);
+assert.equal(session.metrics().coalescedLookups, 2);
+
+// Opening and closing an unused pool should need no running PostgreSQL server.
+const connectionString = "postgresql://localhost/unused";
+const binding = { connectionString };
+const managed: ManagedSession<PgSingleTripSession>[] = [
+  openPgPoolSession({ connectionString, poolMax: 1 }),
+  openHyperdriveSession({ binding }),
+];
+for (const opened of managed) {
+  assert.equal(opened.session.metrics().roundTripsUsed, 0);
+  assert.ok(opened.close);
+  await opened.close();
+}
+const action = (s: PgSingleTripSession) => Promise.resolve(s.metrics().maxRoundTrips);
+const normal: number = await withPgPoolSession({ connectionString, action });
+const edge: number = await withHyperdriveSession({ binding, action });
+assert.equal(normal, 1);
+assert.equal(edge, 1);

@@ -4,12 +4,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
-import { adaptNodePgPool, createPgSession } from "singletrip/pg";
+import { adaptNodePgPool } from "singletrip/pg";
+import { readCount, strategies } from "./benchmarks/read-strategies.mjs";
 
 const sizes = [1, 500];
 const samples = 24;
 const warmups = 4;
-const readCount = 3;
 const sql = "SELECT id, label FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id";
 
 function readDelays() {
@@ -23,42 +23,6 @@ function readDelays() {
   }
   return [Number(delay)];
 }
-
-async function parallelReads(client, queries) {
-  const results = await Promise.all(queries.map((query) => client.query(query)));
-  return results.map((result) => result.rows);
-}
-
-const strategies = [
-  {
-    name: "sequential pg",
-    dispatches: readCount,
-    async read(client, queries) {
-      const rows = [];
-      for (const query of queries) {
-        rows.push((await client.query(query)).rows);
-      }
-      return rows;
-    },
-  },
-  { name: "parallel pg", dispatches: readCount, read: parallelReads },
-  {
-    name: "singletrip",
-    dispatches: 1,
-    read: (client, queries) => parallelReads(createPgSession({ client }).db, queries),
-  },
-  {
-    name: "manual pg",
-    dispatches: 1,
-    async read(client, queries) {
-      // These ranges are adjacent and the fixture has no gaps. A hand-written
-      // query can fetch them all at once and split the ordered result locally.
-      const last = queries.at(-1).values[1];
-      const { rows } = await client.query({ text: sql, values: [1, last] });
-      return queries.map(({ values: [start, end] }) => rows.slice(start - 1, end));
-    },
-  },
-];
 
 async function measure(driver, strategy, queries, delayMs) {
   let dispatches = 0;

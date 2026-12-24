@@ -28,7 +28,7 @@ esbuild's `onLoad` plugin API consumes inline data-URI source maps. `singleTripE
 
 The esbuild adapter evaluates JavaScript filters in JavaScript, including expressions that esbuild's native regex engine cannot parse. The suite bundles and executes actual esbuild and Rollup output under Node with `--enable-source-maps`. It checks the original throw line and verifies that a fused plan ran. Stage splitting also preserves source lines for unbraced guards.
 
-Use `transformSingleTripFused(...).diagnostics` to locate unclassified awaits before deployment. An explicit `/* @singletrip-barrier */` marks a helper that must run outside capture and replay. See [stage splitting](./cross-await-fusion.md).
+An unrecognized call now throws `UnfusableBarrierError` during transformation. Check its `location` and `reason`. Use `/* @singletrip-replayable */` on a specific audited helper only when repeating it is safe. Put effects outside the function or in a separate `/* @singletrip-barrier */` statement. The marker must reach the compiler before comments are stripped. See [the replay rules](./cross-await-fusion.md).
 
 ### Plain Node.js Without a Bundler (`singletrip/register`)
 

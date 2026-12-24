@@ -5,15 +5,9 @@ import {
   statementUnconditionallyAborts,
 } from "./cfg-stage-partitioner.ts";
 import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
+import { isCurrentDate, isMemoizedCall } from "./replay-bindings.ts";
 import type { SourceMappedChunk } from "./types/source-mapped-chunk.ts";
 import type { TextEditPatch } from "./types/text-edit-patch.ts";
-
-const DETERMINISTIC_CALL_NAMES = new Set([
-  "generateUuidV7",
-  "randomUUID",
-  "crypto.randomUUID",
-  "Date.now",
-]);
 
 export function applyTextPatches(
   source: string,
@@ -47,8 +41,7 @@ function rewriteMemoizedCallsInRange(
       return;
     }
     if (ts.isCallExpression(node)) {
-      const calleeText = node.expression.getText(sourceFile);
-      if (DETERMINISTIC_CALL_NAMES.has(calleeText)) {
+      if (isMemoizedCall(node)) {
         const slot = `m${String(memoCounterRef.count)}`;
         memoCounterRef.count += 1;
         const callText = fullCode.slice(node.getStart(sourceFile), node.getEnd());
@@ -60,12 +53,7 @@ function rewriteMemoizedCallsInRange(
         return;
       }
     }
-    if (
-      ts.isNewExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "Date" &&
-      (!node.arguments || node.arguments.length === 0)
-    ) {
+    if (ts.isNewExpression(node) && isCurrentDate(node)) {
       const slot = `m${String(memoCounterRef.count)}`;
       memoCounterRef.count += 1;
       const newText = fullCode.slice(node.getStart(sourceFile), node.getEnd());

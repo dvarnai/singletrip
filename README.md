@@ -24,8 +24,13 @@ const pool = new pg.Pool(); // Reuse across requests in a Node server.
 export async function summary(orgId: string) {
   const session = createPgSession({ client: adaptNodePgPool(pool) });
   const [org, deals] = await Promise.all([
-    session.db.query("SELECT name FROM organizations WHERE id = $1", [orgId]),
-    session.db.query("SELECT count(*) AS total FROM deals WHERE org_id = $1", [orgId]),
+    session.db.query<{ name: string }>("SELECT name FROM organizations WHERE id = $1", [
+      orgId,
+    ]),
+    session.db.query<{ total: string }>(
+      "SELECT count(*) AS total FROM deals WHERE org_id = $1",
+      [orgId],
+    ),
   ]);
   return {
     org: org.rows[0],
@@ -40,6 +45,8 @@ export async function summary(orgId: string) {
 Start with the session, `Promise.all` and the budget. This works best for small, independent reads that share a connection when network latency matters. Parallel `pg` with multiple warm connections can be faster. A single hand-written join or combined query can be cheaper when the data access already belongs in one place. Large results pay for PostgreSQL materialization, text encoding and client decoding.
 
 Run `npm run benchmark:reads` in a checkout with Docker. It checks row equality and reports dispatches, median and p95 elapsed time for sequential `pg`, parallel `pg`, singletrip and one hand-written query. In one local PostgreSQL 16 run, three one-row reads with a simulated 35 ms delay per dispatch took 140, 47, 47 and 46 ms respectively at the median. With 500 rows per read and no delay they took 2.13, 1.07, 4.58 and 1.32 ms. Timer delays are approximate. These figures describe a single local run and cannot predict WAN or Hyperdrive performance under load.
+
+Run `npm run benchmark:load` to measure concurrent requests, pool checkout time, throughput, protocol bytes and local container CPU. The default target is a disposable local PostgreSQL container. See [the benchmark guide](./docs/benchmarking.md) for a measured comparison with one and four connections and the optional remote procedure.
 
 ## Contracts and limits
 
@@ -187,7 +194,12 @@ async function kyselyDebitWithDirective(
 }
 ```
 
-A fused stage captures and replays its body. Nested calls keep separate UUIDs across replay. Unrecognized awaits are assumed replayable and can run twice. Check `transformSingleTripFused(...).diagnostics` and mark external work with `/* @singletrip-barrier */` and an appropriate stage budget, or keep it outside fusion. See [Cross-await fusion](./docs/cross-await-fusion.md) for the execution model and limits.
+**Compiler migration.** Unrecognized calls in `@fused` and `"use singletrip"` functions now fail compilation with `UnfusableBarrierError`. This includes synchronous calls and nested arguments. Raising `maxStages` alone does not grant permission to replay code.
+
+- Use `await /* @singletrip-replayable */ lookup(session, id)` only when a helper can safely run during both symbolic capture and hydrated replay. This includes calls into your own nested fused services.
+- Move effects outside fusion or put `/* @singletrip-barrier */` before a separate statement that must run once. A barrier between two database stages needs `maxStages: 2`. A trailing barrier needs no extra trip.
+
+The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It checks local bindings for shadowed names. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
 
 ## Public Exports Summary
 
@@ -236,7 +248,7 @@ A fused stage captures and replays its body. Nested calls keep separate UUIDs ac
 
 ## Quality Commands
 
-Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source.
+Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source. The packed consumer verifies application, adapter and Drizzle contracts, type-checks six published examples and runs the compiler on the fusion examples. PostgreSQL tests compare the four optimizer passes with ordinary queries, then exercise the guard operators through compiled methods.
 
 ```bash
 npm run build              # ESM JavaScript and declarations

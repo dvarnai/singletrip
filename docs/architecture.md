@@ -20,6 +20,10 @@
 
 ---
 
+The compiler checks calls before partitioning a fused function. `replay-annotations.ts` resolves call-site markers, `replay-bindings.ts` checks the current file for local declarations and named imports, `database-operation.ts` recognizes supported query chains and `replay-safety.ts` rejects unclassified calls. A barrier runs outside capture and replay. See [cross-await fusion](./cross-await-fusion.md).
+
+The package gate installs a tarball into an independent consumer. It checks application and router contracts before loading optional peers, then Drizzle contracts, compiler behavior and the published examples. Update those fixtures alongside changes to supported APIs.
+
 ## Following a request
 
 | Path               | Where to start                                                                                                                             | What to verify                                                                        |

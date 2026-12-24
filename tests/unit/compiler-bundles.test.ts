@@ -23,7 +23,7 @@ const source = [
   `import { SingleTripCoordinator } from ${JSON.stringify(runtimeImportSpecifier)};`,
   "async function load(session) {",
   '  "use singletrip";',
-  "  const row = await session.db.lookup();",
+  "  const row = await /* @singletrip-replayable */ session.db.lookup();",
   "  if (!row) {",
   '    throw new Error("Missing project");',
   "  }",
@@ -52,6 +52,7 @@ async function bundleEsbuild(
 ): Promise<void> {
   await build({
     entryPoints: [input],
+    logLevel: "silent",
     outfile: file,
     format: "esm",
     platform: "node",
@@ -81,6 +82,19 @@ async function bundleRollup(input: string, file: string): Promise<void> {
 }
 
 describe("Compiled bundles with source maps", () => {
+  it("fails an esbuild bundle when a helper has no replay contract", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "singletrip-bundle-"));
+    try {
+      const input = join(directory, "unsafe.ts");
+      await writeFile(input, source.replace("/* @singletrip-replayable */ ", ""));
+      await expect(bundleEsbuild(input, join(directory, "bundle.mjs"))).rejects.toThrow(
+        /singletrip-replayable/u,
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { name: "esbuild", bundle: bundleEsbuild, entry: "projects.ts" },
     {

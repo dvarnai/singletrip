@@ -4,128 +4,36 @@ import {
   expressionReferencesVars,
   tryLowerGuardExpression,
 } from "./guard-ast-lowering.ts";
+import { expressionOperation } from "./database-operation.ts";
+import { isBarrierStatement, isTrustedReturn } from "./replay-annotations.ts";
 import type { AwaitOperationKind } from "./types/await-operation-kind.ts";
-import type { CompilerDiagnostic } from "./types/compiler-diagnostic.ts";
 import type { StagePartition } from "./types/stage-partition.ts";
-
-const WRITE_METHOD_PATTERN =
-  /\.(?:insert|update|delete|insertInto|updateTable|deleteFrom|mutate)\s*\(/u;
-
-const READ_METHOD_PATTERN =
-  /\.(?:select|selectFrom|findFirst|findMany|findById|findByIds|readWithGuards|coalesce)\s*\(/u;
-
-const NON_SQL_BARRIER_PATTERN =
-  /\b(?:fetch|setTimeout|argon2|bcrypt|scrypt|stripe)\b|crypto\.subtle\./u;
-
-function hasBarrierComment(node: ts.Node, sourceFile: ts.SourceFile): boolean {
-  const trivia = sourceFile.text.slice(node.getFullStart(), node.getStart(sourceFile));
-  return /\/\*\s*@singletrip-barrier\s*\*\//u.test(trivia);
-}
-
-function classifyExplicitAsyncTargetText(fullText: string): AwaitOperationKind | null {
-  if (NON_SQL_BARRIER_PATTERN.test(fullText)) {
-    return "barrier";
-  }
-  if (WRITE_METHOD_PATTERN.test(fullText)) {
-    return "write";
-  }
-  const queryVerbMatch =
-    /\.query(?:<[^>]*>)?\s*\(\s*(?:`|"|')(\s*(?:insert|update|delete)\b)/iu.exec(
-      fullText,
-    );
-  if (queryVerbMatch) {
-    return "write";
-  }
-  const pgSqlWriteMatch = /pgSql`\s*(?:insert|update|delete)\b/iu.exec(fullText);
-  if (pgSqlWriteMatch) {
-    return "write";
-  }
-  if (
-    READ_METHOD_PATTERN.test(fullText) ||
-    /\.query(?:<[^>]*>)?\s*\(/u.test(fullText) ||
-    /\bPromise\.all\s*\(/u.test(fullText)
-  ) {
-    return "read";
-  }
-  return null;
-}
-
-function classifySingleAwaitExpr(
-  awaitExpr: ts.AwaitExpression,
-  sourceFile: ts.SourceFile,
-): AwaitOperationKind | null {
-  if (
-    hasBarrierComment(awaitExpr, sourceFile) ||
-    hasBarrierComment(awaitExpr.expression, sourceFile)
-  ) {
-    return "barrier";
-  }
-  return classifyExplicitAsyncTargetText(awaitExpr.getText(sourceFile));
-}
-
-function scanExplicitAwaitsInNode(
-  stmt: ts.Statement,
-  sourceFile: ts.SourceFile,
-  unclassified?: ts.AwaitExpression[],
-): AwaitOperationKind {
-  let detected: AwaitOperationKind = "none";
-
-  const visit = (node: ts.Node): void => {
-    if (
-      node !== stmt &&
-      (ts.isFunctionDeclaration(node) ||
-        ts.isFunctionExpression(node) ||
-        ts.isArrowFunction(node))
-    ) {
-      return;
-    }
-    if (ts.isAwaitExpression(node)) {
-      const classified = classifySingleAwaitExpr(node, sourceFile);
-      if (classified === null) {
-        unclassified?.push(node);
-      }
-      const kind = classified ?? "read";
-      if (kind === "barrier") {
-        detected = "barrier";
-        return;
-      }
-      if (kind === "write") {
-        detected = "write";
-      } else if (detected === "none") {
-        detected = "read";
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-
-  visit(stmt);
-  return detected;
-}
 
 export function classifyStatementAwaitKind(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
-  unclassified?: ts.AwaitExpression[],
 ): AwaitOperationKind {
-  const explicitKind = scanExplicitAwaitsInNode(stmt, sourceFile, unclassified);
-  if (explicitKind !== "none") {
-    return hasBarrierComment(stmt, sourceFile) ? "barrier" : explicitKind;
+  if (isBarrierStatement(stmt, sourceFile)) {
+    return "barrier";
   }
-  if (ts.isReturnStatement(stmt) && stmt.expression) {
-    if (
-      hasBarrierComment(stmt, sourceFile) ||
-      hasBarrierComment(stmt.expression, sourceFile)
-    ) {
-      return "barrier";
+  // The replay check runs before partitioning. An explicitly trusted helper can
+  // participate in capture, including a nested service on the same coordinator.
+  let detected: AwaitOperationKind =
+    ts.isReturnStatement(stmt) && stmt.expression
+      ? (expressionOperation(stmt.expression) ??
+        (isTrustedReturn(stmt, sourceFile) ? "read" : "none"))
+      : "none";
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node)) {
+      return;
     }
-    const implicitReturnKind = classifyExplicitAsyncTargetText(
-      stmt.expression.getText(sourceFile),
-    );
-    if (implicitReturnKind !== null) {
-      return implicitReturnKind;
+    if (ts.isAwaitExpression(node) && detected !== "write") {
+      detected = expressionOperation(node.expression) ?? "read";
     }
-  }
-  return "none";
+    ts.forEachChild(node, visit);
+  };
+  visit(stmt);
+  return detected;
 }
 
 function collectBindingIdentifiers(name: ts.BindingName, target: Set<string>): void {
@@ -187,35 +95,6 @@ function lineOf(node: ts.Node, sourceFile: ts.SourceFile): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 }
 
-function classifyForPartition(
-  statement: ts.Statement,
-  sourceFile: ts.SourceFile,
-  file: string,
-  diagnostics: CompilerDiagnostic[],
-): AwaitOperationKind {
-  const unclassified: ts.AwaitExpression[] = [];
-  const kind = classifyStatementAwaitKind(statement, sourceFile, unclassified);
-  if (kind === "barrier") {
-    return kind;
-  }
-  for (const node of unclassified) {
-    const target = ts.isCallExpression(node.expression)
-      ? node.expression.expression
-      : node.expression;
-    const name = ts.isIdentifier(target)
-      ? target.text
-      : ts.isPropertyAccessExpression(target)
-        ? target.name.text
-        : undefined;
-    diagnostics.push({
-      file,
-      line: lineOf(node, sourceFile),
-      message: `Unclassified await${name ? ` of "${name}"` : ""} is assumed replayable and may run twice during capture and replay. Move side effects outside the fused function or mark the statement with /* @singletrip-barrier */ and set maxStages if needed.`,
-    });
-  }
-  return kind;
-}
-
 function hasWriteBeforeNextBarrier(
   kinds: readonly AwaitOperationKind[],
   fromIndex: number,
@@ -270,22 +149,24 @@ export function partitionFusedStatements(
   sourceFile: ts.SourceFile,
   fileName: string,
   maxStages: number,
-  diagnostics: CompilerDiagnostic[],
 ): readonly StagePartition[] {
-  const kinds = statements.map((stmt) =>
-    classifyForPartition(stmt, sourceFile, fileName, diagnostics),
-  );
-  const hasAnyLaterWrite = (fromIdx: number): boolean =>
-    kinds.slice(fromIdx + 1).includes("write");
+  const kinds = statements.map((stmt) => classifyStatementAwaitKind(stmt, sourceFile));
 
   const partitions: StagePartition[] = [];
   let currentStmts: ts.Statement[] = [];
   let currentHasWrites = false;
+  let currentHasQueries = false;
   let currentDbVars = new Set<string>();
   let stageCounter = 0;
 
   const flushCurrentStage = (): void => {
     if (currentStmts.length === 0) {
+      return;
+    }
+    // A JS-only segment before or after a barrier consumes no database stage.
+    if (!currentHasQueries) {
+      partitions.push({ kind: "barrier-segment", statements: currentStmts });
+      currentStmts = [];
       return;
     }
     partitions.push({
@@ -298,6 +179,7 @@ export function partitionFusedStatements(
     stageCounter += 1;
     currentStmts = [];
     currentHasWrites = false;
+    currentHasQueries = false;
     currentDbVars = new Set<string>();
   };
 
@@ -317,10 +199,10 @@ export function partitionFusedStatements(
     }
 
     if (kind === "barrier") {
-      if (hasAnyLaterWrite(idx) && maxStages <= 1) {
+      if (kinds.slice(idx + 1).includes("write") && maxStages <= 1) {
         throw new UnfusableBarrierError(
           loc,
-          `Cannot fuse database mutation across non-SQL async barrier "${stmt.getText(sourceFile).trim()}". Opt into @fused({ maxStages: 2 }) or move external I/O outside the fused method.`,
+          "Cannot fuse a database mutation across an external barrier. Use @fused({ maxStages: 2 }) or move external I/O outside the fused method.",
         );
       }
       flushCurrentStage();
@@ -353,9 +235,8 @@ export function partitionFusedStatements(
       }
     }
 
-    if (kind === "write") {
-      currentHasWrites = true;
-    }
+    currentHasWrites ||= kind === "write";
+    currentHasQueries ||= kind !== "none";
     collectStatementBoundDbVars(stmt, sourceFile, currentDbVars);
     currentStmts.push(stmt);
   }

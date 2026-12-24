@@ -1,12 +1,13 @@
 import ts from "typescript";
+import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
 import {
   classifyStatementAwaitKind,
   partitionFusedStatements,
 } from "./cfg-stage-partitioner.ts";
 import { emitMultiStageBody } from "./multi-stage-emitter.ts";
+import { assertReplaySafe } from "./replay-safety.ts";
 import { buildPatchedSourceMap } from "./source-map-v3.ts";
 import { applyTextPatches, lowerStageStatements } from "./stage-code-emitter.ts";
-import type { CompilerDiagnostic } from "./types/compiler-diagnostic.ts";
 import type { TextEditPatch } from "./types/text-edit-patch.ts";
 import type { TransformFusedOptions } from "./types/transform-fused-options.ts";
 import type { TransformFusedResult } from "./types/transform-fused-result.ts";
@@ -133,7 +134,6 @@ function buildSingleStageBodyPatch(options: {
 }
 
 function compileTargetFunctionBody(options: {
-  readonly diagnostics: CompilerDiagnostic[];
   readonly fnNode:
     | ts.MethodDeclaration
     | ts.FunctionDeclaration
@@ -151,6 +151,7 @@ function compileTargetFunctionBody(options: {
   const rawStatements = options.skipFirstDirectiveStmt
     ? options.body.statements.slice(1)
     : [...options.body.statements];
+  assertReplaySafe(rawStatements, options.sourceFile);
   const hasAnyAwait = rawStatements.some(
     (stmt) => classifyStatementAwaitKind(stmt, options.sourceFile) !== "none",
   );
@@ -171,7 +172,6 @@ function compileTargetFunctionBody(options: {
     options.sourceFile,
     options.fileName,
     options.maxStages,
-    options.diagnostics,
   );
   const fusedStages = partitions.filter((part) => part.kind === "fused-stage");
   if (fusedStages.length === 0) {
@@ -241,7 +241,6 @@ function compileTargetFunctionBody(options: {
 }
 
 function collectFusedTargetPatches(options: {
-  readonly diagnostics: CompilerDiagnostic[];
   readonly sourceFile: ts.SourceFile;
   readonly fullCode: string;
   readonly fileName: string;
@@ -264,7 +263,20 @@ function collectFusedTargetPatches(options: {
     targetName: string,
     inheritedMaxStages: number | null,
   ): void => {
-    if (!hasAsyncModifier(fnNode) || !fnNode.body || !ts.isBlock(fnNode.body)) {
+    if (!hasAsyncModifier(fnNode) || !fnNode.body) {
+      return;
+    }
+    if (!ts.isBlock(fnNode.body)) {
+      if (inheritedMaxStages !== null) {
+        const line =
+          options.sourceFile.getLineAndCharacterOfPosition(
+            fnNode.getStart(options.sourceFile),
+          ).line + 1;
+        throw new UnfusableBarrierError(
+          options.fileName + ":" + String(line),
+          "Use a block body for an async arrow in a fused module so calls can be checked before replay.",
+        );
+      }
       return;
     }
     if (processedBodies.has(fnNode.body)) {
@@ -277,7 +289,6 @@ function collectFusedTargetPatches(options: {
     }
     processedBodies.add(fnNode.body);
     const compiled = compileTargetFunctionBody({
-      diagnostics: options.diagnostics,
       fnNode,
       body: fnNode.body,
       targetName,
@@ -355,13 +366,11 @@ export function transformSingleTripFused(
     code,
     ts.ScriptTarget.Latest,
     true,
-    ts.ScriptKind.TS,
+    /\.[jt]sx(?:$|\?)/iu.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
 
   const fileDirectiveMaxStages = parseDirectiveMaxStages(sourceFile.statements[0]);
-  const diagnostics: CompilerDiagnostic[] = [];
   const { patches, needsRuntimeImport } = collectFusedTargetPatches({
-    diagnostics,
     sourceFile,
     fullCode: code,
     fileName,
@@ -403,6 +412,6 @@ export function transformSingleTripFused(
     code: bodyPatched,
     map,
     transformed: true,
-    diagnostics: diagnostics.sort((left, right) => left.line - right.line),
+    diagnostics: [],
   };
 }

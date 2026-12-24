@@ -11,7 +11,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-
 import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -49,28 +48,104 @@ function installPackage() {
   run([npm, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"]);
 }
 
-function checkConsumer() {
-  // Core, driver, platform and router imports must work without optional peers.
+function example(doc, marker) {
+  const file = join(consumer, "node_modules", "singletrip", doc);
+  const markdown = readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+  const matches = [...markdown.matchAll(/^```ts\n([\s\S]*?)^```$/gmu)]
+    .map((match) => match[1])
+    .filter((code) => code.includes(marker));
+  if (matches.length !== 1) {
+    throw new Error(`Expected one TypeScript example containing "${marker}" in ${doc}.`);
+  }
+  return matches[0];
+}
+
+function prepareExamples() {
+  // Compile the actual published snippets. Supply just the surrounding application
+  // bindings for examples that assume an existing database or schema.
+  const modules = {
+    quickstart: example("README.md", "export async function summary("),
+    auth: example("docs/auth-and-middleware.md", "export function guardFailureResponse("),
+    projects: example("docs/client-side-ids.md", "export const projects ="),
+    worker: [
+      'import { projects } from "./projects.mjs";',
+      "const schema = { projects };",
+      example("docs/cloudflare-hyperdrive.md", "export function openAppSession("),
+    ].join("\n"),
+    debit: [
+      'declare const pool: import("pg").Pool;',
+      "declare const orgId: string;",
+      example("docs/batch-query-optimizer.md", "const schemaMetadata ="),
+      example(
+        "docs/mutations-and-guarded-ctes.md",
+        "const outcome = await pgSession.mutate(",
+      ),
+      "if (outcome.ok) {",
+      "  const rows: readonly { id: string; credits: number }[] = outcome.results.debit;",
+      "}",
+    ].join("\n"),
+  };
+  for (const [name, code] of Object.entries(modules)) {
+    writeFileSync(join(consumer, `${name}.mts`), code);
+  }
+}
+
+function checkFusedExamples() {
+  const snippets = [
+    example("README.md", "async function kyselyDebitWithDirective("),
+    ...[
+      "class DealCheckoutService",
+      "function debitForRoute(",
+      "function loadLabel(",
+      "function renameDeal(",
+    ].map((marker) => example("docs/cross-await-fusion.md", marker)),
+  ];
+  writeFileSync(join(consumer, "examples.json"), JSON.stringify(snippets));
   run([
     "--input-type=module",
     "--eval",
-    'for (const name of ["singletrip", "singletrip/pg", "singletrip/cloudflare", "singletrip/hono", "singletrip/itty", "singletrip/express"]) await import(name)',
+    [
+      'import { readFileSync } from "node:fs";',
+      'import { transformSingleTripFused } from "singletrip/compiler";',
+      'for (const source of JSON.parse(readFileSync("examples.json", "utf8"))) {',
+      "  const { code, transformed } = transformSingleTripFused(source);",
+      '  if (!transformed || !code.includes("__stExecFuse(")) throw new Error("Missing documented fused plan");',
+      "}",
+    ].join("\n"),
   ]);
-  for (const peer of ["typescript", "drizzle-orm"]) {
-    const location = join("node_modules", peer);
-    cpSync(join(root, location), join(consumer, location), { recursive: true });
-  }
-  for (const file of ["entrypoints.mts", "drizzle.mts"]) {
+}
+
+function checkConsumer() {
+  prepareExamples();
+  for (const file of [
+    "entrypoints.mts",
+    "application.mts",
+    "routers.mts",
+    "drizzle.mts",
+  ]) {
     copyFileSync(join(import.meta.dirname, "consumer", file), join(consumer, file));
   }
   const tsc = [
     join(root, "node_modules/typescript/bin/tsc"),
     "--strict",
+    "--noUncheckedIndexedAccess",
+    "--exactOptionalPropertyTypes",
+    "--noImplicitOverride",
     "--target",
     "ES2023",
     "--module",
     "NodeNext",
   ];
+  // Check application code before installing either optional peer. The compiler
+  // executable runs from the checkout, outside the consumer's resolution paths.
+  run([...tsc, "application.mts", "routers.mts", "debit.mts"]);
+  run(["application.mjs"]);
+  run(["routers.mjs"]);
+  for (const peer of ["typescript", "drizzle-orm"]) {
+    const location = join("node_modules", peer);
+    cpSync(join(root, location), join(consumer, location), { recursive: true });
+  }
+  checkFusedExamples();
   run([...tsc, "--noEmit", "entrypoints.mts"]);
   // Drizzle's declarations also reference unrelated optional database drivers.
   run([...tsc, "--skipLibCheck", "drizzle.mts"]);
@@ -81,7 +156,9 @@ function checkConsumer() {
 try {
   installPackage();
   checkConsumer();
-  console.log("Packed consumer verified all nine ESM and TypeScript entrypoints.");
+  console.log(
+    "Verified nine packed entrypoints, application contracts and six typed examples and five fusion examples.",
+  );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });
 }

@@ -9,6 +9,7 @@ const REQUIRED_DOC_FILES = [
   "README.md",
   "docs/architecture.md",
   "docs/batch-query-optimizer.md",
+  "docs/benchmarking.md",
   "docs/cross-await-fusion.md",
   "docs/debugging-and-sourcemaps.md",
   "docs/eliminating-waterfalls.md",

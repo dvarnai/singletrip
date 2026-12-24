@@ -276,7 +276,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
           const org = await session.db.query.organizations.findFirst();
           if (!org) return null;
           const deals = await session.db.select().from(dealsTable);
-          const { formattedName } = formatOrgHeader(org);
+          const { formattedName } = /* @singletrip-replayable */ formatOrgHeader(org);
           let totalCents = 0;
           for (const d of deals) {
             totalCents += d.amountCents;

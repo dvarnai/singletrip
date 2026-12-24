@@ -74,11 +74,11 @@ describe("singletrip/register zero-bundler Node --import loader hook", () => {
 
         @fused
         public async runFusedLookup(): Promise<string> {
-          const first = await this.injected.db.fetchRow("first", "a");
+          const first = await /* @singletrip-replayable */ this.injected.db.fetchRow("first", "a");
           if (!first) {
             throw new Error("missing");
           }
-          const second = await this.injected.db.fetchRow("second", first.id);
+          const second = await /* @singletrip-replayable */ this.injected.db.fetchRow("second", first.id);
           return \`\${first.id}:\${String(second?.credits ?? 0)}\`;
         }
       }
@@ -153,7 +153,7 @@ describe("singletrip/register zero-bundler Node --import loader hook", () => {
       "@fused",
       "class SourcedService {",
       "  public async triggerFusedThrow(): Promise<void> {",
-      "    const item = await session.db.findMissing();",
+      "    const item = await /* @singletrip-replayable */ session.db.findMissing();",
       "    if (!item) {",
       '      throw new Error("FUSED_LINE_25_BOOM");', // 1-based line 25!
       "    }",

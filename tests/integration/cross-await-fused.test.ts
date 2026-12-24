@@ -53,13 +53,16 @@ function isEnterpriseCreditTier(credits: number, minimumRequired: number): boole
 @fused
 class AuthHelperService {
   public async requireAdminMember(session: CrmDrizzleSession, actorId: string) {
-    const repo = new MemberRepository(session);
+    const repo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await repo.findById(actorId);
     if (!member) {
-      throw new CustomDomainError(401, "Member not found");
+      throw /* @singletrip-replayable */ new CustomDomainError(401, "Member not found");
     }
     if (member.role !== "admin") {
-      throw new CustomDomainError(403, `Role ${member.role} cannot purchase deals`);
+      throw /* @singletrip-replayable */ new CustomDomainError(
+        403,
+        `Role ${member.role} cannot purchase deals`,
+      );
     }
     return member;
   }
@@ -78,14 +81,23 @@ class DealCheckoutService {
       where: eq(deals.id, dealId),
     });
     if (!deal) {
-      throw new CustomDomainError(404, `Deal ${dealId} missing`);
+      throw /* @singletrip-replayable */ new CustomDomainError(
+        404,
+        `Deal ${dealId} missing`,
+      );
     }
 
     const org = await session.db.query.organizations.findFirst({
       where: eq(organizations.id, deal.orgId),
     });
-    if (!org || !isEnterpriseCreditTier(org.credits, minCredits)) {
-      throw new CustomDomainError(403, "Organization below credit tier");
+    if (
+      !org ||
+      !(/* @singletrip-replayable */ isEnterpriseCreditTier(org.credits, minCredits))
+    ) {
+      throw /* @singletrip-replayable */ new CustomDomainError(
+        403,
+        "Organization below credit tier",
+      );
     }
 
     const dealList = await session.db.select().from(deals).where(eq(deals.orgId, org.id));
@@ -109,13 +121,19 @@ class DealCheckoutService {
     cost: number,
     title: string,
   ) {
-    const member = await this.authHelper.requireAdminMember(session, actorId);
+    const member = await /* @singletrip-replayable */ this.authHelper.requireAdminMember(
+      session,
+      actorId,
+    );
 
     const org = await session.db.query.organizations.findFirst({
       where: eq(organizations.id, member.orgId),
     });
     if (!org || !org.active || org.credits < cost) {
-      throw new CustomDomainError(409, "Insufficient active credits");
+      throw /* @singletrip-replayable */ new CustomDomainError(
+        409,
+        "Insufficient active credits",
+      );
     }
 
     const dealId = generateUuidV7();
@@ -145,12 +163,13 @@ class DealCheckoutService {
     actorId: string,
     payloadText: string,
   ) {
-    const repo = new MemberRepository(session);
+    const repo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await repo.findById(actorId);
     if (!member) {
-      throw new CustomDomainError(401, "Unknown actor");
+      throw /* @singletrip-replayable */ new CustomDomainError(401, "Unknown actor");
     }
 
+    /* @singletrip-barrier */
     const digestBuffer = await crypto.subtle.digest(
       "SHA-256",
       new TextEncoder().encode(payloadText),
@@ -179,10 +198,12 @@ class IocCustomPropertyService {
   }
 
   public async debitViaCustomProperty(actorId: string, cost: number) {
-    const repo = new MemberRepository(this.injectedDbSession);
+    const repo = /* @singletrip-replayable */ new MemberRepository(
+      this.injectedDbSession,
+    );
     const member = await repo.findById(actorId);
     if (member?.role !== "admin") {
-      throw new CustomDomainError(403, "Admin required");
+      throw /* @singletrip-replayable */ new CustomDomainError(403, "Admin required");
     }
 
     const [updated] = await this.injectedDbSession.db
@@ -208,7 +229,7 @@ class IocRepoAndDbOnlyService {
   public async loadOrgViaRepoAndDbOnly(actorId: string) {
     const member = await this.memberRepo.findById(actorId);
     if (!member) {
-      throw new CustomDomainError(404, "Missing member");
+      throw /* @singletrip-replayable */ new CustomDomainError(404, "Missing member");
     }
     const org = await this.db.query.organizations.findFirst({
       where: eq(organizations.id, member.orgId),
@@ -240,7 +261,7 @@ class IocPrivateFieldService {
       where: eq(deals.id, dealId),
     });
     if (!deal) {
-      throw new CustomDomainError(404, "Deal not found");
+      throw /* @singletrip-replayable */ new CustomDomainError(404, "Deal not found");
     }
     const org = await this.#privateSession.db.query.organizations.findFirst({
       where: eq(organizations.id, deal.orgId),
@@ -262,8 +283,8 @@ async function createDeal(session: CrmDrizzleSession, title: string) {
 
 async function createDealPair(session: CrmDrizzleSession) {
   "use singletrip";
-  const first = await createDeal(session, "First");
-  const second = await createDeal(session, "Second");
+  const first = await /* @singletrip-replayable */ createDeal(session, "First");
+  const second = await /* @singletrip-replayable */ createDeal(session, "Second");
   return [first, second];
 }
 

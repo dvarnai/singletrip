@@ -84,7 +84,7 @@ class ConservativeEdgeFusedService {
     readonly totalAmountCents: number;
     readonly highValueTitles: readonly string[];
   } | null> {
-    const memberRepo = new MemberRepository(session);
+    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await memberRepo.findById(memberId);
     if (!member) {
       return null;
@@ -100,14 +100,14 @@ class ConservativeEdgeFusedService {
     const orgDeals = await session.db.select().from(deals).where(eq(deals.orgId, org.id));
 
     // Everything below runs ONLY on hydrated replay thanks to automatic post-capture cutoff:
-    const { upperName, regionTag } = formatOrgHeader(org);
+    const { upperName, regionTag } = /* @singletrip-replayable */ formatOrgHeader(org);
     let totalAmountCents = 0;
     for (const deal of orgDeals) {
       totalAmountCents += deal.amountCents;
     }
     const highValueTitles = orgDeals
       .filter((d) => d.amountCents >= 5_000)
-      .map((d) => d.title.toUpperCase());
+      .map((d) => /* @singletrip-replayable */ d.title.toUpperCase());
 
     return { upperName, regionTag, totalAmountCents, highValueTitles };
   }
@@ -117,7 +117,7 @@ class ConservativeEdgeFusedService {
     actorId: string,
     title: string,
   ) {
-    const memberRepo = new MemberRepository(session);
+    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await memberRepo.findById(actorId);
     if (!member || !["admin", "owner"].includes(member.role)) {
       throw new Error(`Role denied: ${member?.role ?? "missing"}`);
@@ -146,7 +146,7 @@ class ConservativeEdgeFusedService {
   }
 
   public async unsafeJsStringCoercionIntoSql(session: CrmSession, actorId: string) {
-    const memberRepo = new MemberRepository(session);
+    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await memberRepo.findById(actorId);
     if (!member) {
       return [];
@@ -156,12 +156,12 @@ class ConservativeEdgeFusedService {
   }
 
   public async unsafeJsMethodCallIntoSql(session: CrmSession, actorId: string) {
-    const memberRepo = new MemberRepository(session);
+    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await memberRepo.findById(actorId);
     if (!member) {
       return [];
     }
-    const transformedEmail = member.email.toLowerCase();
+    const transformedEmail = /* @singletrip-replayable */ member.email.toLowerCase();
     return session.db.select().from(members).where(eq(members.email, transformedEmail));
   }
 }

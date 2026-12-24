@@ -1,23 +1,11 @@
 import assert from "node:assert/strict";
 import { fused, SingleTripCoordinator, SingleTripSession } from "singletrip";
-import { openHyperdriveSession } from "singletrip/cloudflare";
 import { transformSingleTripFused } from "singletrip/compiler";
-import { createExpressSingleTrip } from "singletrip/express";
-import { createHonoSingleTrip } from "singletrip/hono";
-import { createIttySingleTrip } from "singletrip/itty";
 import { pgSql } from "singletrip/pg";
 import { registerSingleTripHooks } from "singletrip/register";
 
-for (const api of [
-  openHyperdriveSession,
-  transformSingleTripFused,
-  createExpressSingleTrip,
-  createHonoSingleTrip,
-  createIttySingleTrip,
-  registerSingleTripHooks,
-]) {
-  assert.equal(typeof api, "function");
-}
+assert.equal(transformSingleTripFused("export const n = 1;").transformed, false);
+registerSingleTripHooks();
 
 let calls = 0;
 const coordinator = new SingleTripCoordinator({
@@ -55,8 +43,8 @@ const session = new SingleTripSession({
 class Consumer {
   @fused
   public async load(active: typeof session): Promise<number> {
-    const first = await active.db.lookup(1);
-    const second = await active.db.lookup(first.value);
+    const first = await /* @singletrip-replayable */ active.db.lookup(1);
+    const second = await /* @singletrip-replayable */ active.db.lookup(first.value);
     return second.value;
   }
 }

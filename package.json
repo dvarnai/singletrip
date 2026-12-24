@@ -60,6 +60,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "benchmark:load": "npm run build && node scripts/benchmark-load.mjs",
     "benchmark:reads": "npm run build && node scripts/benchmark-reads.mjs",
     "prepack": "npm run build",
     "check": "tsc --noEmit",

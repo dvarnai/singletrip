@@ -24,13 +24,15 @@ export class DealCheckoutService {
     cost: number,
     title: string,
   ) {
-    const memberRepo = new MemberRepository(session);
+    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
     const member = await memberRepo.findById(actorId);
     if (!member) {
-      throw new UnauthorizedError();
+      throw /* @singletrip-replayable */ new UnauthorizedError();
     }
     if (member.role !== "admin") {
-      throw new ForbiddenError(`Role ${member.role} cannot purchase deals`);
+      throw /* @singletrip-replayable */ new ForbiddenError(
+        `Role ${member.role} cannot purchase deals`,
+      );
     }
 
     // Dependent lookup using `member.orgId` from the previous await!
@@ -38,7 +40,7 @@ export class DealCheckoutService {
       where: eq(organizations.id, member.orgId),
     });
     if (!org || !org.active || org.credits < cost) {
-      throw new ConflictError("Insufficient active credits");
+      throw /* @singletrip-replayable */ new ConflictError("Insufficient active credits");
     }
 
     const dealId = generateUuidV7();
@@ -69,27 +71,26 @@ export class DealCheckoutService {
   1. **Any IoC-injected property on `this`** (regardless of field name—e.g., `private readonly dbContext: AppSession`, `private readonly session: AppSession`, etc.).
   2. **IoC-injected `db` or `pg` client/pool** (`private readonly db: DrizzleDb` or `private readonly pg: SingleTripPgClient`—even when `SingleTripSession` itself is never injected into the service!).
   3. **Transitive IoC-injected repositories or collaborating services** (`private readonly memberRepo: MemberRepository`—discovered up to 3 object-graph levels deep on `this`).
-  4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
+  4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = /* @singletrip-replayable */ st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
   5. **Direct or destructured method arguments** (`session` or `{ session }`).
-- **Re-Entrant Service Composition:** If an outer `@fused` method `await`s an inner `@fused` helper/service method on the same `session`, the inner method joins the outer CTE plan rather than flushing early—executing the entire call graph in **1 wire round trip**.
+- **Nested services.** An inner transformed method on the same coordinator joins the outer plan. Mark each audited call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
 - **Deterministic Memoization:** Calls to `generateUuidV7()`, `randomUUID()`, `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
 
 ### B. `"use singletrip"` Directive for Route Handlers & Standalone Functions
 
-Where TypeScript syntax does not allow `@decorators` (standalone `async function`s, arrow functions, or inline Hono / `itty-router` / Express handlers), add `"use singletrip";` at the top of the function body or at the top of the file:
+Where TypeScript syntax does not allow `@decorators` (standalone `async function`s, arrow functions, or inline Hono / `itty-router` / Express handlers), place `"use singletrip";` first in a block body. A module-level directive also opts in its top-level async functions. Keep the HTTP response outside the transformed function. In this example `kyselyForRequest(c)` returns Kysely bound to the current session’s pool.
 
 ```ts
-app.post("/api/orgs/debit", async (c) => {
+async function debitForRoute(kysely: Kysely<Database>, dealId: string) {
   "use singletrip";
-  const pgSession = st.getSession(c);
 
   const deal = await kysely
     .selectFrom("deals")
     .select(["id", "org_id", "title"])
-    .where("id", "=", c.req.param("dealId"))
+    .where("id", "=", dealId)
     .executeTakeFirst();
   if (!deal) {
-    return c.json({ code: "not_found" }, 404);
+    return { code: "not_found" } as const;
   }
 
   const org = await kysely
@@ -98,7 +99,7 @@ app.post("/api/orgs/debit", async (c) => {
     .where("id", "=", deal.org_id)
     .executeTakeFirst();
   if (!org || org.credits < 1) {
-    return c.json({ code: "insufficient_credits" }, 409);
+    return { code: "insufficient_credits" } as const;
   }
 
   const updated = await kysely
@@ -108,7 +109,15 @@ app.post("/api/orgs/debit", async (c) => {
     .returning(["id", "credits"])
     .executeTakeFirst();
 
-  return c.json({ deal, updated });
+  return { deal, updated };
+}
+
+app.post("/api/orgs/debit", async (c) => {
+  const result = await debitForRoute(kyselyForRequest(c), c.req.param("dealId"));
+  if ("code" in result) {
+    return c.json(result, result.code === "not_found" ? 404 : 409);
+  }
+  return c.json(result);
 });
 ```
 
@@ -171,7 +180,7 @@ If a `@fused` method runs _without_ compile-time transformation (for example in 
    - Property reads like `member.orgId` (scalar) or `dealList.map((d) => d.ownerId)` (set) emit `CteColumnToken` sentinels that pass straight through Drizzle, Kysely, `CoalescingRepository`, or raw `pg` into `compilePgFusePlan`, which substitutes `(SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1)` or `SELECT "_st_r0"."owner_id" FROM "_st_r0"` (for `IN` / `= ANY`).
    - ORM-agnostic column resolution maps `fieldToColumnMap`, `SessionOptions.columnNameResolver` (e.g. `camelToSnakeCase`), and automatic SQL projection snake_case detection.
 2. **Pure-Read Methods (`0` Writes):**
-   - All dependent reads fuse into **1 CTE round trip**, and the original JavaScript body (including arbitrary custom helper functions, closures, and error classes) replays in memory without another driver call.
+   - Supported dependent reads share a database call. The method replays in memory with the returned rows. Calls inside a transformed function must follow the replay rules below.
 3. **Read-Guard-Write Methods (`1+` Writes):**
    - Every `if (<abortCondition>) throw/return` before a write is negated via De Morgan's laws into `FuseGuardAst` (`fuseGuard`), compiled into lazy `CASE WHEN` `_st_g*` CTEs, and gated on every `INSERT` / `UPDATE` / `DELETE` via `injectPgWriteGuardPredicate` + target-table TOCTOU `WHERE` predicate pushdown.
    - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
@@ -194,12 +203,12 @@ WITH
     LIMIT 1
   ),
 
-  -- 2. Lowered from `if (!member) throw new UnauthorizedError()`
+  -- 2. Lowered from `if (!member) throw /* @singletrip-replayable */ new UnauthorizedError()`
   "_st_g0" AS (
     SELECT (EXISTS(SELECT 1 FROM "_st_r0")) AS "ok"
   ),
 
-  -- 3. Lowered from `if (member.role !== "admin") throw new ForbiddenError(...)`
+  -- 3. Lowered from `if (member.role !== "admin") throw /* @singletrip-replayable */ new ForbiddenError(...)`
   "_st_g1" AS (
     SELECT CASE
       WHEN "_st_g0"."ok"
@@ -296,29 +305,65 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 
 ---
 
-## 4. Safety Rails & Multi-Stage Splitting (`@fused({ maxStages: 2 })`)
+## 4. Checking calls before replay
 
-By default (`maxStages: 1`), `singletrip/compiler` throws a compile-time `UnfusableBarrierError` if:
+**Breaking change for fused code.** The compiler used to issue a warning and assume that unknown awaits were safe. Now `transformSingleTripFused` throws `UnfusableBarrierError` with the original file and one-based source line. The Node preload, Vite, Rollup and esbuild enforce the same rule. A larger stage budget does not silence this error.
 
-- A non-SQL async call (`fetch`, `crypto.subtle.*`, `argon2`, `bcrypt`, `stripe`, or `/* @singletrip-barrier */`) precedes a database write.
-- A database `SELECT` appears _after_ a mutation (which would otherwise read PostgreSQL's pre-statement MVCC snapshot instead of `.returning()`).
-- An `if (...)` guard before a write passes a database row into an opaque non-SQL JavaScript function.
+Choose based on what a call actually does.
 
-When an endpoint legitimately spans a non-SQL async step between reading and writing (e.g. WebCrypto digest or password hash verification), annotate `@fused({ maxStages: 2 })` (or `"use singletrip: maxStages=2"`): the compiler automatically splits Stage 1 (`RTT #1`) and Stage 2 (`RTT #2` via `withAdditionalBudget` with `allowanceReason: "fused:stage-2"`).
+| Call                                                               | How to write it                                                                                   |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| Supported database operation                                       | Use a directly awaited or returned query. The compiler recognizes the database call chain.        |
+| Deterministic helper, including a nested fused service             | Place `/* @singletrip-replayable */` immediately before the call. It may run twice.               |
+| External effect, including logs, a network call or a queue publish | Keep it outside the transformed function or use a separate `/* @singletrip-barrier */` statement. |
+| Unknown constructor, tag, method, optional call or callback        | Inspect its behavior. Mark the individual invocation only when repeating it is safe.              |
 
-### Declaring an async boundary
-
-The classifier recognizes common database methods and some external APIs by syntax. An unknown awaited helper is assumed replayable to support nested services. Inspect `transformSingleTripFused(source, options).diagnostics` for the source file, one-based line and warning. Diagnostics do not log automatically or change execution. An unmarked side effect can run during both passes.
-
-This excerpt runs the marked helper once after the first row is hydrated. The containing function starts with `"use singletrip: maxStages=2"`.
+### Explicit permission to replay
 
 ```ts
-const deal = await session.db.query.deals.findFirst({
-  where: eq(deals.id, dealId),
-});
-/* @singletrip-barrier */
-const title = await makeTitle(deal?.title ?? "");
-await session.db.update(deals).set({ title }).where(eq(deals.id, dealId));
+async function loadLabel(session: PgSingleTripSession, id: string) {
+  "use singletrip";
+  const label = await /* @singletrip-replayable */ formatId(id);
+  const result = await session.db.query("SELECT name FROM projects WHERE id = $1", [id]);
+  return { label, rows: result.rows };
+}
 ```
 
-The marker can also go immediately before `await` or between `await` and the helper. The two stages are separate database statements. Work in stage one can persist if the external step or stage two fails. See `tests/integration/cross-await-fused.test.ts` for a checked example with a helper invocation counter.
+Here `formatId` must be safe to repeat and must accept its inputs in both passes. The marker is a promise from the author. It neither caches a result nor proves purity. It can also precede `await` or a statement whose sole expression or single initializer is that call. Only an exact block comment counts. Preserve comments until the transform has run.
+
+A marker on `wrap(send())` only covers `wrap`. The compiler still checks `send()`. It checks ordinary synchronous statements, implicit returns, arrow bodies, template tags and arguments inside database calls and `Promise.all`. Avoid broad annotations. Prefer extracting effects from the function.
+
+### Run external work once
+
+```ts
+import { eq } from "drizzle-orm";
+
+async function renameDeal(session: AppSession, dealId: string) {
+  "use singletrip: maxStages=2";
+  const deal = await session.db.query.deals.findFirst({
+    where: eq(deals.id, dealId),
+  });
+  if (!deal) throw new Error("Missing deal");
+
+  /* @singletrip-barrier */
+  const title = await makeTitle(deal.title);
+  return session.db.update(deals).set({ title }).where(eq(deals.id, dealId));
+}
+```
+
+The first stage hydrates the row. The barrier calls `makeTitle` once per method invocation. The second stage spends a named allowance (`fused:stage-2`). The stages are separate statements. Work in stage one can persist if a later step fails. A barrier after the last query can use the default one-trip budget. Do not mix a database operation into the barrier statement. Keep barriers in the outermost workflow. Calling a service from a replayable stage can invoke the entire service twice, including its barriers. A barrier does not guarantee delivery across retries.
+
+Use the marker before the statement, immediately before `await`, or between `await` and the helper. Apply it explicitly to calls such as `fetch` and `crypto.subtle.digest`. If a privileged side effect comes first, verify context guards eagerly before performing it.
+
+### What the compiler can check
+
+The transform checks syntax and resolves local declarations in the current file. It does not load your project, resolve dependencies or check the implementation of a helper.
+
+- Use conventional names for real database clients. Recognized calls include `session.db` and `db` query builders, `kysely` chains, `pg` queries and repository lookups. A lookalike client, a custom implementation or a getter can have behavior the compiler cannot see.
+- Standard conversions, selected `Math` methods, common error constructors and memoized identity and time calls are recognized. Shadowing a built-in with a parameter or a local variable removes that exemption.
+- Import SQL helpers directly by name. Within database calls the transform recognizes common predicates such as `eq` from `drizzle-orm`, the `sql` tag from `drizzle-orm` or `kysely`, and `pgSql` from `singletrip/pg`.
+- Inline `map` and `filter` projections are recognized on array literals and `const` bindings initialized with an array literal or an awaited database query. The compiler checks the callback body too. Other receivers and named callbacks require an explicit replay decision.
+
+Keep database work unconditional. Use direct calls or literal `Promise.all` lists of the same operation kind. Hoist generated IDs and timestamps out of callbacks and guards. Read mutation results through `RETURNING`. A subsequent read requires a new stage. Dynamic query text is conservatively treated as a possible write for stage planning. An opaque guard before a mutation still needs SQL-compatible comparisons or a separate stage, even when the helper itself is replayable.
+
+See `tests/unit/replay-safety.test.ts` for rejected examples and `tests/integration/pg-result-equivalence.test.ts` for observed invocation counts and dispatches.

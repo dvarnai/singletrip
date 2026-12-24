@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createPgSession } from "../../src/connectors/pg/index.ts";
+import type { PgSingleTripSession } from "../../src/connectors/pg/index.ts";
 import { usePostgres } from "../fixtures/postgres.ts";
 import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
@@ -10,6 +11,29 @@ const typedSql = `SELECT 42::bigint AS small, 9223372036854775807::bigint AS lar
   '{"n":1, "s":"hello"}'::json AS obj, '[true, null]'::jsonb AS arr,
   $1::text AS escaped, NULL::text AS missing, '' AS empty`;
 const special = ' ((two, "quotes" \\\\ and a newline\n)) ';
+
+async function annotatedCall(
+  session: PgSingleTripSession,
+  describeId: (id: number) => Promise<string>,
+) {
+  "use singletrip";
+  const label = await /* @singletrip-replayable */ describeId(1);
+  const result = await session.db.query("SELECT id FROM read_values WHERE id = $1", [1]);
+  return { label, rows: result.rows };
+}
+
+async function emitAfterRead(
+  session: PgSingleTripSession,
+  emit: (id: number) => Promise<void>,
+) {
+  "use singletrip";
+  const result = await session.db.query<{ id: number }>(
+    "SELECT id FROM read_values WHERE id = 1",
+  );
+  /* @singletrip-barrier */
+  await emit(result.rows[0]?.id ?? 0);
+  return result.rows;
+}
 
 describe("PostgreSQL result equivalence", () => {
   const { requirePool } = usePostgres(`
@@ -30,6 +54,32 @@ describe("PostgreSQL result equivalence", () => {
     });
     return { client, session, db: session.db };
   }
+
+  it("runs an opted-in async helper on both passes while dispatching SQL once", async () => {
+    const { client, session } = setup();
+    const calls: number[] = [];
+    const result = await annotatedCall(session, (id) => {
+      calls.push(id);
+      return Promise.resolve("item " + String(id));
+    });
+    expect(result).toEqual({ label: "item 1", rows: [{ id: 1 }] });
+    expect(calls).toEqual([1, 1]);
+    expect(client.queries).toHaveLength(1);
+    expect(session.metrics().roundTripsUsed).toBe(1);
+  });
+
+  it("runs a trailing barrier only once and keeps the default one-trip budget", async () => {
+    const { client, session } = setup();
+    const sent: number[] = [];
+    const rows = await emitAfterRead(session, (id) => {
+      sent.push(id);
+      return Promise.resolve();
+    });
+    expect(rows).toEqual([{ id: 1 }]);
+    expect(sent).toEqual([1]);
+    expect(client.queries).toHaveLength(1);
+    expect(session.metrics().roundTripsUsed).toBe(1);
+  });
 
   it.each([
     [false, 2, 3],
