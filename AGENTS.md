@@ -12,17 +12,26 @@ repositories, or schema helpers. Never commit or ship changes with failing quali
 - `scripts/quality/check-architecture.mjs` enforces that `AGENTS.md`, `README.md`, and
   all core `docs/*.md` files exist, contain no broken local file links, and document
   every public runtime export from `src/index.ts`, `src/connectors/postgres/index.ts`,
-  `src/http/hono/index.ts`, `src/http/itty/index.ts`, and `src/http/express/index.ts`.
-  An undocumented export or stale guide is unfinished work.
+  `src/platforms/cloudflare/index.ts`, `src/http/hono/index.ts`,
+  `src/http/itty/index.ts`, and `src/http/express/index.ts`. An undocumented export or
+  stale guide is unfinished work.
 
 ## Required architectural boundaries
 
-- **Dialect-agnostic core, repositories, and HTTP adapters:** `src/core/`,
-  `src/repositories/`, and `src/http/` must never import `pg`, `drizzle-orm/pg-core`,
-  `drizzle-orm/node-postgres`, or any other dialect-specific driver package. `src/http/`
-  adapters must also remain structurally typed with zero hard runtime imports of `hono`,
-  `itty-router`, or `express`. Dialect and transport specifics live strictly inside
-  `src/connectors/<dialect>/` behind the `DatabaseConnector` contract.
+- **Strict 4-layer dependency DAG:**
+  1. **Core & Repositories (`src/core/`, `src/repositories/`):** Dialect-agnostic and
+     platform-agnostic. Cannot import from `src/connectors/`, `src/platforms/`, or
+     `src/http/`.
+  2. **Database Dialect Connectors (`src/connectors/<dialect>/`):** Pure database
+     engine connectors (e.g. `src/connectors/postgres/`). Must work in any Node/server
+     environment without Cloudflare or Hyperdrive coupling (`platform-leak` and
+     `layer-boundary` forbid referencing Hyperdrive, `src/platforms/`, or `src/http/`).
+  3. **First-Party Platform Integrations (`src/platforms/cloudflare/`):** First-party
+     Cloudflare Workers + Hyperdrive integration built cleanly on top of
+     `src/connectors/postgres/` and `src/core/`.
+  4. **HTTP Framework Adapters (`src/http/`):** Dialect-agnostic, platform-agnostic, and
+     structurally typed with zero hard runtime imports of `hono`, `itty-router`, or
+     `express`.
 - **1-RTT request budget by default:** Every `SingleTripSession` defaults to
   `maxRoundTrips: 1`. Do not weaken the default budget. Sequential waterfalls must
   either be restructured into concurrent reads / `DrizzleTableRepository` coalescers /

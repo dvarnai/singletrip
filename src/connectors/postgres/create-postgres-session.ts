@@ -3,17 +3,36 @@ import type { ExtractTablesWithRelations, RelationalSchemaConfig } from "drizzle
 import { PgDatabase, PgDialect } from "drizzle-orm/pg-core";
 import type { PgQueryResultHKT } from "drizzle-orm/pg-core";
 import pg from "pg";
-import type { ManagedSession } from "../../core/types/managed-session.ts";
 import { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
 import { SingleTripSession } from "../../core/single-trip-session.ts";
+import type { ManagedSession } from "../../core/types/managed-session.ts";
 import { FusingPgSession } from "./fusing-pg-session.ts";
 import type { PgQueryableClient } from "./interfaces/pg-queryable-client.ts";
 import { PgMutationStepFactory } from "./pg-mutation-step-factory.ts";
 import { PostgresConnector } from "./postgres-connector.ts";
-import type { HyperdriveSessionRequest } from "./types/hyperdrive-session-request.ts";
-import type { OpenHyperdriveSessionConfig } from "./types/open-hyperdrive-session-config.ts";
+import type { OpenPostgresPoolConfig } from "./types/open-postgres-pool-config.ts";
+import type { PostgresPoolSessionRequest } from "./types/postgres-pool-session-request.ts";
 import type { PostgresSessionConfig } from "./types/postgres-session-config.ts";
 import type { PostgresSingleTripSession } from "./types/postgres-single-trip-session.ts";
+
+export function adaptNodePgPool(pool: pg.Pool): PgQueryableClient {
+  return {
+    query: (queryConfig) =>
+      pool.query({
+        text: queryConfig.text,
+        ...(queryConfig.values ? { values: [...queryConfig.values] } : {}),
+        rowMode: "array",
+        ...(queryConfig.types
+          ? {
+              types: {
+                getTypeParser: queryConfig.types
+                  .getTypeParser as unknown as typeof pg.types.getTypeParser,
+              },
+            }
+          : {}),
+      }),
+  };
+}
 
 export function createPostgresSession<
   TSchema extends Record<string, unknown> = Record<string, never>,
@@ -53,44 +72,25 @@ export function createPostgresSession<
   });
 }
 
-export function openHyperdriveSession<
+export function openPostgresPoolSession<
   TSchema extends Record<string, unknown> = Record<string, never>,
 >(
-  config: OpenHyperdriveSessionConfig<TSchema>,
+  config: OpenPostgresPoolConfig<TSchema>,
 ): ManagedSession<PostgresSingleTripSession<TSchema>> {
-  if (!config.binding.connectionString.trim()) {
-    throw new Error("Hyperdrive binding connectionString is not configured.");
+  if (!config.connectionString.trim()) {
+    throw new Error("PostgreSQL connectionString is not configured.");
   }
 
-  // Scope the pool strictly to this Worker invocation; Hyperdrive owns upstream pooling.
-  // max: 1 suffices because singletrip fuses concurrent reads and CTE writes per tick.
   const pool = new pg.Pool({
-    connectionString: config.binding.connectionString,
-    max: config.poolMax ?? 1,
+    connectionString: config.connectionString,
+    max: config.poolMax ?? 5,
     connectionTimeoutMillis: config.connectionTimeoutMillis ?? 5_000,
-    idleTimeoutMillis: config.idleTimeoutMillis ?? 1_000,
+    idleTimeoutMillis: config.idleTimeoutMillis ?? 10_000,
   });
   pool.on("error", () => undefined);
 
-  const queryablePool: PgQueryableClient = {
-    query: (queryConfig) =>
-      pool.query({
-        text: queryConfig.text,
-        ...(queryConfig.values ? { values: [...queryConfig.values] } : {}),
-        rowMode: "array",
-        ...(queryConfig.types
-          ? {
-              types: {
-                getTypeParser: queryConfig.types
-                  .getTypeParser as unknown as typeof pg.types.getTypeParser,
-              },
-            }
-          : {}),
-      }),
-  };
-
   const session = createPostgresSession<TSchema>({
-    client: queryablePool,
+    client: adaptNodePgPool(pool),
     ...(config.schema ? { schema: config.schema } : {}),
     ...(config.casing ? { casing: config.casing } : {}),
     ...(config.sessionOptions ? { sessionOptions: config.sessionOptions } : {}),
@@ -102,11 +102,11 @@ export function openHyperdriveSession<
   };
 }
 
-export async function withHyperdriveSession<
+export async function withPostgresPoolSession<
   TSchema extends Record<string, unknown> = Record<string, never>,
   TResult = unknown,
->(request: HyperdriveSessionRequest<TSchema, TResult>): Promise<TResult> {
-  const managed = openHyperdriveSession(request);
+>(request: PostgresPoolSessionRequest<TSchema, TResult>): Promise<TResult> {
+  const managed = openPostgresPoolSession(request);
   try {
     return await request.action(managed.session);
   } finally {

@@ -16,6 +16,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./postgres": "./src/connectors/postgres/index.ts",
+    "./cloudflare": "./src/platforms/cloudflare/index.ts",
     "./hono": "./src/http/hono/index.ts",
     "./itty": "./src/http/itty/index.ts",
     "./express": "./src/http/express/index.ts"

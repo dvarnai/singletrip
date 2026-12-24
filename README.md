@@ -1,6 +1,6 @@
 # singletrip
 
-An opinionated **1-RTT database framework** built on top of **Drizzle ORM**, purpose-built for **Cloudflare Workers + Hyperdrive + PlanetScale**.
+An opinionated, cleanly layered **1-RTT database framework** built on top of **Drizzle ORM**—usable anywhere PostgreSQL runs (Node.js, Docker, VPS, serverless) with **first-party Cloudflare Workers + Hyperdrive support** (`singletrip/cloudflare`).
 
 Serverless edge apps rarely suffer from slow SQL execution—they suffer from **sequential round-trip waterfalls**: auth middleware (`RTT 1`) -> tenancy check (`RTT 2`) -> sequential queries (`RTT 3..4`) -> interactive transaction `BEGIN` / writes / `COMMIT` (`RTT 5..8`). `singletrip` gives every request a **hard budget of 1 database round trip** while keeping Drizzle's exact query builders, types, and schema ecosystem.
 
@@ -96,11 +96,13 @@ export class DealRepository extends DrizzleTableRepository<
 }
 ```
 
-### 3. Execute Auth + Reads or Multi-Table Mutations in 1 Round Trip on Hyperdrive
+### 3. Execute Auth + Reads or Multi-Table Mutations in 1 Round Trip
+
+Use `singletrip/postgres` (`createPostgresSession` / `adaptNodePgPool` / `withPostgresPoolSession`) on Node.js / containers, or `singletrip/cloudflare` (`withHyperdriveSession` / `openHyperdriveSession`) on Cloudflare Workers + Hyperdrive:
 
 ```ts
-import { and, eq, gt } from "drizzle-orm";
-import { withHyperdriveSession } from "singletrip/postgres";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { withHyperdriveSession } from "singletrip/cloudflare";
 
 export default {
   async fetch(request: Request, env: { DATABASE: Hyperdrive }): Promise<Response> {
@@ -175,13 +177,17 @@ export default {
 - `singletrip/itty`: `createIttySingleTrip`, `singleTripIttyErrorHandler`.
 - `singletrip/express`: `createExpressSingleTrip`, `singleTripExpressErrorHandler`.
 
-### `singletrip/postgres` (PostgreSQL & Cloudflare Hyperdrive Connector)
+### `singletrip/postgres` (Pure PostgreSQL Connector — Any Runtime)
 
-- `withHyperdriveSession`, `openHyperdriveSession`, & `createPostgresSession` — Request-scoped Cloudflare Hyperdrive lifecycle helpers and standalone `pg` session constructor.
+- `createPostgresSession`, `adaptNodePgPool`, `openPostgresPoolSession`, `withPostgresPoolSession` — Pure `pg` session constructors and pool helpers (no Cloudflare/Hyperdrive coupling).
 - `primaryUuidV7` — Drizzle `pg-core` UUID primary key column helper pre-wired with `$defaultFn(() => generateUuidV7())`.
 - `PostgresConnector` — `DatabaseConnector` implementation executing single-query reads, fused JSON read envelopes, and guarded CTE mutation plans.
 - `PgMutationStepFactory`, `PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder` — Typed step builders compiled into `session.mutate()`.
 - `compilePgReadEnvelope`, `compilePgMutationPlan`, `offsetPgParameters`, `stripTrailingSemicolon` — Low-level SQL envelope and parameter re-indexing utilities.
+
+### `singletrip/cloudflare` (First-Party Cloudflare Workers & Hyperdrive Layer)
+
+- `withHyperdriveSession` & `openHyperdriveSession` — Per-invocation Cloudflare Hyperdrive lifecycle helpers (`poolMax: 1` default, automatic request teardown).
 
 ---
 

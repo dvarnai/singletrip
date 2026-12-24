@@ -29,8 +29,8 @@ Exports: `createHonoSingleTrip`, `singleTripHonoErrorHandler`.
 ```ts
 import { Hono } from "hono";
 import type { Context } from "hono";
+import { openHyperdriveSession } from "singletrip/cloudflare";
 import { createHonoSingleTrip, singleTripHonoErrorHandler } from "singletrip/hono";
-import { openHyperdriveSession } from "singletrip/postgres";
 
 type Env = { Bindings: { DATABASE: { connectionString: string } } };
 
@@ -87,8 +87,8 @@ Because `itty-router` middlewares return `undefined` to continue rather than wra
 
 ```ts
 import { AutoRouter } from "itty-router";
-import { createIttySingleTrip } from "singletrip/itty";
-import { openHyperdriveSession } from "singletrip/postgres";
+import { openHyperdriveSession } from "singletrip/cloudflare";
+import { createIttySingleTrip, singleTripIttyErrorHandler } from "singletrip/itty";
 
 type Env = { DATABASE: { connectionString: string } };
 
@@ -142,13 +142,14 @@ import {
   createExpressSingleTrip,
   singleTripExpressErrorHandler,
 } from "singletrip/express";
-import { createPostgresSession } from "singletrip/postgres";
+import { adaptNodePgPool, createPostgresSession } from "singletrip/postgres";
 
 const app = express();
 app.use(express.json());
+const sharedClient = adaptNodePgPool(pool);
 
 const st = createExpressSingleTrip({
-  createSession: () => createPostgresSession({ client: pool, schema }),
+  createSession: () => createPostgresSession({ client: sharedClient, schema }),
 });
 
 app.use(st.middleware);

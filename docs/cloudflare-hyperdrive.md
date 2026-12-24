@@ -29,10 +29,10 @@ Pairing `singletrip` with **Cloudflare Hyperdrive** and **Worker Placement** rem
 Cloudflare Workers forbid sharing open TCP sockets (`pg.Pool` / `pg.Client`) across distinct request invocations. `withHyperdriveSession` manages a strictly request-scoped pool and closes it in `finally`:
 
 - **Default `poolMax: 1`:** Because `singletrip` fuses concurrent reads into one SQL envelope and compiles multi-step writes into one CTE, each Worker request only needs **1 active connection** from Hyperdrive—doubling or quadrupling effective upstream connection capacity under concurrency spikes.
-  -For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool`, use `createPostgresSession({ client: pool, schema })`.
+  For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool` outside Cloudflare, import from `singletrip/postgres` (`createPostgresSession({ client: adaptNodePgPool(pool), schema })` or `withPostgresPoolSession`) without pulling in `singletrip/cloudflare`.
 
 ```ts
-import { withHyperdriveSession } from "singletrip/postgres";
+import { withHyperdriveSession } from "singletrip/cloudflare";
 
 export async function handleApiRequest(
   request: Request,

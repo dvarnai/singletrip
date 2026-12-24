@@ -17,6 +17,7 @@ const REQUIRED_DOC_FILES = [
 const PUBLIC_ENTRYPOINTS = [
   "src/index.ts",
   "src/connectors/postgres/index.ts",
+  "src/platforms/cloudflare/index.ts",
   "src/http/hono/index.ts",
   "src/http/itty/index.ts",
   "src/http/express/index.ts",
@@ -64,6 +65,80 @@ async function filesIn(root, directory) {
   return groups.flat().sort();
 }
 
+function checkLayerImport(file, specifier, node, report) {
+  if (
+    (specifier === "pg" ||
+      specifier.startsWith("drizzle-orm/pg-core") ||
+      specifier.startsWith("drizzle-orm/node-postgres")) &&
+    !isPostgresConnector(file) &&
+    !isTest(file)
+  ) {
+    report(
+      node,
+      "connector-boundary",
+      "PostgreSQL driver and pg-core imports belong strictly inside src/connectors/postgres/.",
+    );
+  }
+
+  if (
+    file.startsWith("src/http/") &&
+    (specifier === "hono" ||
+      specifier.startsWith("hono/") ||
+      specifier === "itty-router" ||
+      specifier.startsWith("itty-router/") ||
+      specifier === "express" ||
+      specifier.startsWith("express/"))
+  ) {
+    report(
+      node,
+      "http-adapter-zero-dep",
+      "HTTP framework adapters in src/http/ must stay structurally typed without hard runtime router imports.",
+    );
+  }
+
+  if (!specifier.startsWith(".")) {
+    return;
+  }
+  const resolved = path.posix.normalize(
+    path.posix.join(path.posix.dirname(file), specifier),
+  );
+
+  if (
+    (file.startsWith("src/core/") || file.startsWith("src/repositories/")) &&
+    (resolved.startsWith("src/connectors/") ||
+      resolved.startsWith("src/platforms/") ||
+      resolved.startsWith("src/http/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "Core and repository layers cannot depend on connectors, platforms, or HTTP adapters.",
+    );
+  }
+
+  if (
+    file.startsWith("src/connectors/") &&
+    (resolved.startsWith("src/platforms/") || resolved.startsWith("src/http/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "Database dialect connectors cannot depend on platform layers (such as Cloudflare/Hyperdrive) or HTTP adapters.",
+    );
+  }
+
+  if (
+    file.startsWith("src/http/") &&
+    (resolved.startsWith("src/connectors/") || resolved.startsWith("src/platforms/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "HTTP framework adapters must stay dialect-agnostic and platform-agnostic.",
+    );
+  }
+}
+
 function inspectSource(file, text) {
   const source = ts.createSourceFile(
     file,
@@ -78,36 +153,13 @@ function inspectSource(file, text) {
   const report = (node, rule, message) =>
     findings.push(location(file, source, node, rule, message));
 
-  const checkImport = (specifier, node) => {
-    if (
-      (specifier === "pg" ||
-        specifier.startsWith("drizzle-orm/pg-core") ||
-        specifier.startsWith("drizzle-orm/node-postgres")) &&
-      !isPostgresConnector(file) &&
-      !isTest(file)
-    ) {
-      report(
-        node,
-        "connector-boundary",
-        "PostgreSQL driver and pg-core imports belong strictly inside src/connectors/postgres/.",
-      );
-    }
-    if (
-      file.startsWith("src/http/") &&
-      (specifier === "hono" ||
-        specifier.startsWith("hono/") ||
-        specifier === "itty-router" ||
-        specifier.startsWith("itty-router/") ||
-        specifier === "express" ||
-        specifier.startsWith("express/"))
-    ) {
-      report(
-        node,
-        "http-adapter-zero-dep",
-        "HTTP framework adapters in src/http/ must stay structurally typed without hard runtime router imports.",
-      );
-    }
-  };
+  if (isPostgresConnector(file) && /hyperdrive/iu.test(text)) {
+    report(
+      source,
+      "platform-leak",
+      "Keep Hyperdrive and Cloudflare specifics in src/platforms/cloudflare/, out of pure database connectors.",
+    );
+  }
 
   const visit = (node) => {
     if (ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) {
@@ -136,7 +188,7 @@ function inspectSource(file, text) {
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
       imports.push(node.moduleSpecifier.text);
-      checkImport(node.moduleSpecifier.text, node);
+      checkLayerImport(file, node.moduleSpecifier.text, node, report);
     }
     if (
       isTest(file) &&

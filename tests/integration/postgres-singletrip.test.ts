@@ -4,11 +4,13 @@ import { and, count, eq, gt, max, sql } from "drizzle-orm";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  adaptNodePgPool,
   compilePgMutationPlan,
   createPostgresSession,
-  withHyperdriveSession,
+  withPostgresPoolSession,
 } from "../../src/connectors/postgres/index.ts";
 import type { PgQueryableClient } from "../../src/connectors/postgres/index.ts";
+import { withHyperdriveSession } from "../../src/platforms/cloudflare/index.ts";
 import {
   InteractiveTransactionForbiddenError,
   RoundTripBudgetExceededError,
@@ -561,9 +563,30 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
     expect(spyClient.executedSql).toHaveLength(2);
   });
 
-  it("connects cleanly via Cloudflare Hyperdrive binding lifecycle (withHyperdriveSession)", async () => {
+  it("works standalone via pure singletrip/postgres pool helpers and via first-party singletrip/cloudflare Hyperdrive bindings", async () => {
+    const connectionUri = requireContainer().getConnectionUri();
+    const adaptedClient = adaptNodePgPool(requirePool());
+    const directSession = createPostgresSession({
+      client: adaptedClient,
+      schema: crmSchema,
+    });
+    const directOrgs = await directSession.db.select().from(organizations);
+    expect(directOrgs).toHaveLength(2);
+    expect(directSession.metrics().roundTripsUsed).toBe(1);
+
+    const standalonePoolPayload = await withPostgresPoolSession({
+      connectionString: connectionUri,
+      schema: crmSchema,
+      action: async (session) => {
+        const orgRepo = new OrganizationRepository(session);
+        const org = await orgRepo.findById(ORG_ALPHA_ID);
+        return { name: org?.name ?? null, rtts: session.metrics().roundTripsUsed };
+      },
+    });
+    expect(standalonePoolPayload).toEqual({ name: "Alpha Corp", rtts: 1 });
+
     const hyperdriveBinding = {
-      connectionString: requireContainer().getConnectionUri(),
+      connectionString: connectionUri,
     };
 
     const payload = await withHyperdriveSession({

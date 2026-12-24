@@ -1,7 +1,7 @@
 import type { Casing } from "drizzle-orm";
+import type { PostgresSingleTripSession } from "../../../connectors/postgres/index.ts";
 import type { SessionOptions } from "../../../core/types/session-options.ts";
 import type { HyperdriveBinding } from "../interfaces/hyperdrive-binding.ts";
-import type { PostgresSingleTripSession } from "./postgres-single-trip-session.ts";
 
 export type HyperdriveSessionRequest<TSchema extends Record<string, unknown>, TResult> = {
   readonly binding: HyperdriveBinding;

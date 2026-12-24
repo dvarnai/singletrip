@@ -1,10 +1,17 @@
 # Architecture & Read Fusion
 
-`singletrip` is split into three strictly isolated layers enforced by `scripts/quality/check-architecture.mjs`:
+`singletrip` is organized as a **4-layer directed acyclic graph** enforced mechanically by `scripts/quality/check-architecture.mjs`:
 
-1. **Dialect-Agnostic Core (`src/core/`)** — Microtask scheduling (`SingleTripCoordinator`), per-tick DataLoader deduplication (`KeyCoalescer`), `SingleTripSession`, UUIDv7 generation (`generateUuidV7`), and strict round-trip budget enforcement (`RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`).
-2. **Coalescing Repositories (`src/repositories/`)** — `DrizzleTableRepository` built exclusively on top of `SingleTripSession` and dialect-neutral `drizzle-orm` primitives (`Table`, `Column`, `inArray`).
-3. **Database Connectors (`src/connectors/<dialect>/`)** — Dialect-specific query interception, SQL envelope compilation, and driver execution. `src/connectors/postgres/` (`PostgresConnector`, `createPostgresSession`, `withHyperdriveSession`) ships first; future connectors (e.g. PlanetScale MySQL/Vitess HTTP or SQLite/D1) implement `DatabaseConnector` without changing core or repository code.
+1. **Layer 1 — Dialect-Agnostic Core (`singletrip` -> `src/core/` & `src/repositories/`)**
+   - Microtask scheduling (`SingleTripCoordinator`), per-tick DataLoader deduplication (`KeyCoalescer`), `SingleTripSession`, `DrizzleTableRepository`, UUIDv7 generation (`generateUuidV7`), guard outcome helpers (`unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`), and strict round-trip budget enforcement (`RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`).
+   - Zero database driver, HTTP router, or cloud-platform imports.
+2. **Layer 2 — Pure Database Connectors (`singletrip/postgres` -> `src/connectors/<dialect>/`)**
+   - Pure PostgreSQL + Drizzle query interception, SQL envelope compilation, and `pg` execution (`PostgresConnector`, `createPostgresSession`, `adaptNodePgPool`, `openPostgresPoolSession`, `withPostgresPoolSession`).
+   - Completely independent of Cloudflare or Hyperdrive so Node.js, Bun, Docker, and bare-metal apps use `singletrip/postgres` directly.
+3. **Layer 3 — First-Party Platform Integrations (`singletrip/cloudflare` -> `src/platforms/cloudflare/`)**
+   - First-party Cloudflare Workers + Hyperdrive integration (`openHyperdriveSession`, `withHyperdriveSession`) built cleanly _on top of_ `singletrip/postgres` with Worker-tuned per-invocation socket management (`poolMax: 1`).
+4. **Layer 4 — HTTP Router Toolkits (`singletrip/hono`, `singletrip/itty`, `singletrip/express` -> `src/http/`)**
+   - Dialect-agnostic and platform-agnostic HTTP toolkits that pair equally well with `singletrip/postgres` (Node/containers) or `singletrip/cloudflare` (Cloudflare Workers + Hyperdrive).
 
 ---
 
