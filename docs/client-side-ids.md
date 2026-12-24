@@ -28,7 +28,10 @@ Random `UUIDv4` values scatter inserts uniformly across the entire keyspace, cau
 
 ## Using `primaryUuidV7` and `generateUuidV7`
 
-### Automatic Schema Default (`primaryUuidV7`)
+- `generateUuidV7()` is exported from core `singletrip` (zero ORM dependency—works with raw `pg`, Kysely, or Drizzle).
+- `primaryUuidV7()` is exported from `singletrip/drizzle` as a convenience Drizzle `pgTable` column helper.
+
+### Automatic Drizzle Schema Default (`primaryUuidV7`)
 
 Use `primaryUuidV7()` from `singletrip/drizzle` on Drizzle table definitions. When `id` is omitted in `.values(...)`, `PgInsertStepBuilder` automatically runs `$defaultFn` on the Worker before compiling SQL:
 

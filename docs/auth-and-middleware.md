@@ -17,8 +17,8 @@ In `singletrip`, you write your auth guard definitions **once** via `session.add
 
 Store `{ sessionId, userId, orgId }` in an HMAC/Ed25519-signed cookie or token:
 
-1. **Edge Pre-Check (0 DB RTTs):** Verify the cryptographic signature, token expiration timestamp, and CSRF header using WebCrypto (`crypto.subtle`) _before_ calling `withHyperdriveSession`. Malformed or unsigned traffic is rejected at the Cloudflare edge without touching Hyperdrive.
-2. **Register Lazy Context Guards (0 DB RTTs):** Inside `withHyperdriveSession`, register ordered guards on `session`:
+1. **Edge Pre-Check (0 DB RTTs):** Verify the cryptographic signature, token expiration timestamp, and CSRF header using WebCrypto (`crypto.subtle`) _before_ opening a database session (`openHyperdriveSession` / `withHyperdriveSession` / `createPgSession`). Malformed or unsigned traffic is rejected at the Cloudflare edge without touching Hyperdrive.
+2. **Register Lazy Context Guards (0 DB RTTs):** Register ordered guards on `session` via `session.addContextGuard(name, querySource)`. Because `normalizeQuerySource` accepts `{ sql, params }` (`pgSql`), `.toSQL()` (Drizzle), and `.compile()` (Kysely), you can pass **Drizzle builders, Kysely builders, or `pgSql` queries** directly without calling `.toSQL()` or `.compile()`:
 
 ```ts
 import type { InferDatabaseSession } from "singletrip";

@@ -17,6 +17,11 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 - [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
 - [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, 5-layer boundaries, and automated documentation sync rules.
 
+### Proposed Design Plans (Roadmap)
+
+- [Cross-`await` Query Fusion Plan (`@fused` & `"use singletrip"`)](./docs/cross-await-fusion-plan.md) — Proposed compiler + symbolic `CteColumnToken` architecture for lowering sequential `async/await` methods into 1-RTT CTEs.
+- [Batch & CTE Query Optimizer Plan](./docs/batch-query-optimizer-plan.md) — Proposed multi-query deduplication, guard-read sharing, schema-aware PK coalescing, and cross-CTE composite-key pushdown passes.
+
 ---
 
 ## Usage Styles

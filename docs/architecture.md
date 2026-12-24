@@ -23,7 +23,7 @@
 Every ORM and SQL builder on `node-postgres` funnels through `client.query(...)` or `pool.connect() -> client.query(...)`. `SingleTripPgClient` classifies each statement via `classifyPgStatement` (after stripping SQL comments and literals with `stripPgCommentsAndLiterals` and summarizing labels with `summarizePgLabel`):
 
 - **Transaction Control (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`):** Immediately rejected with `InteractiveTransactionForbiddenError` (`0` wire queries), blocking `drizzleDb.transaction()`, `kysely.transaction()`, and manual `BEGIN` calls alike.
-- **Reads (`SELECT`, read-only `WITH ... SELECT`):** Enqueued into `SingleTripCoordinator` and flushed together at the microtask quiescence boundary via `compilePgReadEnvelope`.
+- **Reads (`SELECT`, read-only `WITH ... SELECT`):** Enqueued into `SingleTripCoordinator` and flushed together at the microtask quiescence boundary via `compilePgReadEnvelope`. `SingleTripPgClient.asPgPool()` tracks active `connect()` leases on `SingleTripCoordinator` (`beginClientLease`) alongside an 8-tick microtask quiescence window (`< 1 µs`), ensuring cold Kysely driver initialization, Drizzle `QueryPromise` unwrapping, `CoalescingRepository` / `DrizzleTableRepository` (`KeyCoalescer`) batches, and raw `pg` queries issued in the same `Promise.all` always coalesce into **1 wire round trip**.
 - **Direct Writes (`INSERT`, `UPDATE`, `DELETE`):** Blocked if unverified context guards exist on the session (preventing accidental auth bypasses); otherwise executed in `1 RTT` against the session budget.
 
 ---

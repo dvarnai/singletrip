@@ -2,9 +2,9 @@
 
 `singletrip` provides zero-hard-dependency subpath adapters for **Hono** (`singletrip/hono`), **`itty-router`** (`singletrip/itty`), and **Express** (`singletrip/express`).
 
-Each adapter factory (`createHonoSingleTrip`, `createIttySingleTrip`, `createExpressSingleTrip`) infers your concrete `SingleTripSession` type **once** from your session factory (`withHyperdriveSession` / `createPostgresSession` / custom connector) and returns a bound toolkit (`middleware` / `wrapRouter`, `getSession`, `lazyAuth`, `eagerAuth`, `errorHandler`):
+Each adapter factory (`createHonoSingleTrip`, `createIttySingleTrip`, `createExpressSingleTrip`) infers your concrete `SingleTripSession` type **once** from your session factory (`openHyperdriveSession`, `withDrizzle(openHyperdriveSession(...))`, `createPgSession`, `createDrizzlePgSession`, or custom connector) and returns a bound toolkit (`middleware` / `wrapRouter`, `getSession`, `lazyAuth`, `eagerAuth`, `errorHandler`):
 
-- **Zero `<AppSession>` or `PostgresSingleTripSession` casts on routes:** `toolkit.getSession(req)` and `toolkit.lazyAuth((req, session) => ...)` infer your full schema-typed `session` automatically.
+- **Zero `<AppSession>`, `PgSingleTripSession`, or `DrizzlePgSession` casts on routes:** `toolkit.getSession(req)` and `toolkit.lazyAuth((req, session) => ...)` infer your full typed `session` automatically—whether you use raw `pg` / Kysely (`singletrip/pg`) or first-party Drizzle (`singletrip/drizzle`).
 - **Zero bundle bloat:** Structurally typed with no runtime imports of `hono`, `itty-router`, or `express` inside `singletrip`.
 - **Instance-isolated `WeakMap` storage:** Request sessions are bound per toolkit instance and garbage-collected automatically.
 

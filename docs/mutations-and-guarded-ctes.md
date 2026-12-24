@@ -4,7 +4,12 @@
 
 In serverless edge environments (Cloudflare Workers -> Hyperdrive -> PlanetScale), an interactive `db.transaction(async (tx) => { ... })` requires **`2 + N` sequential round trips** (`BEGIN` -> `SELECT` -> `INSERT` -> `UPDATE` -> `COMMIT`) and holds row locks open across network hops.
 
-Calling `session.db.transaction(...)` in `singletrip` immediately rejects with `InteractiveTransactionForbiddenError`. Instead, multi-step writes and preconditions compile into a **1-RTT atomic CTE plan** via `session.mutate({ guards, steps })` using `PgMutationStepFactory` (`session.step.insert`, `session.step.update`, `session.step.delete`), returning typed step builders (`PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder`).
+Calling `session.db.transaction(...)` (or `kysely.transaction()` / `BEGIN` over `SingleTripPgClient`) in `singletrip` immediately rejects with `InteractiveTransactionForbiddenError`. Instead, multi-step writes and preconditions compile into a **1-RTT atomic CTE plan** via `session.mutate({ guards, steps })`:
+
+- **First-Party Drizzle (`singletrip/drizzle`):** `PgMutationStepFactory` (`session.step.insert`, `session.step.update`, `session.step.delete`) returns typed step builders (`PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder`).
+- **ORM-Agnostic Raw SQL & Kysely (`singletrip/pg`):** `PgRawStepFactory` (`pgSession.step.raw({ kind, unguarded, guarded })`) compiles parameterized `pgSql` fragments or Kysely write queries into guarded CTE steps with zero Drizzle dependency.
+- **Universal `guards` Input:** Every guard in `session.mutate({ guards, steps })` accepts a Drizzle query builder, a Kysely query builder, or a `pgSql` / `{ sql, params }` object directly via `normalizeQuerySource`—no `.toSQL()` or `.compile()` calls needed.
+- **Direct Driver Writes (`SingleTripPgClient`):** Single unguarded writes executed directly through `pgSession.db.query("INSERT ...")`, Drizzle `session.db.insert(...)`, or Kysely `kysely.insertInto(...).execute()` consume `1 RTT` from the session budget, and automatically reject if unverified context guards exist on the session (preventing accidental auth bypasses).
 
 ---
 
@@ -80,3 +85,37 @@ All CTEs inside a single `WITH` statement share the **same pre-statement MVCC ta
 - Step B **cannot** query a base table (`FROM "deals"`) expecting to see rows just inserted by Step A in the same `session.mutate()` call.
 - Instead, generate parent IDs upfront on the client with `generateUuidV7()` so parent and child steps share the UUID in memory before sending the 1-RTT CTE.
 - Upserts (`onConflictDoNothing` and `onConflictDoUpdate`) and partial/full `.returning()` projections are supported in both guarded and unguarded plans.
+
+---
+
+## ORM-Agnostic Raw & Kysely Mutation Steps (`PgRawStepFactory` + `pgSql`)
+
+When using `singletrip/pg` without Drizzle, construct atomic guarded mutation steps via `pgSession.step.raw(...)` and `pgSql`:
+
+```ts
+import { pgSql } from "singletrip/pg";
+
+const outcome = await pgSession.mutate({
+  guards: {
+    "domain:has_credits": pgSql`
+      SELECT 1 FROM "organizations" WHERE "id" = ${orgId} AND "credits" > 0
+    `,
+  },
+  steps: {
+    debit: pgSession.step.raw<{ id: string; credits: number }>({
+      kind: "update",
+      unguarded: pgSql`
+        UPDATE "organizations"
+        SET "credits" = "credits" - 1
+        WHERE "id" = ${orgId}
+        RETURNING "id", "credits"
+      `,
+      guarded: (guardSql) =>
+        pgSql.raw(
+          `UPDATE "organizations" SET "credits" = "credits" - 1 WHERE "id" = $1 AND ${guardSql} RETURNING "id", "credits"`,
+          [orgId],
+        ),
+    }),
+  },
+});
+```

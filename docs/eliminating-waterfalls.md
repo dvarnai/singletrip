@@ -113,7 +113,7 @@ When Query B needs a foreign key from Query A (`const deal = await getDeal(dealI
 
 ### 4. Replace `for (...) { await ... }` Loops with `CoalescingRepository`
 
-Sequential `for (const item of items) { await repo.findById(item.id) }` loops burn `N` round trips. Map concurrently with `Promise.all(items.map((item) => repo.findById(session, item.id)))` using `CoalescingRepository` (any ORM/raw `pg`) or `DrizzleTableRepository` so duplicate keys deduplicate and all keys collapse into a single `WHERE id = ANY(...)` inside the current 1-RTT batch.
+Sequential `for (const item of items) { await dealRepo.findById(item.id) }` loops burn `N` round trips. Bind a request-scoped `CoalescingRepository` (any ORM/raw `pg`) or `DrizzleTableRepository` (`const dealRepo = new DealRepository(session)`) and call `await dealRepo.findByIds(ids)` (or `Promise.all(items.map((item) => dealRepo.findById(item.id)))`) so duplicate keys deduplicate and all keys collapse into a single `WHERE id = ANY(...)` / `IN (...)` query inside the current 1-RTT batch.
 
 ---
 
