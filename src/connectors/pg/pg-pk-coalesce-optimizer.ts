@@ -2,7 +2,7 @@ import type { BatchOptimizerOptions } from "../../core/types/batch-optimizer-opt
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
 import { quotePgIdent } from "./pg-fuse-guard-compiler.ts";
-import { parseSimplePgSelect } from "./pg-simple-select-parser.ts";
+import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
 import type { CoalescedPkBatchPlan } from "./types/coalesced-pk-batch-plan.ts";
 import type { SimplePgSelectColumn } from "./types/simple-pg-select-column.ts";
 
@@ -42,7 +42,7 @@ function tryExtractSinglePkLookup(
   if (item.label.startsWith("guard:") || Boolean(item.columnCastModes?.length)) {
     return null;
   }
-  const ast = parseSimplePgSelect(item.payload.sql, item.payload.params);
+  const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
   if (ast?.conjuncts.length !== 1) {
     return null;
   }
@@ -181,12 +181,8 @@ function buildTableGroupDemuxer(
         };
 
   const savedCount = grp.members.length - 1;
-  const leaderMode = leader.item.resultMode ?? "object";
-  const leaderTypes = leader.item.driverOptions?.types;
   const hasHeterogeneousDecoders = grp.members.some(
-    (m) =>
-      (m.item.resultMode ?? "object") !== leaderMode ||
-      m.item.driverOptions?.types !== leaderTypes,
+    (m) => m.item.driverOptions?.types !== leader.item.driverOptions?.types,
   );
   const baseDriverOptions: Record<string, unknown> = {
     ...leader.item.driverOptions,
@@ -229,10 +225,7 @@ function buildTableGroupDemuxer(
         }
         decoded = member.item.decodeRows([projectedObj]);
       }
-      outputs[member.originalIndex] =
-        member.originalIndex === leader.originalIndex && Array.isArray(decoded)
-          ? { rows: decoded as readonly unknown[], __singletripSavedCtes: savedCount }
-          : decoded;
+      outputs[member.originalIndex] = decoded;
     }
   };
 

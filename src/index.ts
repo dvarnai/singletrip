@@ -1,9 +1,12 @@
 export {
   buildQueryFingerprint,
+  computeReadItemDedupKey,
   deduplicatePendingReads,
   hasVolatileSqlFunction,
   normalizeSqlForFingerprint,
-} from "./core/batch-read-deduplicator.ts";
+} from "./connectors/pg/pg-read-fingerprint.ts";
+export { serializeParamValue } from "./core/batch-read-deduplicator.ts";
+export { adaptCanonicalAstRows } from "./core/canonical-row-remapper.ts";
 export { CoalescingRepository } from "./core/coalescing-repository.ts";
 export { GuardRejectedError } from "./core/errors/guard-rejected-error.ts";
 export { InteractiveTransactionForbiddenError } from "./core/errors/interactive-transaction-forbidden-error.ts";
@@ -43,6 +46,7 @@ export {
 } from "./core/symbolic-cte-proxy.ts";
 export type { AsyncMethod } from "./core/types/async-method.ts";
 export type { BatchOptimizerOptions } from "./core/types/batch-optimizer-options.ts";
+export type { CanonicalReadAst } from "./core/types/canonical-read-ast.ts";
 export type { CoalescedBatchLoader } from "./core/types/coalesced-batch-loader.ts";
 export type { CompiledQueryPayload } from "./core/types/compiled-query-payload.ts";
 export type { CompositeForeignKeyMetadata } from "./core/types/composite-foreign-key-metadata.ts";

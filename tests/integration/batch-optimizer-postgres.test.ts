@@ -1,18 +1,14 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { and, eq, sql } from "drizzle-orm";
 import { foreignKey, pgTable, primaryKey, text, uuid } from "drizzle-orm/pg-core";
 import { Kysely, PostgresDialect } from "kysely";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   adaptNodePgPool,
   createPgSession,
   introspectPgSchemaMetadata,
 } from "../../src/connectors/pg/index.ts";
-import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import { fused } from "../../src/index.ts";
-import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
+import { createDrizzlePgSession, withDrizzle } from "../../src/orm/drizzle/index.ts";
 import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import {
   CRM_DDL,
@@ -21,6 +17,8 @@ import {
   members,
   organizations,
 } from "../fixtures/crm-schema.ts";
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 const partitionedDealEvents = pgTable(
   "partitioned_deal_events",
@@ -68,41 +66,6 @@ const PARTITIONED_DDL = `
     PARTITION OF partitioned_deal_events FOR VALUES WITH (MODULUS 4, REMAINDER 3);
 `;
 
-class RecordingPgClient implements PgDriverClient {
-  public readonly queries: {
-    readonly text: string;
-    readonly values: readonly unknown[];
-  }[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.queries.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.queries.push({ text: config.text, values: config.values ?? [] });
-    return this.adapted.query(config);
-  }
-}
-
 interface ExplainPlanNode {
   readonly "Node Type"?: string;
   readonly "Relation Name"?: string;
@@ -133,6 +96,12 @@ interface KyselyPartitionedDb {
     id: string;
     name: string;
     credits: number;
+  };
+  members: {
+    id: string;
+    org_id: string;
+    email: string;
+    role: string;
   };
   deals: {
     id: string;
@@ -202,39 +171,9 @@ const DEAL_ONE_ID = "dddddddd-1111-4111-8111-111111111111";
 const EVENT_ONE_ID = "eeeeeeee-1111-4111-8111-111111111111";
 
 describe("Batch & CTE Query Optimizer Integration (Docker PostgreSQL 16 + EXPLAIN ANALYZE)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
+  const { requirePool } = usePostgres(CRM_DDL, PARTITIONED_DDL);
   let spyClient: RecordingPgClient;
   const inspector = new PartitionedDealInspector();
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("Pool not initialized");
-    }
-    return pool;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    await createdPool.query(PARTITIONED_DDL);
-    spyClient = new RecordingPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
 
   beforeEach(async () => {
     const db = requirePool();
@@ -263,14 +202,13 @@ describe("Batch & CTE Query Optimizer Integration (Docker PostgreSQL 16 + EXPLAI
        VALUES ($1, $2, $3, 'deal.opened')`,
       [ORG_ALPHA_ID, DEAL_ONE_ID, EVENT_ONE_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(db);
   });
 
-  it("Pass 1: collapses 3 identical concurrent reads into 1 plain SQL statement while never deduplicating volatile gen_random_uuid()", async () => {
+  it("Pass 1: collapses 3 identical concurrent reads into 1 plain SQL statement", async () => {
     const session = createDrizzlePgSession({
       client: spyClient,
       schema: optimizerSchema,
-      sessionOptions: { maxRoundTrips: 2 },
     });
 
     const [a, b, c] = await Promise.all([
@@ -281,13 +219,65 @@ describe("Batch & CTE Query Optimizer Integration (Docker PostgreSQL 16 + EXPLAI
 
     expect(spyClient.queries).toHaveLength(1);
     expect(spyClient.queries[0]?.text).not.toContain("json_each");
+    expect(spyClient.queries[0]?.text).toMatch(/^select "id", "name"/iu);
     expect(a[0]?.name).toBe("Alpha Corp");
     expect(b[0]?.name).toBe("Alpha Corp");
     expect(c[0]?.name).toBe("Alpha Corp");
     expect(session.metrics().statementsExecuted).toBe(1);
     expect(session.metrics().logicalStatements).toBe(3);
     expect(session.metrics().deduplicatedStatements).toBe(2);
+  });
 
+  it("Pass 1: shares reordered reads across three clients with independent aliases and row modes", async () => {
+    const pgSemSession = createPgSession({ client: spyClient });
+    const drizzleSem = withDrizzle(pgSemSession, { schema: optimizerSchema });
+    const kyselySem = new Kysely<KyselyPartitionedDb>({
+      dialect: new PostgresDialect({ pool: pgSemSession.db.asPgPool() }),
+    });
+    const [drizzleMember, kyselyMember, rawAliasedMember] = await Promise.all([
+      drizzleSem.db
+        .select({ id: members.id, email: members.email })
+        .from(members)
+        .where(and(eq(members.orgId, ORG_ALPHA_ID), eq(members.role, "admin")))
+        .limit(1),
+      kyselySem
+        .selectFrom("members")
+        .select(["email", "id"])
+        .where("role", "=", "admin")
+        .where("org_id", "=", ORG_ALPHA_ID)
+        .limit(1)
+        .executeTakeFirst(),
+      pgSemSession.db.query<{ readonly member_email: string; readonly id: string }>(
+        "SELECT m.email AS member_email, m.id FROM members AS m WHERE (m.role = $1 AND m.org_id = $2) LIMIT 1;",
+        ["admin", ORG_ALPHA_ID],
+      ),
+    ]);
+
+    expect(spyClient.queries).toHaveLength(1);
+    expect(pgSemSession.metrics().logicalStatements).toBe(3);
+    expect(pgSemSession.metrics().statementsExecuted).toBe(1);
+    expect(pgSemSession.metrics().deduplicatedStatements).toBe(2);
+    expect(drizzleMember[0]).toEqual({
+      id: MEMBER_ADMIN_ID,
+      email: "admin@alpha.test",
+    });
+    expect(kyselyMember).toEqual({
+      email: "admin@alpha.test",
+      id: MEMBER_ADMIN_ID,
+    });
+    expect(rawAliasedMember.rows[0]).toEqual({
+      member_email: "admin@alpha.test",
+      id: MEMBER_ADMIN_ID,
+    });
+
+    await kyselySem.destroy();
+  });
+
+  it("Pass 1: executes each volatile expression in a single batch", async () => {
+    const session = createDrizzlePgSession({
+      client: spyClient,
+      schema: optimizerSchema,
+    });
     const [rand1, rand2] = await Promise.all([
       session.db
         .select({ v: sql<string>`gen_random_uuid()::text` })
@@ -298,6 +288,8 @@ describe("Batch & CTE Query Optimizer Integration (Docker PostgreSQL 16 + EXPLAI
         .from(organizations)
         .where(eq(organizations.id, ORG_ALPHA_ID)),
     ]);
+    expect(spyClient.queries).toHaveLength(1);
+    expect(session.metrics().deduplicatedStatements).toBe(0);
     expect(rand1[0]?.v).not.toBe(rand2[0]?.v);
   });
 

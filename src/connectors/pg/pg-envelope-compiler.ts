@@ -8,6 +8,7 @@ import {
   planReadEnvelopeGuardReuse,
 } from "./pg-guard-read-optimizer.ts";
 import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
+import { pgTextProjection, pgTextTypes } from "./pg-text-rows.ts";
 
 const JSON_ARRAY_CHUNK_SIZE = 50;
 
@@ -105,8 +106,11 @@ export function compilePgReadEnvelope(
 
   const projections = items.map((item, index) => {
     const sharedCteName = guardReuse?.sharedReadIndices.get(index);
+    const typed = item.driverOptions?.types === pgTextTypes;
     if (sharedCteName) {
-      const proj = buildCteRefReadProjection(sharedCteName, index, item.resultMode);
+      const proj = typed
+        ? pgTextProjection(`SELECT * FROM "${sharedCteName}"`)
+        : buildCteRefReadProjection(sharedCteName, index, item.resultMode);
       return `${proj} AS "r${String(index)}"`;
     }
 
@@ -129,12 +133,14 @@ export function compilePgReadEnvelope(
     const cleanSql = stripTrailingSemicolon(item.payload.sql);
     const shiftedSql = offsetPgParameters(cleanSql, params.length);
     params.push(...item.payload.params);
-    const projection = buildReadSubqueryProjection(
-      shiftedSql,
-      index,
-      item.resultMode,
-      item.columnCastModes,
-    );
+    const projection = typed
+      ? pgTextProjection(shiftedSql)
+      : buildReadSubqueryProjection(
+          shiftedSql,
+          index,
+          item.resultMode,
+          item.columnCastModes,
+        );
     return `${projection} AS "r${String(index)}"`;
   });
 
@@ -152,6 +158,9 @@ function buildStepOutputProjection(
 ): string {
   if (!step.hasReturning) {
     return `'[]'::json AS "s${String(index)}"`;
+  }
+  if (step.driverOptions?.types === pgTextTypes) {
+    return `${pgTextProjection(`SELECT * FROM "${cteName}"`)} AS "s${String(index)}"`;
   }
   const rowAlias = `_st_r${String(index)}`;
   if (step.columnCastModes.length > 0) {

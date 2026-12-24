@@ -134,7 +134,7 @@ export default {
 
 ## 3. Express (`singletrip/express`)
 
-Exports: `createExpressSingleTrip`, `singleTripExpressErrorHandler`.
+`createExpressSingleTrip` and `singleTripExpressErrorHandler` integrate with Express. The response close listener attempts managed session cleanup once. Both a synchronous throw and a rejected promise from `close` are handled as best-effort cleanup after the response. Log failures inside your session factory's close callback if you need to observe them.
 
 In Express, `st.middleware` hooks `res.writeHead` to emit `x-singletrip-rtt` and `Server-Timing` headers _before_ headers flush to the socket, hooks `res.once("close")` for optional per-request client cleanup, and pairs with `st.errorHandler` (or standalone `singleTripExpressErrorHandler`) to format `GuardRejectedError`:
 

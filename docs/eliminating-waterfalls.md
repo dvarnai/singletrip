@@ -3,7 +3,7 @@
 One of the most common backend anti-patterns is interleaving sequential `await` database queries with JavaScript `if (...)` checks:
 
 ```ts
-// Classic 3-RTT waterfall anti-pattern (~150-250ms across edge -> Hyperdrive -> Postgres)
+// Classic 3-RTT waterfall anti-pattern
 const member = await getMember(actorId); // RTT #1
 if (!member || member.role !== "admin") {
   throw new ForbiddenError();
@@ -29,18 +29,24 @@ Because JavaScript suspends an `async` function at every `await`, the runtime ca
 ## How `singletrip` Handles Legacy Waterfalls Today
 
 - **Strict Default (`maxRoundTrips: 1`):** By default, `getMember` consumes Round Trip #1, your JS check runs, and `getDeal` immediately throws `RoundTripBudgetExceededError`—catching accidental waterfalls in development and CI before they ship.
-- **Backwards-Compatible Legacy Mode (`maxRoundTrips: N` or `withAdditionalBudget`):** When migrating existing code incrementally, sequential `READ -> CHECK -> READ` code remains **100% backwards compatible** if you grant additional budget:
+- **Migrating existing code.** Grant additional trips to a session or scope them to a callback.
   - Per-session: `createPgSession({ client, sessionOptions: { maxRoundTrips: 4 } })`
   - Scoped to one legacy call: `await session.withAdditionalBudget(2, "legacy-approval-flow", () => legacyService())`
   - Every extra round trip is still recorded in `session.metrics().history` and `Server-Timing` headers so you can track down and refactor multi-RTT endpoints one by one.
 
 ---
 
+### Allowance lifetime
+
+`withAdditionalBudget` authorizes work in the callback's async context. Await all work that should use the allowance. The ordinary budget is used first, then the innermost active grant with credit remaining. Unused credit expires on resolution or rejection, including in overlapping callbacks. Spent trips stay in history. `metrics().maxRoundTrips` includes the trips already used and the capacity currently available to the caller.
+
+`verifyContextGuards({ followUpBudget: ... })` has a separate purpose. Successful eager verification can reserve credit for a later operation after the verification call returns. See [Auth and middleware](./auth-and-middleware.md).
+
 ## Recommended Playbook: Turning Waterfalls into 1 RTT
 
 ### 1. Hoist Independent Reads First (`Promise.all`), Run JS Checks After
 
-If Query B's parameters do **not** depend on Query A's output, never `await` Query A just to run a JS check before firing Query B. Issue all reads concurrently so `singletrip` fuses them into **1 CTE round trip**, then run your arbitrary JavaScript checks (custom error classes, Zod schemas, policy helpers) in memory at `0ms` cost:
+If Query B's parameters do **not** depend on Query A's output, never `await` Query A just to run a JS check before firing Query B. Issue all reads concurrently so `singletrip` fuses them into **1 CTE round trip**, then run your arbitrary JavaScript checks (custom error classes, Zod schemas, policy helpers) in memory without another database call.
 
 ```ts
 // 1 RTT: both queries fuse automatically on the microtask boundary
@@ -66,7 +72,7 @@ Never do `const row = await read(); if (!check(row)) throw ...; await write();`.
 Push every SQL-expressible check (existence, RBAC role, tenant ownership, credit/quota balance, state-machine status) into `guards` inside `session.mutate({ guards, steps })`:
 
 ```ts
-// 1 RTT atomic Guarded CTE (zero TOCTOU race, lazy CASE WHEN + One-Time Filter short-circuit)
+// 1 RTT atomic Guarded CTE (lazy CASE WHEN + One-Time Filter short-circuit)
 const results = session.unwrap(
   await session.mutate({
     guards: {

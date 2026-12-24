@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import moduleApi from "node:module";
-import path from "node:path";
+import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
+import { composeV3SourceMaps, encodeInlineSourceMapComment } from "./source-map-v3.ts";
 import { transformSingleTripFused } from "./transform-fused.ts";
 import type { RegisterHooksOptions } from "./types/register-hooks-options.ts";
+import type { SourceMapV3 } from "./types/source-map-v3.ts";
 
 const SUPPORTED_FILE_EXT = /\.[cm]?[jt]sx?$/u;
 const TS_FILE_EXT = /\.[cm]?tsx?$/u;
@@ -13,14 +15,41 @@ const DEFAULT_EXCLUDE = /(?:^|[/\\])node_modules(?:[/\\]|$)/u;
 let defaultRegistered = false;
 
 function resolveDefaultRuntimeSpecifier(): string {
-  const selfDir = path.dirname(fileURLToPath(import.meta.url));
-  const coreEntry = path.resolve(selfDir, "../index.ts");
-  try {
-    readFileSync(coreEntry, "utf8");
-    return pathToFileURL(coreEntry).href;
-  } catch {
-    return "singletrip";
+  const entry = import.meta.url.endsWith(".ts") ? "../index.ts" : "../index.js";
+  return new URL(entry, import.meta.url).href;
+}
+
+function transpileTransformedFile(
+  filePath: string,
+  sourceUrl: string,
+  code: string,
+  upstreamMap: SourceMapV3 | null,
+  emitMap: boolean,
+): string {
+  if (TS_FILE_EXT.test(filePath)) {
+    const transpiled = ts.transpileModule(code, {
+      fileName: sourceUrl,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        verbatimModuleSyntax: true,
+        sourceMap: emitMap,
+      },
+    });
+    const stripped = transpiled.outputText.replace(
+      /\n?\/\/#\s*sourceMappingURL=[^\n]*$/u,
+      "",
+    );
+    if (emitMap && upstreamMap && transpiled.sourceMapText) {
+      const tsMap = JSON.parse(transpiled.sourceMapText) as SourceMapV3;
+      const composed = composeV3SourceMaps(upstreamMap, tsMap);
+      return `${stripped}\n${encodeInlineSourceMapComment(composed)}\n`;
+    }
+    return stripped;
   }
+  return emitMap && upstreamMap
+    ? `${code}\n${encodeInlineSourceMapComment(upstreamMap)}\n`
+    : code;
 }
 
 export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
@@ -55,13 +84,18 @@ export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
 
   if (typeof registerHooksFn !== "function") {
     throw new Error(
-      "singletrip/register requires Node.js >= 22.15 with module.registerHooks() support.",
+      "singletrip/register requires Node.js 22.15+ on 22.x or 23.5+ for module.registerHooks().",
     );
   }
 
   const exclude = options?.exclude ?? DEFAULT_EXCLUDE;
+  const emitMap = options?.sourcemap ?? true;
   const runtimeSpecifier =
     options?.runtimeImportSpecifier ?? resolveDefaultRuntimeSpecifier();
+
+  if (emitMap && typeof process.setSourceMapsEnabled === "function") {
+    process.setSourceMapsEnabled(true);
+  }
 
   registerHooksFn({
     load(url, context, nextLoad) {
@@ -89,9 +123,11 @@ export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
         };
       }
 
+      const sourceUrl = pathToFileURL(filePath).href;
       const transformed = transformSingleTripFused(rawSource, {
-        fileName: filePath,
+        fileName: sourceUrl,
         runtimeImportSpecifier: runtimeSpecifier,
+        sourcemap: emitMap,
       });
 
       if (!transformed.transformed) {
@@ -101,27 +137,16 @@ export function registerSingleTripHooks(options?: RegisterHooksOptions): void {
         };
       }
 
-      if (TS_FILE_EXT.test(filePath)) {
-        const transpiled = ts.transpileModule(transformed.code, {
-          fileName: filePath,
-          compilerOptions: {
-            target: ts.ScriptTarget.ES2022,
-            module: ts.ModuleKind.ESNext,
-            verbatimModuleSyntax: true,
-            sourceMap: false,
-          },
-        });
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: transpiled.outputText,
-        };
-      }
-
       return {
         format: "module",
         shortCircuit: true,
-        source: transformed.code,
+        source: transpileTransformedFile(
+          filePath,
+          sourceUrl,
+          transformed.code,
+          transformed.map,
+          emitMap,
+        ),
       };
     },
   });

@@ -2,9 +2,9 @@
 
 ## Infrastructure Checklist
 
-Pairing `singletrip` with **Cloudflare Hyperdrive** and **Worker Placement** removes both connection-setup round trips and cross-region ping-pong:
+Connection pooling, placement and query batching affect different parts of request latency. Measure them with representative traffic and payloads.
 
-1. **Bind Hyperdrive in `wrangler.jsonc`:** Eliminates the ~7-RTT TCP + TLS + Postgres Auth handshake by maintaining warm connection pools adjacent to your PlanetScale Postgres region.
+1. **Bind Hyperdrive in `wrangler.jsonc`.** Enable `nodejs_compat` for the driver and the async context used by replay and callback allowances.
 2. **Pin Worker Placement to Your PlanetScale Region:** Set `"placement": { "region": "aws:eu-central-1" }` (or `"gcp:us-east4"`, `"aws:us-east-1"`, etc. matching your database) or `"mode": "smart"` in `wrangler.jsonc`.
 
 ```jsonc
@@ -28,7 +28,7 @@ Pairing `singletrip` with **Cloudflare Hyperdrive** and **Worker Placement** rem
 
 Cloudflare Workers forbid sharing open TCP sockets (`pg.Pool` / `pg.Client`) across distinct request invocations. `withHyperdriveSession` manages a strictly request-scoped pool and closes it in `finally`:
 
-- **Default `poolMax: 1`:** Because `singletrip` fuses concurrent reads into one SQL envelope and compiles multi-step writes into one CTE, each Worker request only needs **1 active connection** from Hyperdrive—doubling or quadrupling effective upstream connection capacity under concurrency spikes.
+- **Default `poolMax: 1`.** One fused statement needs one connection. Additional independent statements can queue. `npm run benchmark:reads` measures local PostgreSQL with optional timer delays. Check pool wait time, throughput, payload size and database CPU under real deployment load before choosing limits.
   For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool` outside Cloudflare, import from `singletrip/pg` (`createPgSession({ client: adaptNodePgPool(pool) })` or `withPgPoolSession`) or `singletrip/drizzle` (`createDrizzlePgSession` / `withDrizzlePgPoolSession`) without pulling in `singletrip/cloudflare`.
 
 ```ts

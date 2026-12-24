@@ -497,10 +497,8 @@ describe("Conservative SQL Fallbacks: Parser, Pass 1-4 Optimizers, & Write-Guard
 
       const demuxed = plan?.demultiplex([[["org-1", "Acme", 42]], [{ count: 1 }]]);
       expect(demuxed?.[0]).toEqual([{ count: 1 }]);
-      expect(demuxed?.[1]).toEqual({
-        rows: [["Acme"]],
-        __singletripSavedCtes: 1,
-      });
+      expect(demuxed?.[1]).toEqual([["Acme"]]);
+      expect(plan?.savedPhysicalQueries).toBe(1);
       expect(demuxed?.[2]).toEqual([{ orgCredits: 42 }]);
     });
   });

@@ -3,6 +3,7 @@ import type { EsbuildPluginBuild } from "./interfaces/esbuild-plugin-build.ts";
 import type { SingleTripEsbuildPlugin } from "./interfaces/single-trip-esbuild-plugin.ts";
 import type { SingleTripRollupPlugin } from "./interfaces/single-trip-rollup-plugin.ts";
 import type { SingleTripVitePlugin } from "./interfaces/single-trip-vite-plugin.ts";
+import { encodeInlineSourceMapComment } from "./source-map-v3.ts";
 import { transformSingleTripFused } from "./transform-fused.ts";
 import type { BundlerPluginOptions } from "./types/bundler-plugin-options.ts";
 
@@ -52,11 +53,12 @@ export function singleTripVitePlugin(
       }
       const result = transformSingleTripFused(code, {
         fileName: cleanId,
+        ...(options?.sourcemap !== undefined ? { sourcemap: options.sourcemap } : {}),
         ...(options?.runtimeImportSpecifier
           ? { runtimeImportSpecifier: options.runtimeImportSpecifier }
           : {}),
       });
-      return result.transformed ? { code: result.code, map: null } : null;
+      return result.transformed ? { code: result.code, map: result.map } : null;
     },
   };
 }
@@ -74,7 +76,9 @@ export function singleTripRollupPlugin(
 export function singleTripEsbuildPlugin(
   options?: BundlerPluginOptions,
 ): SingleTripEsbuildPlugin {
-  const filter = options?.include ?? DEFAULT_INCLUDE;
+  // esbuild converts filters to Go regexes, which reject the JS Unicode flag
+  // and lookarounds. Evaluate custom patterns in shouldTransformModule instead.
+  const filter = options?.include ? /.*/ : new RegExp(DEFAULT_INCLUDE.source);
   return {
     name: "singletrip-compiler",
     setup(build: EsbuildPluginBuild): void {
@@ -85,6 +89,7 @@ export function singleTripEsbuildPlugin(
         const rawSource = await readFile(args.path, "utf8");
         const result = transformSingleTripFused(rawSource, {
           fileName: args.path,
+          ...(options?.sourcemap !== undefined ? { sourcemap: options.sourcemap } : {}),
           ...(options?.runtimeImportSpecifier
             ? { runtimeImportSpecifier: options.runtimeImportSpecifier }
             : {}),
@@ -92,8 +97,11 @@ export function singleTripEsbuildPlugin(
         if (!result.transformed) {
           return null;
         }
+        const contents = result.map
+          ? `${result.code}\n${encodeInlineSourceMapComment(result.map)}\n`
+          : result.code;
         return {
-          contents: result.code,
+          contents,
           loader: inferEsbuildLoader(args.path),
         };
       });

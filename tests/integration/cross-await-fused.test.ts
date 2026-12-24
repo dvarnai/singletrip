@@ -1,11 +1,7 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { eq, inArray, sql } from "drizzle-orm";
 import { Kysely, PostgresDialect } from "kysely";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { adaptNodePgPool, createPgSession } from "../../src/connectors/pg/index.ts";
-import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createPgSession } from "../../src/connectors/pg/index.ts";
 import { GuardRejectedError, fused, generateUuidV7 } from "../../src/index.ts";
 import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
@@ -18,6 +14,8 @@ import {
   members,
   organizations,
 } from "../fixtures/crm-schema.ts";
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 type CrmDrizzleSession = DrizzlePgSession<typeof crmSchema>;
 
@@ -227,6 +225,16 @@ class IocPrivateFieldService {
   }
 
   @fused
+  public async createDeal(title: string) {
+    const id = generateUuidV7();
+    const [saved] = await this.#privateSession.db
+      .insert(deals)
+      .values({ id, title, orgId: ORG_ALPHA_ID })
+      .returning({ id: deals.id });
+    return { id, saved };
+  }
+
+  @fused
   public async loadViaEcmaPrivateField(dealId: string) {
     const deal = await this.#privateSession.db.query.deals.findFirst({
       where: eq(deals.id, dealId),
@@ -239,6 +247,45 @@ class IocPrivateFieldService {
     });
     return { deal, org };
   }
+}
+
+async function createDeal(session: CrmDrizzleSession, title: string) {
+  "use singletrip";
+  const id = generateUuidV7();
+  const createdAt = new Date();
+  const [saved] = await session.db
+    .insert(deals)
+    .values({ id, title, orgId: ORG_ALPHA_ID, createdAt })
+    .returning({ id: deals.id, createdAt: deals.createdAt });
+  return { id, createdAt, saved };
+}
+
+async function createDealPair(session: CrmDrizzleSession) {
+  "use singletrip";
+  const first = await createDeal(session, "First");
+  const second = await createDeal(session, "Second");
+  return [first, second];
+}
+
+async function renameDeal(
+  session: CrmDrizzleSession,
+  makeTitle: (title: string) => Promise<string>,
+) {
+  "use singletrip: maxStages=2";
+  const deal = await session.db.query.deals.findFirst({
+    where: eq(deals.id, DEAL_ONE_ID),
+  });
+  if (!deal) {
+    throw new Error("Missing deal");
+  }
+  /* @singletrip-barrier */
+  const title = await makeTitle(deal.title);
+  const [updated] = await session.db
+    .update(deals)
+    .set({ title })
+    .where(eq(deals.id, DEAL_ONE_ID))
+    .returning({ title: deals.title });
+  return updated;
 }
 
 async function kyselyDebitWithDirective(
@@ -275,38 +322,6 @@ async function kyselyDebitWithDirective(
   return { ok: true as const, dealTitle: deal.title, updated };
 }
 
-class SpyPgClient implements PgDriverClient {
-  public readonly executedSql: string[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.executedSql.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.executedSql.push(config.text);
-    return this.adapted.query(config);
-  }
-}
-
 const ORG_ALPHA_ID = "11111111-1111-4111-8111-111111111111";
 const MEMBER_ADMIN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const MEMBER_VIEWER_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -314,38 +329,9 @@ const DEAL_ONE_ID = "dddddddd-1111-4111-8111-111111111111";
 const MISSING_UUID = "99999999-9999-4999-8999-999999999999";
 
 describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL 16)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: SpyPgClient;
+  const { requirePool } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
   const service = new DealCheckoutService();
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("Pool not initialized");
-    }
-    return pool;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    spyClient = new SpyPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
 
   beforeEach(async () => {
     const db = requirePool();
@@ -368,7 +354,7 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
        VALUES ($1, $2, $3, 'Seed Deal', 50000)`,
       [DEAL_ONE_ID, ORG_ALPHA_ID, MEMBER_ADMIN_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(db);
   });
 
   it("fuses 4 sequential cross-await reads (including .map() set token & arbitrary JS function check) into 1 wire RTT", async () => {
@@ -458,6 +444,45 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
       [ORG_ALPHA_ID],
     );
     expect(verifyRes.rows[0]?.credits).toBe(5);
+  });
+
+  it("replays each nested invocation with its own persisted UUID and timestamp in one RTT", async () => {
+    const session = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const pair = await createDealPair(session);
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session.metrics().roundTripsUsed).toBe(1);
+
+    const stored = await requirePool().query<{ id: string; createdAt: Date }>(
+      "SELECT id, created_at AS \"createdAt\" FROM deals WHERE title IN ('First', 'Second') ORDER BY title",
+    );
+    expect(stored.rows).toHaveLength(2);
+    expect(pair.map((deal) => deal.saved)).toEqual(stored.rows);
+    expect(pair.map(({ id, createdAt }) => ({ id, createdAt }))).toEqual(stored.rows);
+  });
+
+  it("keeps a UUID generated before the first lazily bound query", async () => {
+    const session = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const result = await new IocPrivateFieldService(session).createDeal("Private");
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session.metrics().roundTripsUsed).toBe(1);
+    const stored = await requirePool().query<{ id: string }>(
+      "SELECT id FROM deals WHERE title = 'Private'",
+    );
+    expect(stored.rows).toEqual([{ id: result.id }]);
+    expect(result.saved?.id).toBe(result.id);
+  });
+
+  it("runs a marked async helper once between two stages using the hydrated row", async () => {
+    const session = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const calls: string[] = [];
+    const result = await renameDeal(session, (title) => {
+      calls.push(title);
+      return Promise.resolve(`Updated ${title}`);
+    });
+    expect(calls).toEqual(["Seed Deal"]);
+    expect(result).toEqual({ title: "Updated Seed Deal" });
+    expect(spyClient.executedSql).toHaveLength(2);
+    expect(session.metrics().history[1]?.allowanceReason).toBe("fused:stage-2");
   });
 
   it("fuses Kysely cross-await reads, early-return guards, and updates via 'use singletrip' directive in 1 wire RTT", async () => {

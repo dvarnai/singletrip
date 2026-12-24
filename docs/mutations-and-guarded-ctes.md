@@ -78,6 +78,8 @@ When an early guard fails (for example `"_st_g0"` session validation returns `fa
 
 ---
 
+For raw `SingleTripPgClient` writes with `RETURNING`, proxied results preserve the same PostgreSQL text parsers as proxied reads. This also applies to the returned steps in a transformed plan. Low-level step factories retain their explicit projection and decoder settings.
+
 ## PostgreSQL CTE Snapshot Rules
 
 All CTEs inside a single `WITH` statement share the **same pre-statement MVCC table snapshot**:

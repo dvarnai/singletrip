@@ -4,7 +4,7 @@ import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
 import { quotePgIdent } from "./pg-fuse-guard-compiler.ts";
 import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
-import { parseSimplePgSelect } from "./pg-simple-select-parser.ts";
+import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
 import type { GuardReusePlan } from "./types/guard-reuse-plan.ts";
 import type { SimplePgSelectAst } from "./types/simple-pg-select-ast.ts";
 
@@ -133,7 +133,7 @@ export function planReadEnvelopeGuardReuse(
     if (item.label.startsWith("guard:") || (item.columnCastModes?.length ?? 0) > 0) {
       continue;
     }
-    const ast = parseSimplePgSelect(item.payload.sql, item.payload.params);
+    const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
     if (ast && isBoundedToSingleRow(ast, schemaMeta)) {
       candidateReads.push({ index: idx, ast, params: item.payload.params });
     }
@@ -159,7 +159,7 @@ export function planReadEnvelopeGuardReuse(
     if (!item.label.startsWith("guard:")) {
       continue;
     }
-    const gAst = parseSimplePgSelect(item.payload.sql, item.payload.params);
+    const gAst = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
     if (!gAst) {
       continue;
     }

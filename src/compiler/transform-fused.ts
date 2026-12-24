@@ -3,11 +3,10 @@ import {
   classifyStatementAwaitKind,
   partitionFusedStatements,
 } from "./cfg-stage-partitioner.ts";
-import {
-  applyTextPatches,
-  emitMultiStageBody,
-  lowerStageStatements,
-} from "./stage-code-emitter.ts";
+import { emitMultiStageBody } from "./multi-stage-emitter.ts";
+import { buildPatchedSourceMap } from "./source-map-v3.ts";
+import { applyTextPatches, lowerStageStatements } from "./stage-code-emitter.ts";
+import type { CompilerDiagnostic } from "./types/compiler-diagnostic.ts";
 import type { TextEditPatch } from "./types/text-edit-patch.ts";
 import type { TransformFusedOptions } from "./types/transform-fused-options.ts";
 import type { TransformFusedResult } from "./types/transform-fused-result.ts";
@@ -81,7 +80,60 @@ function extractParamExpressions(params: readonly ts.ParameterDeclaration[]): st
   return `[${names.join(", ")}]`;
 }
 
+function buildSingleStageBodyPatch(options: {
+  readonly body: ts.Block;
+  readonly single: {
+    readonly statements: readonly ts.Statement[];
+    readonly hasWrites: boolean;
+  };
+  readonly targetName: string;
+  readonly sourceLocation: string;
+  readonly thisExpr: string;
+  readonly paramsArrayExpr: string;
+  readonly bodyOpenOrigLine: number;
+  readonly bodyCloseOrigLine: number;
+  readonly sourceFile: ts.SourceFile;
+  readonly fullCode: string;
+  readonly isTsFile: boolean;
+}): { readonly patch: TextEditPatch; readonly needsRuntimeImport: boolean } {
+  const lowered = lowerStageStatements({
+    statements: options.single.statements,
+    hasWrites: options.single.hasWrites,
+    sourceFile: options.sourceFile,
+    fullCode: options.fullCode,
+    isTsFile: options.isTsFile,
+    wrapEarlyReturnForMultiStage: false,
+  });
+  const headerLines = [
+    "{",
+    `  return __stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {`,
+    '    marker: "__singletrip_compiled__",',
+    `    targetName: ${JSON.stringify(options.targetName)},`,
+    `    sourceLocation: ${JSON.stringify(options.sourceLocation)},`,
+    `    hasWrites: ${String(options.single.hasWrites)},`,
+    "    execute: async (_this, _args, __st) => {",
+  ];
+  const footerLines = ["    },", "  });", "}"];
+  const bodyLines = lowered.code.split("\n");
+  const replacement = [...headerLines, ...bodyLines, ...footerLines].join("\n");
+  const lineMappings: (number | null)[] = [
+    ...headerLines.map(() => options.bodyOpenOrigLine),
+    ...bodyLines.map((_, idx) => lowered.lineMappings[idx] ?? options.bodyOpenOrigLine),
+    ...footerLines.map(() => options.bodyCloseOrigLine),
+  ];
+  return {
+    patch: {
+      start: options.body.getStart(options.sourceFile),
+      end: options.body.getEnd(),
+      replacement,
+      lineMappings,
+    },
+    needsRuntimeImport: true,
+  };
+}
+
 function compileTargetFunctionBody(options: {
+  readonly diagnostics: CompilerDiagnostic[];
   readonly fnNode:
     | ts.MethodDeclaration
     | ts.FunctionDeclaration
@@ -119,6 +171,7 @@ function compileTargetFunctionBody(options: {
     options.sourceFile,
     options.fileName,
     options.maxStages,
+    options.diagnostics,
   );
   const fusedStages = partitions.filter((part) => part.kind === "fused-stage");
   if (fusedStages.length === 0) {
@@ -137,43 +190,40 @@ function compileTargetFunctionBody(options: {
     options.sourceFile.getLineAndCharacterOfPosition(
       options.fnNode.getStart(options.sourceFile),
     ).line + 1;
+  const bodyOpenOrigLine = options.sourceFile.getLineAndCharacterOfPosition(
+    options.body.getStart(options.sourceFile),
+  ).line;
+  const bodyCloseOrigLine = options.sourceFile.getLineAndCharacterOfPosition(
+    options.body.getEnd(),
+  ).line;
   const sourceLocation = `${options.fileName}:${String(line)}`;
   const thisExpr = ts.isArrowFunction(options.fnNode) ? "undefined" : "this";
   const paramsArrayExpr = extractParamExpressions(options.fnNode.parameters);
 
   if (partitions.length === 1 && partitions[0]?.kind === "fused-stage") {
-    const single = partitions[0];
-    const loweredBody = lowerStageStatements({
-      statements: single.statements,
-      hasWrites: single.hasWrites,
+    return buildSingleStageBodyPatch({
+      body: options.body,
+      single: partitions[0],
+      targetName: options.targetName,
+      sourceLocation,
+      thisExpr,
+      paramsArrayExpr,
+      bodyOpenOrigLine,
+      bodyCloseOrigLine,
       sourceFile: options.sourceFile,
       fullCode: options.fullCode,
       isTsFile: options.isTsFile,
-      wrapEarlyReturnForMultiStage: false,
     });
-    const replacement =
-      `{\n  return __stExecFuse(${thisExpr}, ${paramsArrayExpr}, {\n` +
-      `    marker: "__singletrip_compiled__",\n` +
-      `    targetName: ${JSON.stringify(options.targetName)},\n` +
-      `    sourceLocation: ${JSON.stringify(sourceLocation)},\n` +
-      `    hasWrites: ${String(single.hasWrites)},\n` +
-      `    execute: async (_this, _args, __st) => {\n${loweredBody}\n    },\n  });\n}`;
-    return {
-      patch: {
-        start: options.body.getStart(options.sourceFile),
-        end: options.body.getEnd(),
-        replacement,
-      },
-      needsRuntimeImport: true,
-    };
   }
 
-  const multiStageReplacement = emitMultiStageBody({
+  const multiStage = emitMultiStageBody({
     partitions,
     targetName: options.targetName,
     sourceLocation,
     thisExpr,
     paramsArrayExpr,
+    bodyOpenOrigLine,
+    bodyCloseOrigLine,
     sourceFile: options.sourceFile,
     fullCode: options.fullCode,
     isTsFile: options.isTsFile,
@@ -183,13 +233,15 @@ function compileTargetFunctionBody(options: {
     patch: {
       start: options.body.getStart(options.sourceFile),
       end: options.body.getEnd(),
-      replacement: multiStageReplacement,
+      replacement: multiStage.code,
+      lineMappings: multiStage.lineMappings,
     },
     needsRuntimeImport: true,
   };
 }
 
 function collectFusedTargetPatches(options: {
+  readonly diagnostics: CompilerDiagnostic[];
   readonly sourceFile: ts.SourceFile;
   readonly fullCode: string;
   readonly fileName: string;
@@ -225,6 +277,7 @@ function collectFusedTargetPatches(options: {
     }
     processedBodies.add(fnNode.body);
     const compiled = compileTargetFunctionBody({
+      diagnostics: options.diagnostics,
       fnNode,
       body: fnNode.body,
       targetName,
@@ -290,10 +343,11 @@ export function transformSingleTripFused(
   options?: TransformFusedOptions,
 ): TransformFusedResult {
   if (!code.includes("fused") && !code.includes("use singletrip")) {
-    return { code, transformed: false, diagnostics: [] };
+    return { code, map: null, transformed: false, diagnostics: [] };
   }
 
   const fileName = options?.fileName ?? "anonymous.ts";
+  const emitMap = options?.sourcemap ?? true;
   const isTsFile = /\.[cm]?tsx?$/iu.test(fileName);
   const runtimeImport = options?.runtimeImportSpecifier ?? "singletrip";
   const sourceFile = ts.createSourceFile(
@@ -305,7 +359,9 @@ export function transformSingleTripFused(
   );
 
   const fileDirectiveMaxStages = parseDirectiveMaxStages(sourceFile.statements[0]);
+  const diagnostics: CompilerDiagnostic[] = [];
   const { patches, needsRuntimeImport } = collectFusedTargetPatches({
+    diagnostics,
     sourceFile,
     fullCode: code,
     fileName,
@@ -314,7 +370,7 @@ export function transformSingleTripFused(
   });
 
   if (patches.length === 0) {
-    return { code, transformed: false, diagnostics: [] };
+    return { code, map: null, transformed: false, diagnostics: [] };
   }
 
   const importHeader = `import { executeCompiledFusePlan as __stExecFuse, fuseGuard as __stGuard } from ${JSON.stringify(runtimeImport)};\n`;
@@ -322,22 +378,31 @@ export function transformSingleTripFused(
   const insertOffset =
     fileDirectiveMaxStages !== null && firstStmt ? firstStmt.getEnd() + 1 : 0;
 
-  const allPatches = needsRuntimeImport
+  const allPatches: readonly TextEditPatch[] = needsRuntimeImport
     ? [
         ...patches,
         {
           start: Math.min(insertOffset, code.length),
           end: Math.min(insertOffset, code.length),
           replacement: importHeader,
+          lineMappings: [null, null],
         },
       ]
     : patches;
 
   const bodyPatched = applyTextPatches(code, allPatches);
+  const map = emitMap
+    ? buildPatchedSourceMap({
+        originalCode: code,
+        patches: allPatches,
+        fileName,
+      })
+    : null;
 
   return {
     code: bodyPatched,
+    map,
     transformed: true,
-    diagnostics: [],
+    diagnostics: diagnostics.sort((left, right) => left.line - right.line),
   };
 }

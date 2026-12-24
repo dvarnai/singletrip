@@ -1,0 +1,46 @@
+---
+name: singletrip-debug
+description: >-
+  Diagnose and fix singletrip 1-RTT round-trip budget errors, @fused / "use singletrip"
+  AST compiler barriers, V3 source map mappings, and generated PostgreSQL CTE or JSON
+  envelope SQL. Use whenever debugging UnfusableBarrierError, RoundTripBudgetExceededError,
+  UntransformedFuseError, GuardRejectedError, unexpected query counts, or inspecting
+  compiled singletrip code and SQL plans.
+---
+
+# Debugging `singletrip` Fused Queries, Source Maps, & 1-RTT Budgets
+
+Follow this workflow to inspect what `singletrip/compiler` and `singletrip/pg` emit and resolve round-trip or fusion errors without weakening the 1-RTT architecture unnecessarily.
+
+## 1. Inspect `@fused` / `"use singletrip"` Compilation & V3 Source Maps
+
+Run the bundled inspection script against any `.ts` or `.js` file containing `@fused` or `"use singletrip"`:
+
+```bash
+node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
+```
+
+- **If compilation fails with `UnfusableBarrierError`:** Read the printed `location` (`file:line`) and consult [error-playbook.md](./references/error-playbook.md) to determine whether to push the logic into SQL (`1 RTT`) or annotate `@fused({ maxStages: 2 })`.
+- **If compilation succeeds:** Verify:
+  - `hasWrites: true` is present whenever the method mutates data (ensuring preceding `if (...) throw/return` blocks lower into `__st.registerGuard(...)` SQL CTE guards).
+  - Post-`await` pure JavaScript formatting/loops sit _below_ `if (__st.isCapturing) { return undefined as never; }` so they only execute on hydrated replay rows.
+  - Decoded V3 source-map lines map `throw` / `await` statements back to their exact 1-based original lines.
+
+## 2. Capture & Inspect Generated PostgreSQL SQL + `EXPLAIN ANALYZE`
+
+1. Wrap the `pg` pool/client in a lightweight query recorder (recording `{ text, values }`) or check `session.metrics()` (`roundTripsUsed`, `statementsExecuted`, `logicalStatements`, `deduplicatedStatements`, `history[i].labels`).
+2. Locate provenance markers in the captured SQL:
+   - `/* singletrip:fuse <file>:<line> */` identifies the originating `@fused` method.
+   - `"_st_g0_L<line>"` identifies the exact `if (...)` guard line in TypeScript.
+   - `"_st_shared_r*"` confirms Pass 2 guard-from-read CTE sharing.
+   - `WHERE "table"."pk" = ANY($1)` confirms Pass 3 PK point-lookup coalescing.
+3. Run `EXPLAIN (ANALYZE, FORMAT JSON)` against a disposable PostgreSQL 16 container when verifying index seeks, `One-Time Filter` write gating (`Actual Loops: 0` on failed guards), or Pass 4 partition pruning.
+
+## 3. Resolve Errors Conservatively
+
+Consult [error-playbook.md](./references/error-playbook.md) for specific error classes (`RoundTripBudgetExceededError`, `UnfusableBarrierError`, `UntransformedFuseError`, `InteractiveTransactionForbiddenError`, `GuardRejectedError`).
+
+**Hard Guardrails:**
+
+- Never bypass `maxRoundTrips: 1` globally when `Promise.all`, `CoalescingRepository`, `session.mutate`, or `@fused` can keep the endpoint in `1 RTT`.
+- Only use `@fused({ maxStages: 2 })` or `session.withAdditionalBudget(1, "<explicit-reason>", ...)` when an external non-SQL async boundary (`fetch`, WebCrypto, password hashing, R2/S3/Stripe) genuinely sits between two database operations.

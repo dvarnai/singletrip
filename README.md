@@ -1,63 +1,68 @@
 # singletrip
 
-An opinionated, **ORM-agnostic 1-RTT database framework** built directly on **`node-postgres` (`pg`)**, with **first-party Drizzle ORM** (`singletrip/drizzle`), **Cloudflare Workers + Hyperdrive** (`singletrip/cloudflare`), and **Hono / `itty-router` / Express** support.
+Batch small PostgreSQL queries from different services into one driver call. The default request budget is **one round trip**. A second unbudgeted call raises `RoundTripBudgetExceededError`, so a new sequential dependency is visible during development.
 
-Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`SingleTripPgClient`)**, **any** SQL builder or ORM that speaks `node-postgres` (raw `pg`, Kysely, Knex, Drizzle) automatically fuses concurrent reads into **1 round trip** and enforces the `maxRoundTrips: 1` budget—while `singletrip/drizzle` adds zero-`.toSQL()` first-party Drizzle ergonomics on top of official `drizzle-orm/node-postgres`.
+## Getting started
 
----
+Install `singletrip` as an ESM dependency. The package ships JavaScript and TypeScript declarations for all nine entrypoints. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
 
-## Why `singletrip` Exists
+```sh
+npm install singletrip
+# Add the peers for the features you use
+npm install drizzle-orm@^0.45.0
+npm install --save-dev typescript@^5.7.2
+```
 
-Running an API on **Cloudflare Workers** backed by a single-region PostgreSQL database (PlanetScale Postgres, Neon, Supabase, RDS) via **Cloudflare Hyperdrive** exposes a harsh latency bottleneck:
+`pg` is included. Only `singletrip/drizzle` needs Drizzle. Install TypeScript wherever the compiler runs, including at runtime if you preload `singletrip/register`. The HTTP adapters work with your router and session factory.
 
-- **Hyperdrive eliminates connection handshakes, _not_ query round trips.** Hyperdrive keeps warm regional connection pools near your database so your Worker doesn't pay `5–7` TCP + TLS + Postgres auth round trips on cold connect—**but every uncached SQL statement still pays a full speed-of-light WAN round trip between the edge Worker and your database region** (`~35–120 ms` per RTT outside the database's home region).
-- **Clean layered backend code turns into a `300–600 ms` waterfall at the edge.** A typical authenticated endpoint easily performs `5–7` sequential round trips:
-  1. Auth middleware checks session / tenant membership (`RTT #1`)
-  2. Service loads primary record (`RTT #2`), runs a JS check
-  3. Service loads dependent tenant/quota record (`RTT #3`), runs a JS check
-  4. `db.transaction()` executes `BEGIN` (`RTT #4`) -> `INSERT` (`RTT #5`) -> `UPDATE` (`RTT #6`) -> `COMMIT` (`RTT #7`)
-     On a co-located server (`0.3 ms` per RTT), `7 RTTs` costs `~2 ms` and nobody notices. Over Worker <-> Hyperdrive <-> single-region Postgres (`70 ms` per RTT), those same `7 RTTs` burn **`~490 ms` of pure network wait time** while holding scarce pooled Hyperdrive connections and row locks open across WAN hops.
+```ts
+import pg from "pg";
+import { adaptNodePgPool, createPgSession } from "singletrip/pg";
 
-`singletrip` enforces a hard **`1-RTT` request budget (`maxRoundTrips: 1`)** by collapsing lazy auth guards, DataLoader repository lookups, concurrent queries across heterogeneous ORMs, cross-`await` sequential reads/guards (`@fused`), and multi-table mutations into **one atomic PostgreSQL round trip**.
+const pool = new pg.Pool(); // Reuse across requests in a Node server.
 
----
+export async function summary(orgId: string) {
+  const session = createPgSession({ client: adaptNodePgPool(pool) });
+  const [org, deals] = await Promise.all([
+    session.db.query("SELECT name FROM organizations WHERE id = $1", [orgId]),
+    session.db.query("SELECT count(*) AS total FROM deals WHERE org_id = $1", [orgId]),
+  ]);
+  return {
+    org: org.rows[0],
+    total: deals.rows[0]?.total,
+    trips: session.metrics().roundTripsUsed,
+  };
+}
+```
 
-## Compromises & Trade-Offs We Intentionally Accept
+## When batching pays off
 
-Reducing database round trips to `1` across an edge-to-origin link is not free. `singletrip` makes explicit, opinionated trade-offs that favor **Cloudflare Workers + Hyperdrive + remote Postgres** over traditional stateful server patterns:
+Start with the session, `Promise.all` and the budget. This works best for small, independent reads that share a connection when network latency matters. Parallel `pg` with multiple warm connections can be faster. A single hand-written join or combined query can be cheaper when the data access already belongs in one place. Large results pay for PostgreSQL materialization, text encoding and client decoding.
 
-1. **No Interactive `BEGIN ... COMMIT` Transactions (`InteractiveTransactionForbiddenError`)**
-   - You cannot open an interactive transaction (`db.transaction(...)`), run arbitrary JavaScript or `fetch()` calls mid-transaction, and `COMMIT` later.
-   - Instead, multi-step writes and preconditions must compile into single-statement **Guarded CTEs** (`session.mutate(...)` or `@fused`). This keeps lock hold duration sub-millisecond inside PostgreSQL and works cleanly with **Hyperdrive transaction-mode connection pooling** (where consecutive statements aren't guaranteed the same backend connection unless pinned to a transaction).
-2. **Fused Envelopes Bypass Hyperdrive's Per-Query Edge Cache**
-   - Hyperdrive can cache identical standalone read-only `SELECT` queries at the edge. Packing user-specific auth guards + multiple reads into a composite JSON/CTE envelope cuts uncached origin trips from `N -> 1`, **at the cost of making that composite query uncacheable by Hyperdrive** (note: when Pass 1 deduplicates a batch down to a single read, `singletrip` intentionally unwraps the JSON envelope into a plain `SELECT` so Hyperdrive _can_ still cache it). High-hit-rate public catalog queries are better served via edge cache (`caches.default` / KV) or an isolated cacheable read than fused with per-user state.
-3. **PostgreSQL JSON Serialization CPU vs. Network RTT Latency**
-   - Fusing heterogeneous queries into one statement uses PostgreSQL `row_to_json` / `json_agg` / `json_object_agg` (plus stringification for `> 15`-digit 64-bit `bigint`s), trading `~0.1–0.5 ms` of database CPU and slightly larger JSON wire framing to save `35–120 ms` per eliminated network hop. That is a `~100x` win over Hyperdrive/WAN, **but the wrong trade-off** for `0.1 ms` Unix-socket localhost databases at extreme CPU saturation or multi-megabyte bulk streaming queries.
-4. **PostgreSQL Pre-Statement MVCC Snapshot Semantics Inside CTEs**
-   - Every CTE inside a single `WITH` statement observes the **same pre-statement table snapshot**. Step B cannot `SELECT FROM "deals"` expecting to see rows inserted into `"deals"` by Step A in the same 1-RTT plan—it must reference Step A's `.returning()` output or share client-generated IDs upfront.
-5. **Client-Side UUIDv7 Primary Keys Instead of `SERIAL` / `gen_random_uuid()`**
-   - Inserting parent and child rows (`deals` + `line_items` + `audit_logs`) in 1 RTT means you cannot wait for the database to generate and return an auto-increment `SERIAL` ID first. Application entities are expected to generate monotonic, B-tree-friendly RFC 9562 UUIDv7 IDs on the client (`generateUuidV7` / `primaryUuidV7`).
-6. **Lazy `0-RTT` Auth Defers DB Revocation Checks Until the First Query**
-   - `session.addContextGuard(...)` runs in `0 RTT` during middleware and attaches the SQL check to your route's first read or mutation (`1 RTT` total instead of `2`). Consequently, code executing _before_ your first DB call runs prior to database-level session/role verification: any route that triggers an external side effect first (Stripe, email, R2 upload) **must** explicitly call `await session.verifyContextGuards()` (`1` upfront RTT).
-7. **Compile-Time Subset & In-Memory Capture Replay for `@fused`**
-   - Cross-`await` fusion (`@fused` / `"use singletrip"`) requires a build plugin (`singletrip/compiler`) or Node loader (`singletrip/register`), runs the function body twice in memory (`0`-I/O symbolic proxy capture + hydrated replay), and **forbids dynamic SQL control flow** (`for`/`while` loops containing `await`, `if/else` branching across different SQL queries, or JS string/math transformations fed into downstream SQL parameters). Genuine multi-trip flows (`read user -> await argon2.verify(...) -> insert session`) must explicitly opt into `@fused({ maxStages: 2 })` or `session.withAdditionalBudget(...)`.
-8. **Loud Budget Failures Instead of Silent Waterfalls**
-   - Sequential unbudgeted queries throw `RoundTripBudgetExceededError` at runtime instead of silently degrading latency. Integrating legacy multi-query code requires either refactoring to fused patterns or consciously raising `maxRoundTrips` / wrapping sections in `withAdditionalBudget`.
+Run `npm run benchmark:reads` in a checkout with Docker. It checks row equality and reports dispatches, median and p95 elapsed time for sequential `pg`, parallel `pg`, singletrip and one hand-written query. In one local PostgreSQL 16 run, three one-row reads with a simulated 35 ms delay per dispatch took 140, 47, 47 and 46 ms respectively at the median. With 500 rows per read and no delay they took 2.13, 1.07, 4.58 and 1.32 ms. Timer delays are approximate. These figures describe a single local run and cannot predict WAN or Hyperdrive performance under load.
 
----
+## Contracts and limits
+
+- **Session lifetime.** Create one session per request. Concurrent reads can share a bounded microtask window. An idle pool lease cannot hold up the event loop. `withAdditionalBudget` grants expire on callback completion or failure. Eager verification can separately authorize a follow-up trip.
+- **Failures.** A failed batch loader rejects that loader’s waiters. Failed preparation leaves the budget untouched. A failed dispatch consumes a trip. A throwing custom field parser rejects only its caller.
+- **Results.** `SingleTripPgClient` preserves PostgreSQL text types and applies each caller's parsers after sharing rows. This includes `bigint` and `numeric` strings, dates, positional duplicates and custom `getTypeParser` callbacks. Mixed literal/parameter `IN` lists, explicit casts and qualified tables bypass semantic matching. Exact SQL can still share work.
+- **Writes.** Interactive transactions are forbidden. Use `session.mutate` for a guarded statement, client-generated UUIDv7 IDs for related inserts, and `RETURNING` to observe changed rows. A single statement uses one snapshot. Enforce concurrent update invariants on the write itself.
+- **Guards.** Register lazy checks with `addContextGuard`. Check the outcome before using data. Call `verifyContextGuards` before privileged non-database work. Express treats cleanup as best effort on response close.
+- **Compatibility.** The proxy implements the query and lease subset used by the tested clients. Streaming cursors and interactive transactions are unsupported. The Drizzle adapter checks its prepared-query hooks at runtime and raises `UnsupportedCapabilityError` on incompatible shapes.
 
 ## Documentation
 
-- [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
+- [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, typed row transport, and DataLoader coalescing.
 - [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard-from-read 1-row CTE reuse, zero-repo PK auto-coalescing, and cross-CTE composite-key/partition pushdown.
 - [Cross-`await` Query Fusion (`@fused` & `"use singletrip"`)](./docs/cross-await-fusion.md) — Zero-indentation compile-time + symbolic CTE lowering of sequential `READ -> CHECK -> READ / WRITE` TypeScript into 1-RTT SQL across Drizzle, Kysely, and raw `pg`.
+- [Debugging, Source Maps, & SQL Provenance](./docs/debugging-and-sourcemaps.md) — Zero-dependency V3 VLQ source maps across Vite/Rollup/esbuild/`singletrip/register`, `/* singletrip:fuse file:line */` SQL markers, `Server-Timing` telemetry, and the [`singletrip-debug` Agent Skill](https://github.com/dvarnai/singletrip/blob/main/.agents/skills/singletrip-debug/SKILL.md).
 - [Eliminating `READ -> CHECK -> READ / WRITE` Waterfalls](./docs/eliminating-waterfalls.md) — Backwards compatibility for legacy multi-RTT flows and 5 patterns for refactoring sequential JS checks into 1-RTT SQL guards and fused reads.
 - [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
 - [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard` (accepting raw SQL, Drizzle, or Kysely queries), and eager `verifyContextGuards`.
 - [HTTP Framework Adapters (Hono, itty-router, Express)](./docs/http-frameworks.md) — First-class request lifecycle, lazy/eager auth middlewares, `GuardRejectedError` status mapping, and `Server-Timing` RTT headers.
 - [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Monotonic client-side UUIDv7 generation (`generateUuidV7` & `primaryUuidV7`).
 - [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
-- [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, 6-layer boundaries, and automated documentation sync rules.
+- [Contributor & Agent Rules](https://github.com/dvarnai/singletrip/blob/main/AGENTS.md) — Hard quality gates, 6-layer boundaries, and automated documentation sync rules.
 
 ---
 
@@ -69,7 +74,7 @@ Hand `pgSession.db` (`SingleTripPgClient`) or `pgSession.db.asPgPool()` to Kysel
 
 ```ts
 import { Kysely, PostgresDialect } from "kysely";
-import { adaptNodePgPool, createPgSession, pgSql } from "singletrip/pg";
+import { adaptNodePgPool, createPgSession } from "singletrip/pg";
 
 const pgSession = createPgSession({ client: adaptNodePgPool(pool) });
 
@@ -102,7 +107,7 @@ const outcome = await pgSession.readWithGuards({}, () =>
 ```ts
 import { and, eq, gt, sql } from "drizzle-orm";
 import { openHyperdriveSession } from "singletrip/cloudflare";
-import { DrizzleTableRepository, primaryUuidV7, withDrizzle } from "singletrip/drizzle";
+import { withDrizzle } from "singletrip/drizzle";
 import { createHonoSingleTrip } from "singletrip/hono";
 
 const st = createHonoSingleTrip({
@@ -115,7 +120,7 @@ app.use("*", st.middleware);
 app.post("/api/deals", async (c) => {
   const session = st.getSession(c);
 
-  // 1-RTT atomic Guarded CTE: evaluates auth + quota guards, inserts deal, debits credit
+  // 1-RTT atomic Guarded CTE: evaluates the quota guard, inserts deal, debits credit
   const results = session.unwrap(
     await session.mutate({
       guards: {
@@ -142,94 +147,59 @@ app.post("/api/deals", async (c) => {
 });
 ```
 
-### Style C: Sequential `async/await` Fusion (`@fused`, `"use singletrip"`, `singletrip/compiler`, & `singletrip/register`)
+### Style C — Experimental cross-`await` fusion
 
-Enable `singleTripVitePlugin()` / `singleTripEsbuildPlugin()` from `singletrip/compiler`—or run plain Node.js with `node --import singletrip/register server.ts` (zero bundler required)—and write normal sequential `READ -> JS CHECK -> DEPENDENT READ -> WRITE` TypeScript with IoC-injected or parameter sessions, compiled automatically into **1 atomic Guarded CTE round trip**:
+Use `singleTripVitePlugin()`, `singleTripEsbuildPlugin()`, `singleTripRollupPlugin()` or `node --import singletrip/register`. This example uses a Kysely instance bound to the session pool, as in Style A. The integration suite runs this function against PostgreSQL and checks the number of driver calls.
 
 ```ts
-import { eq, sql } from "drizzle-orm";
-import { fused } from "singletrip";
-
-@fused
-export class BillingService {
-  public async debitOrgForDeal(session: AppSession, dealId: string, cost: number) {
-    const deal = await session.db.query.deals.findFirst({ where: eq(deals.id, dealId) });
-    if (!deal) {
-      throw new NotFoundError();
-    }
-
-    const org = await session.db.query.organizations.findFirst({
-      where: eq(organizations.id, deal.orgId),
-    });
-    if (!org || org.credits < cost) {
-      throw new ConflictError("Insufficient credits");
-    }
-
-    const [updated] = await session.db
-      .update(organizations)
-      .set({ credits: sql`${organizations.credits} - ${cost}` })
-      .where(eq(organizations.id, org.id))
-      .returning();
-
-    return { deal, updated };
+async function kyselyDebitWithDirective(
+  kysely: Kysely<KyselyDb>,
+  dealId: string,
+  cost: number,
+) {
+  "use singletrip";
+  const deal = await kysely
+    .selectFrom("deals")
+    .select(["id", "org_id", "title"])
+    .where("id", "=", dealId)
+    .executeTakeFirst();
+  if (!deal) {
+    return { ok: false as const, reason: "missing_deal" as const };
   }
+
+  const org = await kysely
+    .selectFrom("organizations")
+    .select(["id", "credits"])
+    .where("id", "=", deal.org_id)
+    .executeTakeFirst();
+  if (!org || org.credits < cost) {
+    return { ok: false as const, reason: "insufficient_credits" as const };
+  }
+
+  const updated = await kysely
+    .updateTable("organizations")
+    .set((eb) => ({ credits: eb("credits", "-", cost) }))
+    .where("id", "=", org.id)
+    .returning(["id", "credits"])
+    .executeTakeFirst();
+
+  return { ok: true as const, dealTitle: deal.title, updated };
 }
 ```
 
-**What hits PostgreSQL over the wire (`1 RTT`, `0` interactive `BEGIN`/`COMMIT`):**
-
-```sql
-/* singletrip:fuse DealCheckoutService.purchaseDeal */
-WITH
-  "_st_r0" AS (
-    SELECT "id", "org_id", "title" FROM "deals" WHERE "deals"."id" = $1 LIMIT 1
-  ),
-  "_st_g0" AS (
-    SELECT (EXISTS(SELECT 1 FROM "_st_r0")) AS "ok"
-  ),
-  "_st_r1" AS (
-    -- Symbolic `deal.orgId` token lowered into a correlated CTE scalar reference:
-    SELECT "id", "active", "credits" FROM "organizations"
-    WHERE "organizations"."id" = (SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1) LIMIT 1
-  ),
-  "_st_g1" AS (
-    -- De Morgan negation of `if (!org || !org.active || org.credits < cost)`
-    SELECT CASE WHEN "_st_g0"."ok" THEN (
-      EXISTS(SELECT 1 FROM "_st_r1")
-      AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."active" IS TRUE)
-      AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."credits" >= $2)
-    ) ELSE false END AS "ok" FROM "_st_g0"
-  ),
-  "_st_guard_summary" AS (
-    SELECT (SELECT "ok" FROM "_st_g1") AS "all_passed"
-  ),
-  "_st_w2" AS (
-    -- Gated on _st_guard_summary.all_passed PLUS automatic TOCTOU WHERE pushdown:
-    UPDATE "organizations" SET "credits" = "organizations"."credits" - $3
-    WHERE ("organizations"."id" = (SELECT "_st_r1"."id" FROM "_st_r1" LIMIT 1))
-      AND (
-        (SELECT "all_passed" FROM "_st_guard_summary")
-        AND (true AND "organizations"."active" IS TRUE AND "organizations"."credits" >= $4)
-      )
-    RETURNING "id", "name", "active", "credits", "revenue_cents"
-  )
-SELECT
-  (SELECT "all_passed" FROM "_st_guard_summary") AS "ok",
-  json_build_array((SELECT "ok" FROM "_st_g0"), (SELECT "ok" FROM "_st_g1")) AS "guards",
-  ...
-```
-
-See [Cross-`await` Query Fusion](./docs/cross-await-fusion.md) and [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) for full before/after generated SQL examples across all 4 optimizer passes.
-
----
+A fused stage captures and replays its body. Nested calls keep separate UUIDs across replay. Unrecognized awaits are assumed replayable and can run twice. Check `transformSingleTripFused(...).diagnostics` and mark external work with `/* @singletrip-barrier */` and an appropriate stage budget, or keep it outside fusion. See [Cross-await fusion](./docs/cross-await-fusion.md) for the execution model and limits.
 
 ## Public Exports Summary
+
+**Application API.** Start with session factories, `session.db`, guards, mutation steps, UUID helpers, repositories, metrics, and HTTP or platform adapters. Changes to these contracts should include an installed-consumer check and a behavior test.
+
+**Advanced API.** The coordinator, connector hooks, fingerprint and SQL helpers, symbolic proxies, compiler and source-map utilities are for extensions or experimentation. Pin and test your integration when upgrading. Existing imports remain available. Custom connectors should type `executeReadBatch` as returning an array of row arrays and implement `fingerprintReadSql` or `canonicalizeRead` to opt in to sharing equivalent reads.
 
 ### `singletrip` (ORM-Agnostic & DB-Agnostic Core)
 
 - `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
 - `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
-- `deduplicatePendingReads`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `hasVolatileSqlFunction` — Batch-level Common Subexpression Elimination (Pass 1) and volatile SQL detection.
+- `deduplicatePendingReads`, `computeReadItemDedupKey`, `adaptCanonicalAstRows`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `serializeParamValue`, `hasVolatileSqlFunction` — AST-canonical + lexical batch read deduplication (Pass 1), row/column remapping, and volatile SQL detection.
 - `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `tryDiscoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, IoC/parameter session discovery, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
 - `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
 - `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`.
@@ -237,9 +207,9 @@ See [Cross-`await` Query Fusion](./docs/cross-await-fusion.md) and [Batch & CTE 
 ### `singletrip/pg` (ORM-Agnostic `node-postgres` Engine)
 
 - `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool` — Pure `pg` session & pool constructors.
-- `SingleTripPgClient` — Drop-in `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads from any ORM and blocks `BEGIN` transactions.
+- `SingleTripPgClient` — `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads and blocks `BEGIN` transactions.
 - `pgSql` & `PgRawStepFactory` — Parameterized SQL template tag and raw CTE mutation step factory.
-- `PostgresConnector`, `introspectPgSchemaMetadata`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `parseSimplePgSelect`, `planReadEnvelopeGuardReuse`, `planPkPointLookupCoalescing`, `propagateCompositeKeyPredicates`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
+- `PostgresConnector`, `canonicalizePgReadPayload`, `introspectPgSchemaMetadata`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `parseSimplePgSelect`, `planReadEnvelopeGuardReuse`, `planPkPointLookupCoalescing`, `propagateCompositeKeyPredicates`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
 
 ### `singletrip/drizzle` (First-Party Drizzle ORM Layer)
 
@@ -259,14 +229,18 @@ See [Cross-`await` Query Fusion](./docs/cross-await-fusion.md) and [Batch & CTE 
 
 ### `singletrip/compiler` & `singletrip/register` (Cross-`await` AST Compiler, Bundler Plugins, & Node Loader Hook)
 
-- `singletrip/compiler`: `transformSingleTripFused`, `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`, `registerSingleTripHooks`.
+- `singletrip/compiler`: `transformSingleTripFused`, `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`, `registerSingleTripHooks`, `composeV3SourceMaps`, `decodeSourceMapLines`, `encodeInlineSourceMapComment`.
 - `singletrip/register`: Zero-bundler Node.js ESM `--import` hook (`node --import singletrip/register server.ts`, also re-exporting `registerSingleTripHooks`) that compiles `@fused` Stage-3 classes and `"use singletrip"` `.ts`/`.js` modules on import via `module.registerHooks`.
 
 ---
 
 ## Quality Commands
 
+Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source.
+
 ```bash
+npm run build              # ESM JavaScript and declarations
+npm run test:package       # Packed-consumer smoke test
 npm run check:strict       # TypeScript strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes
 npm run lint               # ESLint strictTypeChecked + stylisticTypeChecked (--max-warnings=0)
 npm run format:check       # Prettier verification

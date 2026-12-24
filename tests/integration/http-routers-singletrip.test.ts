@@ -1,14 +1,10 @@
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { and, eq, gt } from "drizzle-orm";
 import express from "express";
 import { Hono } from "hono";
 import { AutoRouter } from "itty-router";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { adaptNodePgPool } from "../../src/connectors/pg/index.ts";
+import { beforeEach, describe, expect, it } from "vitest";
 import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import { createExpressSingleTrip } from "../../src/http/express/index.ts";
 import { createHonoSingleTrip } from "../../src/http/hono/index.ts";
@@ -17,38 +13,8 @@ import type { InferDatabaseSession } from "../../src/index.ts";
 import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import { DealRepository, OrganizationRepository } from "../fixtures/crm-repositories.ts";
 import { CRM_DDL, crmSchema, members, organizations } from "../fixtures/crm-schema.ts";
-
-class CountingPgClient implements PgDriverClient {
-  public readonly executedSql: string[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.executedSql.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.executedSql.push(config.text);
-    return this.adapted.query(config);
-  }
-}
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 function buildAppSession(client: PgDriverClient) {
   return createDrizzlePgSession({ client, schema: crmSchema });
@@ -104,37 +70,8 @@ function registerActorGuards(session: AppSession, actorId: string, orgId: string
 }
 
 describe("HTTP Framework Adapters: Hono, itty-router, and Express (Docker)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: CountingPgClient;
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("PostgreSQL test pool was not initialized.");
-    }
-    return pool;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    spyClient = new CountingPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
+  const { requirePool } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
 
   beforeEach(async () => {
     const activePool = requirePool();
@@ -155,7 +92,7 @@ describe("HTTP Framework Adapters: Hono, itty-router, and Express (Docker)", () 
          ($2, $3, 'viewer@alpha.test', 'viewer')`,
       [MEMBER_ADMIN_ID, MEMBER_VIEWER_ID, ORG_ALPHA_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(activePool);
   });
 
   it("integrates with Hono: 1-RTT lazy auth reads, GuardRejectedError 403 mutations, eager auth before R2, and Server-Timing headers", async () => {

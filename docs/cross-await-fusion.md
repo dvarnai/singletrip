@@ -4,6 +4,8 @@
 
 ---
 
+**Experimental.** Prefer explicit batching for independent reads. Fusion runs a capture pass with symbolic database rows and a replay pass with actual rows. Application code in the stage can execute twice. Keep I/O, logging, counters and other effects outside the stage. Use a fresh request-scoped session and deterministic control flow.
+
 ## 1. Zero-Indentation Developer Entrypoints
 
 ### A. Stage-3 `@fused` Class & Method Decorator
@@ -114,7 +116,7 @@ app.post("/api/orgs/debit", async (c) => {
 
 ## 2. Bundler Setup (`singletrip/compiler`)
 
-Enable the zero-runtime-weight compiler plugin in your bundler so `@fused` and `"use singletrip"` lower to `executeCompiledFusePlan` + `fuseGuard` calls at build time:
+Install the optional `typescript` peer (5.7.2 or later) where the transform runs. That includes the deployed Node process when using `singletrip/register`. Enable the compiler plugin in your bundler so `@fused` and `"use singletrip"` lower to `executeCompiledFusePlan` + `fuseGuard` calls at build time:
 
 ### Vite & Vitest (`singleTripVitePlugin`)
 
@@ -148,7 +150,7 @@ await build({
 
 ### Plain Node.js Without a Bundler (`singletrip/register`)
 
-For Node.js servers, CLIs, or scripts that do **not** use Vite, esbuild, or Rollup (Node.js >= 22.15), load `singletrip/register` via `--import` (or call `registerSingleTripHooks()` programmatically):
+For Node.js servers, CLIs, or scripts that do **not** use Vite, esbuild, or Rollup (Node.js 22.15+ on 22.x or 23.5+ on later lines), load `singletrip/register` via `--import` (or call `registerSingleTripHooks()` programmatically):
 
 ```bash
 node --import singletrip/register src/server.ts
@@ -169,13 +171,15 @@ If a `@fused` method runs _without_ compile-time transformation (for example in 
    - Property reads like `member.orgId` (scalar) or `dealList.map((d) => d.ownerId)` (set) emit `CteColumnToken` sentinels that pass straight through Drizzle, Kysely, `CoalescingRepository`, or raw `pg` into `compilePgFusePlan`, which substitutes `(SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1)` or `SELECT "_st_r0"."owner_id" FROM "_st_r0"` (for `IN` / `= ANY`).
    - ORM-agnostic column resolution maps `fieldToColumnMap`, `SessionOptions.columnNameResolver` (e.g. `camelToSnakeCase`), and automatic SQL projection snake_case detection.
 2. **Pure-Read Methods (`0` Writes):**
-   - All dependent reads fuse into **1 CTE round trip**, and the original JavaScript body (including arbitrary custom helper functions, closures, and error classes) replays verbatim in memory (`0ms`).
+   - All dependent reads fuse into **1 CTE round trip**, and the original JavaScript body (including arbitrary custom helper functions, closures, and error classes) replays in memory without another driver call.
 3. **Read-Guard-Write Methods (`1+` Writes):**
    - Every `if (<abortCondition>) throw/return` before a write is negated via De Morgan's laws into `FuseGuardAst` (`fuseGuard`), compiled into lazy `CASE WHEN` `_st_g*` CTEs, and gated on every `INSERT` / `UPDATE` / `DELETE` via `injectPgWriteGuardPredicate` + target-table TOCTOU `WHERE` predicate pushdown.
    - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
    - Because read CTE rows return in the same 1-RTT JSON envelope even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
 
-### Generated 1-RTT SQL Example (`DealCheckoutService.purchaseDeal`)
+The runtime allocates a capture session before executing the method, even if a private field only reveals the database coordinator on the first query. Each transformed method invocation gets a separate memoization scope in call order for recognized calls such as `generateUuidV7()`, `Date.now()` and `new Date()`. Repeated helper calls keep their own generated values on replay, independent of how many SQL steps the optimizer shares. Keep the order of those invocations stable.
+
+### Illustrative 1-RTT SQL Example (`DealCheckoutService.purchaseDeal`)
 
 For the 4-`await` `DealCheckoutService.purchaseDeal` method in Section 1A, `compilePgFusePlan` lowers all dependent reads, `if (...) throw` JavaScript guards, symbolic foreign-key references (`member.orgId`, `org.id`, `member.id`), and atomic writes into **one parameterized PostgreSQL CTE statement**:
 
@@ -271,6 +275,8 @@ SELECT
 -- Bind params: [actorId, "admin", cost, dealId, title, cost * 10000, cost, cost]
 ```
 
+The final result projections above are abbreviated. Proxied queries carry [field types and text values](./architecture.md) for per-caller decoding.
+
 #### Set-Token `.map()` Lowering Example
 
 When a downstream query filters by an array projected from an upstream read (`const ownerIds = dealRows.map((d) => d.ownerId)` passed to `inArray(members.id, ownerIds)` or `memberRepo.findMany(ownerIds)`), `compilePgFusePlan` substitutes a set subquery directly:
@@ -299,3 +305,20 @@ By default (`maxStages: 1`), `singletrip/compiler` throws a compile-time `Unfusa
 - An `if (...)` guard before a write passes a database row into an opaque non-SQL JavaScript function.
 
 When an endpoint legitimately spans a non-SQL async step between reading and writing (e.g. WebCrypto digest or password hash verification), annotate `@fused({ maxStages: 2 })` (or `"use singletrip: maxStages=2"`): the compiler automatically splits Stage 1 (`RTT #1`) and Stage 2 (`RTT #2` via `withAdditionalBudget` with `allowanceReason: "fused:stage-2"`).
+
+### Declaring an async boundary
+
+The classifier recognizes common database methods and some external APIs by syntax. An unknown awaited helper is assumed replayable to support nested services. Inspect `transformSingleTripFused(source, options).diagnostics` for the source file, one-based line and warning. Diagnostics do not log automatically or change execution. An unmarked side effect can run during both passes.
+
+This excerpt runs the marked helper once after the first row is hydrated. The containing function starts with `"use singletrip: maxStages=2"`.
+
+```ts
+const deal = await session.db.query.deals.findFirst({
+  where: eq(deals.id, dealId),
+});
+/* @singletrip-barrier */
+const title = await makeTitle(deal?.title ?? "");
+await session.db.update(deals).set({ title }).where(eq(deals.id, dealId));
+```
+
+The marker can also go immediately before `await` or between `await` and the helper. The two stages are separate database statements. Work in stage one can persist if the external step or stage two fails. See `tests/integration/cross-await-fused.test.ts` for a checked example with a helper invocation counter.

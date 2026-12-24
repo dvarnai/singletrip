@@ -1,24 +1,16 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { eq } from "drizzle-orm";
 import { Kysely, PostgresDialect } from "kysely";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import {
-  adaptNodePgPool,
-  createPgSession,
-  pgSql,
-} from "../../src/connectors/pg/index.ts";
-import type {
-  PgDriverClient,
-  PgSingleTripSession,
-} from "../../src/connectors/pg/index.ts";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createPgSession, pgSql } from "../../src/connectors/pg/index.ts";
+import type { PgSingleTripSession } from "../../src/connectors/pg/index.ts";
 import {
   CoalescingRepository,
   InteractiveTransactionForbiddenError,
 } from "../../src/index.ts";
 import { withDrizzle } from "../../src/orm/drizzle/index.ts";
 import { CRM_DDL, crmSchema, organizations } from "../fixtures/crm-schema.ts";
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 interface KyselyOrganizationsTable {
   id: string;
@@ -74,38 +66,6 @@ class RawPgOrgRepository extends CoalescingRepository<
   }
 }
 
-class CountingPgClient implements PgDriverClient {
-  public readonly executedSql: string[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.executedSql.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.executedSql.push(config.text);
-    return this.adapted.query(config);
-  }
-}
-
 const ORG_ALPHA_ID = "11111111-1111-4111-8111-111111111111";
 const ORG_BETA_ID = "22222222-2222-4222-8222-222222222222";
 const MEMBER_ADMIN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -113,37 +73,8 @@ const DEAL_ONE_ID = "dddddddd-1111-4111-8111-111111111111";
 const LARGE_REVENUE_CENTS = "9007199254740999";
 
 describe("ORM-Agnostic singletrip/pg: Raw pg, Kysely, and Mixed Drizzle Fusion (Docker)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: CountingPgClient;
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("PostgreSQL test pool was not initialized.");
-    }
-    return pool;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    spyClient = new CountingPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
+  const { requirePool } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
 
   beforeEach(async () => {
     const activePool = requirePool();
@@ -167,7 +98,7 @@ describe("ORM-Agnostic singletrip/pg: Raw pg, Kysely, and Mixed Drizzle Fusion (
        VALUES ($1, $2, $3, 'Platform Migration', 180000)`,
       [DEAL_ONE_ID, ORG_ALPHA_ID, MEMBER_ADMIN_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(activePool);
   });
 
   it("fuses raw pg queries + ORM-agnostic CoalescingRepository lookups in 1 RTT and executes raw pgSql guarded CTE mutations", async () => {

@@ -10,6 +10,7 @@ const REQUIRED_DOC_FILES = [
   "docs/architecture.md",
   "docs/batch-query-optimizer.md",
   "docs/cross-await-fusion.md",
+  "docs/debugging-and-sourcemaps.md",
   "docs/eliminating-waterfalls.md",
   "docs/mutations-and-guarded-ctes.md",
   "docs/auth-and-middleware.md",
@@ -433,6 +434,24 @@ async function checkDocumentation(root) {
         });
       }
     }
+  }
+
+  const fusionSuite = await readFile(
+    path.join(root, "tests/integration/cross-await-fused.test.ts"),
+    "utf8",
+  );
+  const example = /^async function kyselyDebitWithDirective\([\s\S]*?^\}/mu.exec(
+    fusionSuite.replaceAll("\r\n", "\n"),
+  )?.[0];
+  const readme = docContents.get("README.md")?.replaceAll("\r\n", "\n");
+  if (!example || !readme?.includes("\n" + example + "\n")) {
+    findings.push({
+      file: "README.md",
+      line: 1,
+      rule: "doc-example",
+      message:
+        "Keep Style C in sync with kyselyDebitWithDirective in the PostgreSQL integration suite.",
+    });
   }
 
   const combinedDocs = [...docContents.values()].join("\n");

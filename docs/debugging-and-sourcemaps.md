@@ -1,0 +1,126 @@
+# Debugging, Source Maps, & SQL Provenance
+
+Because `singletrip` lowers `@fused` / `"use singletrip"` functions at build or import time and fuses multiple queries into single-RTT PostgreSQL JSON/CTE envelopes, first-class source maps and SQL provenance tags are built directly into `singletrip/compiler`, `singletrip/register`, and `singletrip/pg` with **zero external dependencies**.
+
+---
+
+## 1. V3 Source Maps Across Bundlers & Plain Node.js
+
+`transformSingleTripFused(code, options)` generates a standards-compliant ECMA-426 **Revision 3 VLQ Source Map** (`result.map`) mapping every statement inside a lowered `@fused` or `"use singletrip"` body—as well as every unpatched line before and after it—back to its exact original TypeScript line and indentation column.
+
+### Vite, Vitest, & Rollup (`singleTripVitePlugin` / `singleTripRollupPlugin`)
+
+Enabled by default (`sourcemap: true`). Both plugins return `{ code: result.code, map: result.map }`, which Vite, Vitest, and Rollup automatically chain with downstream TypeScript / esbuild / SWC transforms:
+
+```ts
+import { singleTripVitePlugin } from "singletrip/compiler";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  build: { sourcemap: true },
+  plugins: [singleTripVitePlugin({ sourcemap: true })],
+});
+```
+
+### Cloudflare Workers / `wrangler` / esbuild (`singleTripEsbuildPlugin`)
+
+esbuild's `onLoad` plugin API consumes inline data-URI source maps. `singleTripEsbuildPlugin` automatically appends `encodeInlineSourceMapComment(result.map)` (`//# sourceMappingURL=data:application/json;charset=utf-8;base64,...`), which esbuild chains into your Worker's `worker.js.map` whenever esbuild / `wrangler` runs with sourcemaps enabled.
+
+The esbuild adapter evaluates JavaScript filters in JavaScript, including expressions that esbuild's native regex engine cannot parse. The suite bundles and executes actual esbuild and Rollup output under Node with `--enable-source-maps`. It checks the original throw line and verifies that a fused plan ran. Stage splitting also preserves source lines for unbraced guards.
+
+Use `transformSingleTripFused(...).diagnostics` to locate unclassified awaits before deployment. An explicit `/* @singletrip-barrier */` marks a helper that must run outside capture and replay. See [stage splitting](./cross-await-fusion.md).
+
+### Plain Node.js Without a Bundler (`singletrip/register`)
+
+When running `.ts` or `.js` files directly via `node --import singletrip/register`:
+
+1. `registerSingleTripHooks` automatically calls Node's built-in `process.setSourceMapsEnabled(true)` (no extra `--enable-source-maps` flag needed unless disabled via `registerSingleTripHooks({ sourcemap: false })`).
+2. For `.ts` files, `registerSingleTripHooks` chains `transformSingleTripFused`'s V3 source map through TypeScript's `ts.transpileModule` source map via `composeV3SourceMaps(upstream, downstream)` and embeds the composed inline map—so thrown errors and Node Inspector (`--inspect`) breakpoints report **exact original `.ts` line numbers**.
+
+### Programmatic Source-Map Helpers (`singletrip/compiler`)
+
+Custom build pipelines can inspect or compose `singletrip` source maps directly:
+
+- `composeV3SourceMaps(upstream, downstream)` — Chains two `SourceMapV3` payloads (`stage0 <- stage1 <- stage2`).
+- `encodeInlineSourceMapComment(map)` — Formats a `SourceMapV3` as a base64 `//# sourceMappingURL=...` comment.
+- `decodeSourceMapLines(map)` — Decodes VLQ segments into `DecodedSourceMapAnchor[][]` (`{ genCol, sourceIdx, origLine, origCol }`) for tooling and assertions.
+
+---
+
+## 2. Tracing PostgreSQL Queries Back to TypeScript (`EXPLAIN ANALYZE` & Slow Logs)
+
+Every `@fused` / `"use singletrip"` CTE compiled by `compilePgFusePlan` embeds two source-level provenance markers directly in the generated SQL:
+
+1. **Leading Method Comment (`/* singletrip:fuse <file>:<line> */`):**
+   Prepended to the `WITH` statement so `pg_stat_statements`, PostgreSQL slow-query logs (`log_min_duration_statement`), and PlanetScale Query Insights identify the exact TypeScript file and method declaration line.
+2. **Line-Tagged Guard & Step CTE Names (`_st_g0_L48`, `_st_r0`, `_st_w1`):**
+   Every lowered `if (...) throw/return` guard includes its 1-based TypeScript line number (`L48`) in the CTE identifier:
+
+```sql
+/* singletrip:fuse src/services/billing.service.ts:41 */
+WITH
+  "_st_r0" AS (SELECT "id", "credits" FROM "organizations" WHERE "id" = $1 LIMIT 1),
+  "_st_g0_L48" AS (
+    SELECT (
+      EXISTS(SELECT 1 FROM "_st_r0")
+      AND EXISTS(SELECT 1 FROM "_st_r0" WHERE "_st_r0"."credits" >= $2)
+    ) AS "ok"
+  ),
+  ...
+```
+
+When running `EXPLAIN (ANALYZE, BUFFERS)` on a captured statement, look for:
+
+- `InitPlan` / `One-Time Filter: $k` above `ModifyTable` (`Insert` / `Update` / `Delete`) nodes — confirms failed guards skip target heap/index writes with `never executed`.
+- `"_st_shared_r*"` CTEs — confirms **Pass 2** shared a 1-row PK/unique read with an auth guard (`1` index scan instead of `2`).
+- `WHERE "table"."id" = ANY($1)` — confirms **Pass 3** auto-coalesced distinct PK point-lookups.
+
+---
+
+## 3. Runtime RTT, Coalescing, & Deduplication Telemetry
+
+Call `session.metrics()` at the end of any request or test—or inspect the `Server-Timing` HTTP response header emitted automatically by `singletrip/hono`, `singletrip/itty`, and `singletrip/express`:
+
+```http
+Server-Timing: singletrip;desc="1 RTT (2 stmts, 3 coalesced, 2 deduped)"
+```
+
+| `SessionMetrics` Field       | Meaning                                                                               |
+| :--------------------------- | :------------------------------------------------------------------------------------ |
+| `roundTripsUsed`             | Budgeted dispatch attempts (`maxRoundTrips` defaults to `1`)                          |
+| `statementsExecuted`         | Planned statements or branches after optimization                                     |
+| `logicalStatements`          | Total queries issued by application code before Pass 1 & Pass 3 optimization          |
+| `deduplicatedStatements`     | Logical work removed by statement deduplication and PK merging                        |
+| `coalescedLookups`           | Lookups merged via `CoalescingRepository` / `DrizzleTableRepository` (`KeyCoalescer`) |
+| `history[i].labels`          | Ordered labels (`guard:auth:active`, `select:deals`, `mutate:debit`) in trip `i`      |
+| `history[i].allowanceReason` | Audit reason string when trip `i` ran under `withAdditionalBudget` / `maxStages: 2`   |
+
+---
+
+A trip is charged before the connector executes and can include a failed attempt. Use a query recorder for actual driver calls and PostgreSQL execution plans for scan counts. Unused callback allowances expire on both success and failure.
+
+## 4. Inspecting Transformed Code & Using the `singletrip-debug` Agent Skill
+
+This repository ships an on-demand AI coding agent skill at [`.agents/skills/singletrip-debug/SKILL.md`](https://github.com/dvarnai/singletrip/blob/main/.agents/skills/singletrip-debug/SKILL.md) (compatible with Antigravity and `SKILL.md`-aware coding agents; copy `.agents/skills/singletrip-debug` into your own app's `.agents/skills/` folder to give your agent the same workflow) along with a zero-build CLI inspector:
+
+```bash
+node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs path/to/service.ts
+```
+
+The inspector runs `transformSingleTripFused` on the target file and prints:
+
+1. Every transformed `@fused` method or `"use singletrip"` function body,
+2. Generated line -> original TypeScript line mappings decoded via `decodeSourceMapLines`,
+3. Exact `file:line` `UnfusableBarrierError` diagnostics if a method violates `1-RTT` fusion rules.
+
+---
+
+## 5. Quick Error Diagnosis Cheat Sheet
+
+| Error Class                            | Root Cause                                                                                       | Recommended Fix                                                                                                                           |
+| :------------------------------------- | :----------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `RoundTripBudgetExceededError`         | Sequential `await` query ran after `maxRoundTrips: 1` was already consumed                       | Fuse concurrent reads with `Promise.all`, decorate sequential methods with `@fused`, or budget `session.withAdditionalBudget(...)`        |
+| `UnfusableBarrierError`                | Non-SQL `await`, `SELECT`-after-write, dynamic `await` loop/branch, or JS-tainted SQL param      | Push JS transform/check into SQL, read mutations via `.returning()`, hoist loop to bulk `inArray`, or opt into `@fused({ maxStages: 2 })` |
+| `UntransformedFuseError`               | `@fused` ran without `singletrip/compiler` bundler plugin or `node --import singletrip/register` | Add `singleTripVitePlugin()` / `singleTripEsbuildPlugin()`, or launch Node with `node --import singletrip/register`                       |
+| `InteractiveTransactionForbiddenError` | `db.transaction()` or `BEGIN` called over `SingleTripPgClient`                                   | Replace interactive transaction with atomic 1-RTT `session.mutate({ guards, steps })` or `@fused`                                         |
+| `GuardRejectedError`                   | Lazy context guard or `session.unwrap(...)` guard evaluated to `false`                           | Expected domain/auth rejection (`failedGuards` lists tripped guard names; HTTP adapters map `auth:*` -> `401/403`, `domain:*` -> `409`)   |

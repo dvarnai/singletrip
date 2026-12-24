@@ -2,6 +2,18 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { AmbientFuseSlot } from "./types/ambient-fuse-slot.ts";
 
 const AMBIENT_FUSE_STORAGE = new AsyncLocalStorage<AmbientFuseSlot>();
+const BUDGET_SCOPES = new AsyncLocalStorage<readonly symbol[]>();
+
+export function getBudgetScopes(): readonly symbol[] {
+  return BUDGET_SCOPES.getStore() ?? [];
+}
+
+export function runWithBudgetScope<TResult>(
+  scope: symbol,
+  action: () => Promise<TResult>,
+): Promise<TResult> {
+  return BUDGET_SCOPES.run([scope, ...getBudgetScopes()], async () => await action());
+}
 
 export function runWithAmbientFuseSlot<TResult>(
   slot: AmbientFuseSlot,

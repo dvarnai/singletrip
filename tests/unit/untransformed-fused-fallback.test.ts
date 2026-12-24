@@ -21,7 +21,9 @@ class StubConnector implements DatabaseConnector {
     supportsReturning: true,
   };
 
-  public executeReadBatch(items: readonly ReadBatchItem[]): Promise<readonly unknown[]> {
+  public executeReadBatch(
+    items: readonly ReadBatchItem<readonly unknown[]>[],
+  ): Promise<readonly (readonly unknown[])[]> {
     return Promise.resolve(items.map((item) => item.decodeRows([[item.label]])));
   }
 

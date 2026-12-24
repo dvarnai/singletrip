@@ -5,6 +5,7 @@ import {
   tryLowerGuardExpression,
 } from "./guard-ast-lowering.ts";
 import type { AwaitOperationKind } from "./types/await-operation-kind.ts";
+import type { CompilerDiagnostic } from "./types/compiler-diagnostic.ts";
 import type { StagePartition } from "./types/stage-partition.ts";
 
 const WRITE_METHOD_PATTERN =
@@ -14,7 +15,12 @@ const READ_METHOD_PATTERN =
   /\.(?:select|selectFrom|findFirst|findMany|findById|findByIds|readWithGuards|coalesce)\s*\(/u;
 
 const NON_SQL_BARRIER_PATTERN =
-  /\b(?:fetch|setTimeout|argon2|bcrypt|scrypt|stripe)\b|crypto\.subtle\.|\/\*\s*@singletrip-barrier\s*\*\//u;
+  /\b(?:fetch|setTimeout|argon2|bcrypt|scrypt|stripe)\b|crypto\.subtle\./u;
+
+function hasBarrierComment(node: ts.Node, sourceFile: ts.SourceFile): boolean {
+  const trivia = sourceFile.text.slice(node.getFullStart(), node.getStart(sourceFile));
+  return /\/\*\s*@singletrip-barrier\s*\*\//u.test(trivia);
+}
 
 function classifyExplicitAsyncTargetText(fullText: string): AwaitOperationKind | null {
   if (NON_SQL_BARRIER_PATTERN.test(fullText)) {
@@ -47,13 +53,20 @@ function classifyExplicitAsyncTargetText(fullText: string): AwaitOperationKind |
 function classifySingleAwaitExpr(
   awaitExpr: ts.AwaitExpression,
   sourceFile: ts.SourceFile,
-): AwaitOperationKind {
-  return classifyExplicitAsyncTargetText(awaitExpr.getText(sourceFile)) ?? "read";
+): AwaitOperationKind | null {
+  if (
+    hasBarrierComment(awaitExpr, sourceFile) ||
+    hasBarrierComment(awaitExpr.expression, sourceFile)
+  ) {
+    return "barrier";
+  }
+  return classifyExplicitAsyncTargetText(awaitExpr.getText(sourceFile));
 }
 
 function scanExplicitAwaitsInNode(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
+  unclassified?: ts.AwaitExpression[],
 ): AwaitOperationKind {
   let detected: AwaitOperationKind = "none";
 
@@ -67,7 +80,11 @@ function scanExplicitAwaitsInNode(
       return;
     }
     if (ts.isAwaitExpression(node)) {
-      const kind = classifySingleAwaitExpr(node, sourceFile);
+      const classified = classifySingleAwaitExpr(node, sourceFile);
+      if (classified === null) {
+        unclassified?.push(node);
+      }
+      const kind = classified ?? "read";
       if (kind === "barrier") {
         detected = "barrier";
         return;
@@ -88,12 +105,19 @@ function scanExplicitAwaitsInNode(
 export function classifyStatementAwaitKind(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
+  unclassified?: ts.AwaitExpression[],
 ): AwaitOperationKind {
-  const explicitKind = scanExplicitAwaitsInNode(stmt, sourceFile);
+  const explicitKind = scanExplicitAwaitsInNode(stmt, sourceFile, unclassified);
   if (explicitKind !== "none") {
-    return explicitKind;
+    return hasBarrierComment(stmt, sourceFile) ? "barrier" : explicitKind;
   }
   if (ts.isReturnStatement(stmt) && stmt.expression) {
+    if (
+      hasBarrierComment(stmt, sourceFile) ||
+      hasBarrierComment(stmt.expression, sourceFile)
+    ) {
+      return "barrier";
+    }
     const implicitReturnKind = classifyExplicitAsyncTargetText(
       stmt.expression.getText(sourceFile),
     );
@@ -163,6 +187,35 @@ function lineOf(node: ts.Node, sourceFile: ts.SourceFile): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 }
 
+function classifyForPartition(
+  statement: ts.Statement,
+  sourceFile: ts.SourceFile,
+  file: string,
+  diagnostics: CompilerDiagnostic[],
+): AwaitOperationKind {
+  const unclassified: ts.AwaitExpression[] = [];
+  const kind = classifyStatementAwaitKind(statement, sourceFile, unclassified);
+  if (kind === "barrier") {
+    return kind;
+  }
+  for (const node of unclassified) {
+    const target = ts.isCallExpression(node.expression)
+      ? node.expression.expression
+      : node.expression;
+    const name = ts.isIdentifier(target)
+      ? target.text
+      : ts.isPropertyAccessExpression(target)
+        ? target.name.text
+        : undefined;
+    diagnostics.push({
+      file,
+      line: lineOf(node, sourceFile),
+      message: `Unclassified await${name ? ` of "${name}"` : ""} is assumed replayable and may run twice during capture and replay. Move side effects outside the fused function or mark the statement with /* @singletrip-barrier */ and set maxStages if needed.`,
+    });
+  }
+  return kind;
+}
+
 function hasWriteBeforeNextBarrier(
   kinds: readonly AwaitOperationKind[],
   fromIndex: number,
@@ -217,8 +270,11 @@ export function partitionFusedStatements(
   sourceFile: ts.SourceFile,
   fileName: string,
   maxStages: number,
+  diagnostics: CompilerDiagnostic[],
 ): readonly StagePartition[] {
-  const kinds = statements.map((stmt) => classifyStatementAwaitKind(stmt, sourceFile));
+  const kinds = statements.map((stmt) =>
+    classifyForPartition(stmt, sourceFile, fileName, diagnostics),
+  );
   const hasAnyLaterWrite = (fromIdx: number): boolean =>
     kinds.slice(fromIdx + 1).includes("write");
 

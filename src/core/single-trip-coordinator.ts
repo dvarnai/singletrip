@@ -1,5 +1,6 @@
 import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
-import { executeOptimizedReadBatchFlush } from "./batch-read-deduplicator.ts";
+import { computeReadItemDedupKey } from "./batch-read-deduplicator.ts";
+import { executeOptimizedReadBatchFlush } from "./canonical-row-remapper.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
@@ -34,7 +35,6 @@ export class SingleTripCoordinator {
   private readonly pendingReads: PendingReadEntry[] = [];
   private flushScheduled = false;
   private quietTicksRemaining = 0;
-  private activeClientLeases = 0;
   private readonly columnNameResolver: ((jsProperty: string) => string) | undefined;
   private readonly optimizerOptions: SessionOptions["optimizer"];
   private schemaMetadata: Record<string, TableOptimizerMetadata>;
@@ -75,6 +75,19 @@ export class SingleTripCoordinator {
 
   public recordExternalDeduplication(count: number): void {
     this.budget.recordDeduplicatedLogicalOnly(count);
+  }
+
+  public canonicalizeReadPayload(payload: {
+    readonly sql: string;
+    readonly params: readonly unknown[];
+  }) {
+    return this.connector.canonicalizeRead?.(payload) ?? null;
+  }
+
+  public readDedupKey(item: ReadBatchItem) {
+    return this.optimizerOptions?.deduplicateExactReads === false
+      ? { key: null, ast: null }
+      : computeReadItemDedupKey(item, this.connector);
   }
 
   public get activeFuseInterceptor(): FuseInterceptor | undefined {
@@ -131,16 +144,15 @@ export class SingleTripCoordinator {
   }
 
   public beginClientLease(): () => void {
-    this.activeClientLeases += 1;
+    // A checkout signals driver activity, but the client may await I/O or a
+    // pending read before its first query. Only extend the bounded batch window.
     this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-    this.scheduleMicrotaskFlush();
     let released = false;
     return () => {
       if (released) {
         return;
       }
       released = true;
-      this.activeClientLeases = Math.max(0, this.activeClientLeases - 1);
       this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
     };
   }
@@ -395,12 +407,6 @@ export class SingleTripCoordinator {
     if (this.coalescer.hasPending) {
       this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.coalescer.dispatchAll();
-      queueMicrotask(() => {
-        this.runMicrotaskPhase();
-      });
-      return;
-    }
-    if (this.activeClientLeases > 0) {
       queueMicrotask(() => {
         this.runMicrotaskPhase();
       });

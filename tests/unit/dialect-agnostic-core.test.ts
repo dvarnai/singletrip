@@ -27,7 +27,9 @@ class FakeDialectConnector implements DatabaseConnector {
     };
   }
 
-  public executeReadBatch(items: readonly ReadBatchItem[]): Promise<readonly unknown[]> {
+  public executeReadBatch(
+    items: readonly ReadBatchItem<readonly unknown[]>[],
+  ): Promise<readonly (readonly unknown[])[]> {
     this.readBatches.push(items);
     return Promise.resolve(
       items.map((item) => item.decodeRows([[`result:${item.label}`]])),

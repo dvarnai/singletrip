@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 
+import { nodeSourceFlags } from "../fixtures/node-source-flags.ts";
+
 const execFileAsync = promisify(execFile);
 
 describe("singletrip/register zero-bundler Node --import loader hook", () => {
@@ -94,7 +96,7 @@ describe("singletrip/register zero-bundler Node --import loader hook", () => {
     try {
       const { stdout } = await execFileAsync(
         process.execPath,
-        ["--import", registerUrl, tempScript],
+        [...nodeSourceFlags, "--import", registerUrl, tempScript],
         { cwd: repoRoot },
       );
       const parsed = JSON.parse(stdout.trim()) as {
@@ -107,6 +109,92 @@ describe("singletrip/register zero-bundler Node --import loader hook", () => {
         rtt: 1,
         unifiedCalls: 1,
       });
+    } finally {
+      await rm(tempScript, { force: true });
+    }
+  });
+
+  it("maps stack traces to exact original TypeScript line numbers under node --import singletrip/register and runs the singletrip-debug CLI inspector", async () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../..");
+    const registerUrl = pathToFileURL(
+      path.join(repoRoot, "src/compiler/register.ts"),
+    ).href;
+    const coreUrl = pathToFileURL(path.join(repoRoot, "src/index.ts")).href;
+    const inspectorPath = path.join(
+      repoRoot,
+      ".agents/skills/singletrip-debug/scripts/inspect-fused.mjs",
+    );
+
+    const tempScript = path.join(
+      os.tmpdir(),
+      `singletrip-sourcemap-e2e-${String(Date.now())}.ts`,
+    );
+
+    const lines = [
+      `import { SingleTripCoordinator, SingleTripSession, fused } from ${JSON.stringify(coreUrl)};`,
+      "// padding comment line 2",
+      "// padding comment line 3",
+      "const connector = {",
+      '  dialectName: "fake",',
+      "  capabilities: { supportsReadFusion: true, supportsAtomicMutationPlan: true, supportsReturning: true, supportsUnifiedFusePlan: true },",
+      "  executeReadBatch: () => Promise.resolve([]),",
+      "  executeMutationPlan: () => Promise.resolve({ ok: true, failedGuards: [], stepRows: {} }),",
+      "  executeUnifiedPlan: () => Promise.resolve({ ok: true, failedGuards: [], stepRows: { _st_r0: [] } }),",
+      "};",
+      "const coordinator = new SingleTripCoordinator(connector);",
+      "const session = new SingleTripSession({",
+      "  db: {",
+      '    findMissing: () => coordinator.enqueueRead({ label: "r", payload: { sql: "SELECT 1", params: [] }, decodeRows: (r) => r[0] }),',
+      "  },",
+      "  step: {},",
+      "  coordinator,",
+      "});",
+      "",
+      "@fused",
+      "class SourcedService {",
+      "  public async triggerFusedThrow(): Promise<void> {",
+      "    const item = await session.db.findMissing();",
+      "    if (!item) {",
+      '      throw new Error("FUSED_LINE_25_BOOM");', // 1-based line 25!
+      "    }",
+      "  }",
+      "",
+      "  public triggerPostThrow(): never {",
+      '    throw new Error("POST_LINE_30_BOOM");', // 1-based line 30!
+      "  }",
+      "}",
+      "",
+      "const svc = new SourcedService();",
+      "let fusedStack = '';",
+      "let postStack = '';",
+      "try { await svc.triggerFusedThrow(); } catch (e) { fusedStack = (e as Error).stack ?? ''; }",
+      "try { svc.triggerPostThrow(); } catch (e) { postStack = (e as Error).stack ?? ''; }",
+      "process.stdout.write(JSON.stringify({ fusedStack, postStack }));",
+    ];
+
+    await writeFile(tempScript, lines.join("\n"), "utf8");
+    try {
+      // 1. Verify exact 1-based original `.ts` line numbers (:25: and :30:) WITHOUT needing --enable-source-maps flag!
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [...nodeSourceFlags, "--import", registerUrl, tempScript],
+        { cwd: repoRoot },
+      );
+      const { fusedStack, postStack } = JSON.parse(stdout.trim()) as {
+        readonly fusedStack: string;
+        readonly postStack: string;
+      };
+      expect(fusedStack).toMatch(/:25:\d+/u);
+      expect(postStack).toMatch(/:30:\d+/u);
+
+      // 2. Verify the singletrip-debug agent skill CLI inspector prints transformed output & orig L25 mapping!
+      const { stdout: inspectOut } = await execFileAsync(
+        process.execPath,
+        [...nodeSourceFlags, inspectorPath, tempScript],
+        { cwd: repoRoot },
+      );
+      expect(inspectOut).toContain("=== Transformed Output ===");
+      expect(inspectOut).toContain("orig L25:");
     } finally {
       await rm(tempScript, { force: true });
     }

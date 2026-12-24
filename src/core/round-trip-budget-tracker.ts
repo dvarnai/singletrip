@@ -1,29 +1,27 @@
+import { getBudgetScopes, runWithBudgetScope } from "./ambient-fuse-storage.ts";
 import { RoundTripBudgetExceededError } from "./errors/round-trip-budget-exceeded-error.ts";
 import type { RoundTripRecord } from "./types/round-trip-record.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
 
 export class RoundTripBudgetTracker {
   private readonly history: RoundTripRecord[] = [];
-  private maxRoundTrips: number;
+  private remainingBaseTrips: number;
   private roundTripsUsed = 0;
   private statementsExecuted = 0;
   private logicalStatements = 0;
   private deduplicatedStatements = 0;
-  private activeAllowanceReason: string | undefined;
-  private pendingFollowUpReason: string | undefined;
-  private pendingFollowUpRemaining = 0;
+  private readonly allowances = new Map<symbol, { reason: string; remaining: number }>();
+  private readonly followUps: { reason: string; remaining: number }[] = [];
 
   public constructor(configuredMax: number) {
     if (!Number.isInteger(configuredMax) || configuredMax < 0) {
       throw new Error("maxRoundTrips must be a non-negative integer.");
     }
-    this.maxRoundTrips = configuredMax;
+    this.remainingBaseTrips = configuredMax;
   }
 
   public grantFollowUpBudget(additionalTrips: number, reason: string): void {
-    this.maxRoundTrips += additionalTrips;
-    this.pendingFollowUpReason = reason;
-    this.pendingFollowUpRemaining += additionalTrips;
+    this.followUps.push({ reason, remaining: additionalTrips });
   }
 
   public async withAdditionalBudget<TResult>(
@@ -37,14 +35,46 @@ export class RoundTripBudgetTracker {
     if (!reason.trim()) {
       throw new Error("withAdditionalBudget requires a non-empty reason.");
     }
-    this.maxRoundTrips += additionalTrips;
-    const previousReason = this.activeAllowanceReason;
-    this.activeAllowanceReason = reason;
+    const scope = Symbol(reason);
+    this.allowances.set(scope, { reason, remaining: additionalTrips });
     try {
-      return await action();
+      return await runWithBudgetScope(scope, action);
     } finally {
-      this.activeAllowanceReason = previousReason;
+      this.allowances.delete(scope);
     }
+  }
+
+  private get activeAllowances() {
+    return getBudgetScopes().flatMap((scope) => this.allowances.get(scope) ?? []);
+  }
+
+  private claimTrip(labels: readonly string[]): string | undefined {
+    const active = this.activeAllowances;
+    // Inside a callback spend the normal budget, then the innermost grant.
+    // Outside it, the next trip keeps its explicit follow-up reason.
+    const followUp = this.followUps[0];
+    if (this.remainingBaseTrips > 0 && (active.length > 0 || !followUp)) {
+      this.remainingBaseTrips -= 1;
+      return active[0]?.reason;
+    }
+    const grant = active.find((scope) => scope.remaining > 0);
+    if (grant) {
+      grant.remaining -= 1;
+      return grant.reason;
+    }
+    if (followUp) {
+      followUp.remaining -= 1;
+      if (followUp.remaining === 0) {
+        this.followUps.shift();
+      }
+      return followUp.reason;
+    }
+    throw new RoundTripBudgetExceededError({
+      maxRoundTrips: this.roundTripsUsed,
+      roundTripsUsed: this.roundTripsUsed,
+      attemptedLabels: labels,
+      history: [...this.history],
+    });
   }
 
   public consume(
@@ -53,14 +83,7 @@ export class RoundTripBudgetTracker {
     labels: readonly string[],
     logicalCount?: number,
   ): void {
-    if (this.roundTripsUsed >= this.maxRoundTrips) {
-      throw new RoundTripBudgetExceededError({
-        maxRoundTrips: this.maxRoundTrips,
-        roundTripsUsed: this.roundTripsUsed,
-        attemptedLabels: labels,
-        history: [...this.history],
-      });
-    }
+    const effectiveReason = this.claimTrip(labels);
     const effectiveLogical = logicalCount ?? statementCount;
     this.roundTripsUsed += 1;
     this.statementsExecuted += statementCount;
@@ -68,29 +91,13 @@ export class RoundTripBudgetTracker {
     if (effectiveLogical > statementCount) {
       this.deduplicatedStatements += effectiveLogical - statementCount;
     }
-    const effectiveReason = this.activeAllowanceReason ?? this.pendingFollowUpReason;
-    if (!this.activeAllowanceReason && this.pendingFollowUpRemaining > 0) {
-      this.pendingFollowUpRemaining -= 1;
-      if (this.pendingFollowUpRemaining === 0) {
-        this.pendingFollowUpReason = undefined;
-      }
-    }
-    this.history.push(
-      effectiveReason
-        ? {
-            index: this.roundTripsUsed,
-            kind,
-            statementCount,
-            labels,
-            allowanceReason: effectiveReason,
-          }
-        : {
-            index: this.roundTripsUsed,
-            kind,
-            statementCount,
-            labels,
-          },
-    );
+    this.history.push({
+      index: this.roundTripsUsed,
+      kind,
+      statementCount,
+      labels,
+      ...(effectiveReason ? { allowanceReason: effectiveReason } : {}),
+    });
   }
 
   public recordDeduplicatedLogicalOnly(savedCount: number): void {
@@ -116,7 +123,10 @@ export class RoundTripBudgetTracker {
     return {
       dialect,
       roundTripsUsed: this.roundTripsUsed,
-      maxRoundTrips: this.maxRoundTrips,
+      maxRoundTrips: [...this.activeAllowances, ...this.followUps].reduce(
+        (total, grant) => total + grant.remaining,
+        this.roundTripsUsed + this.remainingBaseTrips,
+      ),
       statementsExecuted: this.statementsExecuted,
       logicalStatements: this.logicalStatements,
       deduplicatedStatements: this.deduplicatedStatements,

@@ -1,10 +1,13 @@
-import { hasVolatileSqlFunction } from "../../core/batch-read-deduplicator.ts";
 import { stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
-import { skipPgLiteralOrComment } from "./pg-write-guard-injector.ts";
+import { hasVolatileSqlFunction } from "./pg-read-fingerprint.ts";
+import {
+  scanTopLevelKeywords,
+  skipPgLiteralOrComment,
+  splitTopLevelItems,
+} from "./pg-sql-scanner.ts";
 import type { SimplePgSelectAst } from "./types/simple-pg-select-ast.ts";
 import type { SimplePgSelectColumn } from "./types/simple-pg-select-column.ts";
 import type { SimplePgWhereConjunct } from "./types/simple-pg-where-conjunct.ts";
-import type { TopLevelKeywordToken } from "./types/top-level-keyword-token.ts";
 
 const FORBIDDEN_KEYWORDS = new Set([
   "DISTINCT",
@@ -45,42 +48,6 @@ function unquotePgIdent(raw: string): string | null {
   return null;
 }
 
-function scanSelectTopLevelKeywords(sqlText: string): readonly TopLevelKeywordToken[] {
-  const tokens: TopLevelKeywordToken[] = [];
-  let depth = 0;
-  let index = 0;
-
-  while (index < sqlText.length) {
-    const jumped = skipPgLiteralOrComment(sqlText, index);
-    if (jumped > index) {
-      index = jumped;
-      continue;
-    }
-    const ch = sqlText[index] ?? "";
-    if (ch === "(") {
-      depth += 1;
-      index += 1;
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-      index += 1;
-    } else if (depth === 0 && /[A-Za-z_]/u.test(ch)) {
-      let end = index + 1;
-      while (end < sqlText.length && /[A-Za-z0-9_]/u.test(sqlText[end] ?? "")) {
-        end += 1;
-      }
-      tokens.push({
-        word: sqlText.slice(index, end).toUpperCase(),
-        start: index,
-        end,
-      });
-      index = end;
-    } else {
-      index += 1;
-    }
-  }
-  return tokens;
-}
-
 function stripOuterBalancedParens(segment: string): string {
   let current = segment.trim();
   while (current.startsWith("(") && current.endsWith(")")) {
@@ -112,36 +79,9 @@ function stripOuterBalancedParens(segment: string): string {
   return current;
 }
 
-function splitTopLevelCommas(segment: string): readonly string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  let idx = 0;
-  while (idx < segment.length) {
-    const jumped = skipPgLiteralOrComment(segment, idx);
-    if (jumped > idx) {
-      idx = jumped;
-      continue;
-    }
-    if (segment[idx] === "(") {
-      depth += 1;
-    } else if (segment[idx] === ")") {
-      depth = Math.max(0, depth - 1);
-    } else if (segment[idx] === "," && depth === 0) {
-      parts.push(segment.slice(start, idx).trim());
-      start = idx + 1;
-    }
-    idx += 1;
-  }
-  const tail = segment.slice(start).trim();
-  if (tail) {
-    parts.push(tail);
-  }
-  return parts;
-}
-
 function parseFromClause(
   fromSegment: string,
+  forOptimization: boolean,
 ): { readonly tableName: string; readonly tableAlias: string } | null {
   if (fromSegment.includes(",") || fromSegment.includes("(")) {
     return null;
@@ -150,7 +90,8 @@ function parseFromClause(
     /^(?:(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*))?$/iu.exec(
       fromSegment.trim(),
     );
-  if (!match?.[1]) {
+  // Metadata is keyed by unqualified name. A search_path can even shadow public.
+  if (!match?.[1] || (forOptimization && fromSegment.includes("."))) {
     return null;
   }
   const tableName = unquotePgIdent(match[1]);
@@ -194,7 +135,7 @@ function parseProjectionColumns(
       ? { selectAll: true, columns: [] }
       : null;
   }
-  const items = splitTopLevelCommas(trimmed);
+  const items = splitTopLevelItems(trimmed);
   if (items.length === 0) {
     return null;
   }
@@ -224,7 +165,7 @@ function parseProjectionColumns(
 
 function splitTopLevelAndConjuncts(whereSegment: string): readonly string[] | null {
   const unwrapped = stripOuterBalancedParens(whereSegment);
-  const tokens = scanSelectTopLevelKeywords(unwrapped);
+  const tokens = scanTopLevelKeywords(unwrapped);
   if (tokens.some((tok) => tok.word === "OR")) {
     return null;
   }
@@ -284,11 +225,15 @@ function parseSingleConjunct(
     );
   if (inMatch?.[2] && inMatch[3] && qualifierMatchesTable(inMatch[1], expectedAlias)) {
     const col = unquotePgIdent(inMatch[2]);
-    const paramSlots = inMatch[3]
-      .split(",")
-      .map((s) => /^\$(\d+)$/u.exec(s.trim())?.[1])
-      .filter((s): s is string => s !== undefined)
-      .map(Number);
+    const paramSlots: number[] = [];
+    for (const element of inMatch[3].split(",")) {
+      const slot = /^\$(\d+)$/u.exec(element.trim())?.[1];
+      // A partial key can make two different predicates share a result.
+      if (!slot) {
+        return null;
+      }
+      paramSlots.push(Number(slot));
+    }
     if (col && paramSlots.length > 0) {
       return {
         columnName: col,
@@ -357,12 +302,28 @@ export function parseSimplePgSelect(
   sqlText: string,
   params?: readonly unknown[],
 ): SimplePgSelectAst | null {
+  return parseSelect(sqlText, params, false);
+}
+
+export function parseOptimizablePgSelect(
+  sqlText: string,
+  params: readonly unknown[],
+): SimplePgSelectAst | null {
+  return parseSelect(sqlText, params, true);
+}
+
+function parseSelect(
+  sqlText: string,
+  params: readonly unknown[] | undefined,
+  forOptimization: boolean,
+): SimplePgSelectAst | null {
   const clean = stripTrailingSemicolon(sqlText);
-  if (hasVolatileSqlFunction(clean)) {
+  // The simplified predicates don't preserve explicit casts or their rounding behavior.
+  if ((forOptimization && clean.includes("::")) || hasVolatileSqlFunction(clean)) {
     return null;
   }
 
-  const tokens = scanSelectTopLevelKeywords(clean);
+  const tokens = scanTopLevelKeywords(clean);
   const selectTok = tokens[0];
   const fromTok = tokens.find((tok) => tok.word === "FROM");
   if (
@@ -381,7 +342,7 @@ export function parseSimplePgSelect(
   );
 
   const fromEnd = whereTok?.start ?? limitTok?.start ?? clean.length;
-  const fromResult = parseFromClause(clean.slice(fromTok.end, fromEnd));
+  const fromResult = parseFromClause(clean.slice(fromTok.end, fromEnd), forOptimization);
   if (!fromResult) {
     return null;
   }

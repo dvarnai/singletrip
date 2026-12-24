@@ -51,24 +51,25 @@ export class KeyCoalescer {
     this.buckets.clear();
 
     for (const bucket of snapshot) {
-      const keys = [...bucket.waiters.keys()];
-      bucket
-        .loader(keys)
-        .then((resultMap) => {
-          for (const [key, waiterList] of bucket.waiters.entries()) {
-            const value = resultMap.get(key) ?? null;
-            for (const waiter of waiterList) {
-              waiter.resolve(value);
-            }
-          }
-        })
-        .catch((error: unknown) => {
-          for (const waiterList of bucket.waiters.values()) {
-            for (const waiter of waiterList) {
-              waiter.reject(error);
-            }
-          }
-        });
+      void this.dispatchBucket(bucket);
+    }
+  }
+
+  private async dispatchBucket(bucket: PendingCoalescerBucket): Promise<void> {
+    try {
+      const resultMap = await bucket.loader([...bucket.waiters.keys()]);
+      for (const [key, waiters] of bucket.waiters) {
+        const value = resultMap.get(key) ?? null;
+        for (const waiter of waiters) {
+          waiter.resolve(value);
+        }
+      }
+    } catch (error: unknown) {
+      for (const waiters of bucket.waiters.values()) {
+        for (const waiter of waiters) {
+          waiter.reject(error);
+        }
+      }
     }
   }
 }

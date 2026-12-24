@@ -13,36 +13,72 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "docs"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./pg": "./src/connectors/pg/index.ts",
-    "./drizzle": "./src/orm/drizzle/index.ts",
-    "./cloudflare": "./src/platforms/cloudflare/index.ts",
-    "./hono": "./src/http/hono/index.ts",
-    "./itty": "./src/http/itty/index.ts",
-    "./express": "./src/http/express/index.ts",
-    "./compiler": "./src/compiler/index.ts",
-    "./register": "./src/compiler/register.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./pg": {
+      "types": "./dist/connectors/pg/index.d.ts",
+      "import": "./dist/connectors/pg/index.js"
+    },
+    "./drizzle": {
+      "types": "./dist/orm/drizzle/index.d.ts",
+      "import": "./dist/orm/drizzle/index.js"
+    },
+    "./cloudflare": {
+      "types": "./dist/platforms/cloudflare/index.d.ts",
+      "import": "./dist/platforms/cloudflare/index.js"
+    },
+    "./hono": {
+      "types": "./dist/http/hono/index.d.ts",
+      "import": "./dist/http/hono/index.js"
+    },
+    "./itty": {
+      "types": "./dist/http/itty/index.d.ts",
+      "import": "./dist/http/itty/index.js"
+    },
+    "./express": {
+      "types": "./dist/http/express/index.d.ts",
+      "import": "./dist/http/express/index.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler/index.d.ts",
+      "import": "./dist/compiler/index.js"
+    },
+    "./register": {
+      "types": "./dist/compiler/register.d.ts",
+      "import": "./dist/compiler/register.js"
+    }
   },
   "engines": {
-    "node": ">=22"
+    "node": "^22.15.0 || >=23.5.0"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "benchmark:reads": "npm run build && node scripts/benchmark-reads.mjs",
+    "prepack": "npm run build",
     "check": "tsc --noEmit",
     "check:strict": "tsc --noEmit -p tsconfig.quality.json",
     "lint": "eslint . --max-warnings=0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test:architecture": "node scripts/quality/check-architecture.mjs",
+    "test:package": "node scripts/quality/check-package.mjs",
     "test": "vitest run",
-    "quality": "npm run check:strict && npm run lint && npm run format:check && npm run test:architecture && npm run test"
+    "quality": "npm run check:strict && npm run lint && npm run format:check && npm run test:architecture && npm run test:package && npm run test"
   },
   "dependencies": {
+    "@types/pg": "^8.15.6",
     "pg": "^8.20.0"
   },
   "peerDependencies": {
     "drizzle-orm": ">=0.45.0",
-    "typescript": ">=5.5.0"
+    "typescript": ">=5.7.2"
   },
   "peerDependenciesMeta": {
     "drizzle-orm": {
@@ -57,14 +93,15 @@
     "@testcontainers/postgresql": "^11.11.0",
     "@types/express": "^5.0.6",
     "@types/node": "^24.3.0",
-    "@types/pg": "^8.15.6",
     "drizzle-orm": "^0.45.2",
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.0",
     "express": "^5.3.0",
     "hono": "^5.0.5",
     "itty-router": "^5.0.24",
-    "kysely": "^0.28.0",
+    "kysely": "^0.29.10",
     "prettier": "^3.6.2",
+    "rollup": "^4.71.1",
     "typescript": "^5.9.2",
     "typescript-eslint": "^8.46.0",
     "vitest": "^3.2.4"

@@ -1,33 +1,49 @@
 # Batch & CTE Query Optimizer
 
-Because PostgreSQL plans each CTE arm inside a `WITH` envelope in isolation (`0` Multi-Query Optimization across sibling CTEs), `singletrip` runs a fast (`< 10 µs`), zero-dependency 4-pass batch optimizer across `SingleTripCoordinator`, `singletrip/pg`, and `singletrip/drizzle`.
+Four passes can reduce duplicate work within a batch. The examples below show the relevant SQL shape with result framing abbreviated. Use a recorder to count driver calls and `EXPLAIN (ANALYZE, BUFFERS)` on a disposable database to check actual scans.
 
 ---
 
 ## The Four Optimizer Passes
 
-### Pass 1: Exact Statement & Parameter Deduplication (`deduplicatePendingReads`)
+### Pass 1: AST-Canonical & Lexical Statement Deduplication (`deduplicatePendingReads`)
 
-- **Layer:** `singletrip` (`buildQueryFingerprint`, `normalizeSqlForFingerprint`, `hasVolatileSqlFunction`, `deduplicatePendingReads`).
-- **Behavior:** Collapses concurrent reads (and repeated reads inside `@fused` / `"use singletrip"` plans prior to mutations) that share identical normalized SQL, bind parameters, and result mode into **1 physical SQL execution**, fanning decoded results out to every caller.
-- **Safety:** Never deduplicates queries containing volatile SQL functions (`random()`, `gen_random_uuid()`, `uuid_generate_v4()`, `nextval()`, `clock_timestamp()`, `txid_current()`, etc.).
-- **Single-Query Unwrapping:** When `N` identical queries collapse to `1` physical item, `PostgresConnector` executes a plain direct `SELECT` without wrapping it in a JSON envelope.
+- **Layers:** `singletrip` (`deduplicatePendingReads`, `computeReadItemDedupKey`, `adaptCanonicalAstRows`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `serializeParamValue`, `hasVolatileSqlFunction`) + generic `DatabaseConnector.canonicalizeRead` implemented in `singletrip/pg` (`canonicalizePgReadPayload`).
+- **Two-Tier Semantic + Lexical Matching:**
+  1. **Dialect AST Canonicalization (`canonicalizePgReadPayload` via `parseSimplePgSelect`):** Resolves `$k` parameter slots onto each `WHERE` conjunct, sorts commutative `AND` predicates, normalizes `IN ($1, $2)` and `= ANY($1)` into sorted deduplicated sets, normalizes parameterized `LIMIT $k (=1)` (Drizzle `.findFirst()`) and `LIMIT 1` (Kysely / raw `pg`), resolves table aliases, and remaps column projection order, `AS` aliases, and `"array"` <-> `"object"` row shapes per caller via `adaptCanonicalAstRows`.
+  2. **Lexical Fallback (`buildQueryFingerprint`):** When a query uses complex `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, or expressions outside `parseSimplePgSelect`, Pass 1 falls back to comment-stripped, literal-preserving normalized SQL + typed parameter fingerprinting.
+- **Safety:** The PostgreSQL fingerprint hook excludes known volatile or side-effecting calls (`random()`, `gen_random_uuid()`, `nextval()`, `clock_timestamp()`, `txid_current()`, `pg_advisory_lock()`, `pg_notify()`, `set_config()`, etc.).
+- **Single-Query Unwrapping:** When `N` semantically equivalent queries collapse to `1` physical item, `PostgresConnector` executes a plain direct `SELECT` without wrapping it in a JSON envelope.
 
-**Before Pass 1 (3 services querying the same organization in `Promise.all` -> 3-arm JSON envelope scanning `"organizations"` 3 times):**
+The optimizer only canonicalizes a parameterized `IN` list when every element is a valid placeholder. Mixed literals, casts, qualified table names (including `public`), repeated projected columns and constant projections such as `SELECT 1` and `SELECT true` keep their distinct SQL. The lexical fallback can still share identical safe SQL. Other schemas may shadow `public` in `search_path`. Custom volatile functions can be unknown to the built-in list. Disable `deduplicateExactReads` for those requests.
+
+The connector owns both `canonicalizeRead` and `fingerprintReadSql`. A thrown hook rejects the pending batch without recording a trip. A direct, enveloped or primary-key-coalesced result uses each proxied caller's text parser after column remapping.
+
+**Before Pass 1 (Drizzle, Kysely, and raw `pg` issuing 3 syntactically different but semantically identical queries in `Promise.all`):**
 
 ```sql
-SELECT
-  COALESCE(to_json(ARRAY(... FROM (SELECT "id", "name", "credits" FROM "organizations" WHERE "id" = $1) AS "_st_q0")), '[]'::json) AS "r0",
-  COALESCE(to_json(ARRAY(... FROM (SELECT "id", "name", "credits" FROM "organizations" WHERE "id" = $2) AS "_st_q1")), '[]'::json) AS "r1",
-  COALESCE(to_json(ARRAY(... FROM (SELECT "id", "name", "credits" FROM "organizations" WHERE "id" = $3) AS "_st_q2")), '[]'::json) AS "r2"
--- params: [orgId, orgId, orgId]
+-- Caller 1 (Drizzle .findFirst(), array-mode, parameterized LIMIT $3 = 1):
+select "members"."id", "members"."email" from "members"
+where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
+-- params: [orgId, "admin", 1]
+
+-- Caller 2 (Kysely, object-mode, reordered WHERE clauses + literal LIMIT 1):
+select "id", "email" from "members"
+where "role" = $1 and "org_id" = $2 limit 1
+-- params: ["admin", orgId]
+
+-- Caller 3 (Raw pg, table alias + reversed columns + AS alias):
+SELECT m.email AS member_email, m.id FROM members AS m
+WHERE (m.org_id = $1 AND m.role = $2) LIMIT 1;
+-- params: [orgId, "admin"]
 ```
 
-**After Pass 1 (`1` unwrapped plain SQL query, `0` JSON envelope overhead, `2` deduplicated scans):**
+**After Pass 1 (`1` physical SQL execution; `adaptCanonicalAstRows` remaps column order, `"member_email"` alias, and array/object row shapes per caller):**
 
 ```sql
-SELECT "id", "name", "credits" FROM "organizations" WHERE "id" = $1
--- params: [orgId]
+select "members"."id", "members"."email" from "members"
+where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
+-- Executed ONCE inside 1 RTT; 2 redundant index scans eliminated!
 ```
 
 ---
@@ -154,7 +170,7 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 ## Guardrails: Where `singletrip` Defers to PostgreSQL `pg_statistic`
 
 1. **No Intra-Query `JOIN` Reordering or Index Hints:** Static schema metadata lacks value histograms, Most-Common-Values skew, and table cardinality (`pg_statistic`). Single-query join order and index selection remain 100% owned by PostgreSQL's cost-based planner.
-2. **No Unbounded Multi-Row CTE Materialization:** Because PostgreSQL materializes CTEs referenced `2+` times into unindexed Tuplestores, Pass 2 only shares reads bounded to `<= 1` row (PK equality or `LIMIT 1`).
+2. **Bounded guard reuse.** Pass 2 shares only reads bounded to one row. The typed result envelope still materializes its inputs. Keep result sets small.
 
 ---
 
@@ -190,4 +206,4 @@ const pgSession = createPgSession({
 });
 ```
 
-`session.metrics()` reports `statementsExecuted` (physical SQL statements executed), `logicalStatements` (total queries issued by application code), and `deduplicatedStatements` (physical scans saved), which HTTP adapters surface in `Server-Timing` (`singletrip;desc="1 RTT (1 stmts, 0 coalesced, 2 deduped)"`).
+`session.metrics()` reports planned physical statements (`statementsExecuted`), logical calls (`logicalStatements`) and work removed (`deduplicatedStatements`). The connector reports primary-key savings through `reportSavings`. Multiple physical statements can share one trip. Query plans determine actual scan counts. HTTP adapters expose the counters via `Server-Timing`.

@@ -1,16 +1,11 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { eq } from "drizzle-orm";
 import { Kysely, PostgresDialect } from "kysely";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
-  adaptNodePgPool,
   createPgSession,
   injectPgWriteGuardPredicate,
   pgSql,
 } from "../../src/connectors/pg/index.ts";
-import type { PgDriverClient, PgQueryConfig } from "../../src/connectors/pg/index.ts";
 import { UnfusableBarrierError, fused, generateUuidV7 } from "../../src/index.ts";
 import {
   DrizzleSchemaMetadataProvider,
@@ -27,6 +22,8 @@ import {
   organizations,
 } from "../fixtures/crm-schema.ts";
 import type { OrgMetadata } from "../fixtures/crm-schema.ts";
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 type CrmSession = DrizzlePgSession<typeof crmSchema>;
 
@@ -46,30 +43,6 @@ interface KyselyEdgeDb {
     readonly email: string;
     readonly role: string;
   };
-}
-
-class SpyPgDriver implements PgDriverClient {
-  public readonly queries: {
-    readonly text: string;
-    readonly values: readonly unknown[];
-  }[] = [];
-  private readonly inner: PgDriverClient;
-
-  public constructor(inner: PgDriverClient) {
-    this.inner = inner;
-  }
-
-  public reset(): void {
-    this.queries.length = 0;
-  }
-
-  public query(config: PgQueryConfig) {
-    this.queries.push({
-      text: config.text,
-      values: config.values ?? [],
-    });
-    return this.inner.query(config);
-  }
 }
 
 const ORG_ALPHA_ID = "01950000-0000-7000-8000-00000000e001";
@@ -194,28 +167,11 @@ class ConservativeEdgeFusedService {
 }
 
 describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: SpyPgDriver;
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("PostgreSQL pool not initialized");
-    }
-    return pool;
-  }
+  const { requirePool } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
 
   beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    spyClient = new SpyPgDriver(adaptNodePgPool(createdPool));
-
-    await createdPool.query(CRM_DDL);
+    const createdPool = requirePool();
     await createdPool.query(`
       CREATE SEQUENCE IF NOT EXISTS edge_counter_seq START 1;
 
@@ -254,17 +210,8 @@ describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)
     );
   }, 120_000);
 
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
-
   beforeEach(() => {
-    spyClient.reset();
+    spyClient = new RecordingPgClient(requirePool());
   });
 
   it("Pass 3 coalesces heterogeneous Drizzle + Kysely + raw pg PK lookups across jsonb, 64-bit bigint, timestamptz, and missing PKs without decoder corruption", async () => {

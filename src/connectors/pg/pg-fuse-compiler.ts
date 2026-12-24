@@ -17,10 +17,9 @@ import {
   quotePgIdent,
 } from "./pg-fuse-guard-compiler.ts";
 import { stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
-import {
-  injectPgWriteGuardPredicate,
-  skipPgLiteralOrComment,
-} from "./pg-write-guard-injector.ts";
+import { skipPgLiteralOrComment } from "./pg-sql-scanner.ts";
+import { pgTextProjection, pgTextTypes } from "./pg-text-rows.ts";
+import { injectPgWriteGuardPredicate } from "./pg-write-guard-injector.ts";
 
 export { camelToSnakeCase };
 
@@ -130,6 +129,9 @@ function buildCteJsonProjection(
 ): string {
   if (!step.hasReturning) {
     return `'[]'::json`;
+  }
+  if (step.driverOptions?.types === pgTextTypes) {
+    return pgTextProjection(`SELECT * FROM ${quotePgIdent(cteName)}`);
   }
   const rowAlias = `_st_row${String(index)}`;
   if (step.columnCastModes && step.columnCastModes.length > 0) {

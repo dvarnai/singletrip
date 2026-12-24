@@ -5,7 +5,7 @@ import {
   statementUnconditionallyAborts,
 } from "./cfg-stage-partitioner.ts";
 import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
-import type { StagePartition } from "./types/stage-partition.ts";
+import type { SourceMappedChunk } from "./types/source-mapped-chunk.ts";
 import type { TextEditPatch } from "./types/text-edit-patch.ts";
 
 const DETERMINISTIC_CALL_NAMES = new Set([
@@ -81,29 +81,6 @@ function rewriteMemoizedCallsInRange(
 
   visit(baseNode);
   return applyTextPatches(fullCode.slice(baseStart, baseEnd), patches);
-}
-
-function collectDeclaredNames(statements: readonly ts.Statement[]): readonly string[] {
-  const names: string[] = [];
-  const collectBinding = (binding: ts.BindingName): void => {
-    if (ts.isIdentifier(binding)) {
-      names.push(binding.text);
-      return;
-    }
-    for (const elem of binding.elements) {
-      if (ts.isBindingElement(elem)) {
-        collectBinding(elem.name);
-      }
-    }
-  };
-  for (const stmt of statements) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        collectBinding(decl.name);
-      }
-    }
-  }
-  return names;
 }
 
 function formatAbortBranchForStage(
@@ -228,6 +205,20 @@ function shouldEmitPostCaptureCutoff(
   return !singleTailReturn;
 }
 
+export function pushMappedStmtLines(
+  codeLines: string[],
+  lineMappings: (number | null)[],
+  text: string,
+  startOrigLine: number,
+  endOrigLine: number,
+): void {
+  const split = text.split("\n");
+  for (const [offset, piece] of split.entries()) {
+    codeLines.push(piece);
+    lineMappings.push(Math.min(endOrigLine, startOrigLine + offset));
+  }
+}
+
 export function lowerStageStatements(options: {
   readonly statements: readonly ts.Statement[];
   readonly hasWrites: boolean;
@@ -236,7 +227,7 @@ export function lowerStageStatements(options: {
   readonly isTsFile: boolean;
   readonly wrapEarlyReturnForMultiStage: boolean;
   readonly initialDbVars?: ReadonlySet<string>;
-}): string {
+}): SourceMappedChunk {
   const activeDbVars = new Set<string>(options.initialDbVars ?? []);
   const memoCounterRef = { count: 0 };
   const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
@@ -247,18 +238,22 @@ export function lowerStageStatements(options: {
     lastCaptureIdx,
     options.wrapEarlyReturnForMultiStage,
   );
-  const emitted: string[] = [];
+  const codeLines: string[] = [];
+  const lineMappings: (number | null)[] = [];
 
   for (const [stmtIdx, stmt] of options.statements.entries()) {
+    const startOrigLine = options.sourceFile.getLineAndCharacterOfPosition(
+      stmt.getStart(options.sourceFile),
+    ).line;
+    const endOrigLine = options.sourceFile.getLineAndCharacterOfPosition(
+      stmt.getEnd(),
+    ).line;
+
     if (
       ts.isIfStatement(stmt) &&
       !stmt.elseStatement &&
       statementUnconditionallyAborts(stmt.thenStatement)
     ) {
-      const line =
-        options.sourceFile.getLineAndCharacterOfPosition(
-          stmt.getStart(options.sourceFile),
-        ).line + 1;
       const lowered = tryLowerGuardExpression(
         stmt.expression,
         options.sourceFile,
@@ -275,124 +270,49 @@ export function lowerStageStatements(options: {
         options.wrapEarlyReturnForMultiStage,
         earlyTrueLiteral,
       );
-
-      emitted.push(
+      const guardCode =
         lowered !== null
-          ? `if (__st.isCapturing) { __st.registerGuard("L${String(line)}", () => ${lowered}); } else if (${condText}) ${thenText}`
-          : `if (!__st.isCapturing && (${condText})) ${thenText}`,
-      );
+          ? `if (__st.isCapturing) { __st.registerGuard("L${String(startOrigLine + 1)}", () => ${lowered}); } else if (${condText})`
+          : `if (!__st.isCapturing && (${condText}))`;
+      const branchLine = options.sourceFile.getLineAndCharacterOfPosition(
+        stmt.thenStatement.getStart(options.sourceFile),
+      ).line;
+      pushMappedStmtLines(codeLines, lineMappings, guardCode, startOrigLine, branchLine);
+      pushMappedStmtLines(codeLines, lineMappings, thenText, branchLine, endOrigLine);
       if (shouldInsertCaptureCutoff && stmtIdx === lastCaptureIdx) {
-        emitted.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+        codeLines.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+        lineMappings.push(endOrigLine);
       }
       continue;
     }
 
     if (ts.isReturnStatement(stmt)) {
-      emitted.push(
-        emitLoweredReturnStatement({
-          stmt,
-          sourceFile: options.sourceFile,
-          fullCode: options.fullCode,
-          memoCounterRef,
-          wrapEarlyReturnForMultiStage: options.wrapEarlyReturnForMultiStage,
-          dummyReturn,
-          earlyTrueLiteral,
-        }),
-      );
+      const retCode = emitLoweredReturnStatement({
+        stmt,
+        sourceFile: options.sourceFile,
+        fullCode: options.fullCode,
+        memoCounterRef,
+        wrapEarlyReturnForMultiStage: options.wrapEarlyReturnForMultiStage,
+        dummyReturn,
+        earlyTrueLiteral,
+      });
+      pushMappedStmtLines(codeLines, lineMappings, retCode, startOrigLine, endOrigLine);
       continue;
     }
 
     collectStatementBoundDbVars(stmt, options.sourceFile, activeDbVars);
-    emitted.push(
-      rewriteMemoizedCallsInRange(
-        stmt,
-        options.sourceFile,
-        options.fullCode,
-        memoCounterRef,
-      ),
+    const rewritten = rewriteMemoizedCallsInRange(
+      stmt,
+      options.sourceFile,
+      options.fullCode,
+      memoCounterRef,
     );
+    pushMappedStmtLines(codeLines, lineMappings, rewritten, startOrigLine, endOrigLine);
     if (shouldInsertCaptureCutoff && stmtIdx === lastCaptureIdx) {
-      emitted.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+      codeLines.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+      lineMappings.push(endOrigLine);
     }
   }
 
-  return emitted.join("\n");
-}
-
-export function emitMultiStageBody(options: {
-  readonly partitions: readonly StagePartition[];
-  readonly targetName: string;
-  readonly sourceLocation: string;
-  readonly thisExpr: string;
-  readonly paramsArrayExpr: string;
-  readonly sourceFile: ts.SourceFile;
-  readonly fullCode: string;
-  readonly isTsFile: boolean;
-}): string {
-  const chunks: string[] = [];
-  const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
-  const earlyFalseLiteral = options.isTsFile ? "false as const" : "false";
-  const cumulativeDbVars = new Set<string>();
-
-  for (const [partIdx, part] of options.partitions.entries()) {
-    if (part.kind === "barrier-segment") {
-      for (const stmt of part.statements) {
-        chunks.push(
-          options.fullCode.slice(stmt.getStart(options.sourceFile), stmt.getEnd()),
-        );
-      }
-      continue;
-    }
-
-    const isLastPartition = partIdx === options.partitions.length - 1;
-    const exportedVars = isLastPartition ? [] : collectDeclaredNames(part.statements);
-    const bodyText = lowerStageStatements({
-      statements: part.statements,
-      hasWrites: part.hasWrites,
-      sourceFile: options.sourceFile,
-      fullCode: options.fullCode,
-      isTsFile: options.isTsFile,
-      wrapEarlyReturnForMultiStage: !isLastPartition,
-      initialDbVars: cumulativeDbVars,
-    });
-    for (const dbVar of part.dbVariables) {
-      cumulativeDbVars.add(dbVar);
-    }
-
-    const exportFields = exportedVars.length > 0 ? `, ${exportedVars.join(", ")}` : "";
-    const allowanceLine =
-      part.stageIndex > 0
-        ? `  stageAllowance: { additionalTrips: 1, reason: ${JSON.stringify(`fused:stage-${String(part.stageIndex + 1)}`)} },\n`
-        : "";
-    const invokedExpr = isLastPartition
-      ? `__stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {\n` +
-        `  marker: "__singletrip_compiled__",\n` +
-        `  targetName: ${JSON.stringify(`${options.targetName}#stage${String(part.stageIndex + 1)}`)},\n` +
-        `  sourceLocation: ${JSON.stringify(options.sourceLocation)},\n` +
-        allowanceLine +
-        `  hasWrites: ${String(part.hasWrites)},\n` +
-        `  execute: async (_this, _args, __st) => {\n${bodyText}\n  },\n})`
-      : `__stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {\n` +
-        `  marker: "__singletrip_compiled__",\n` +
-        `  targetName: ${JSON.stringify(`${options.targetName}#stage${String(part.stageIndex + 1)}`)},\n` +
-        `  sourceLocation: ${JSON.stringify(options.sourceLocation)},\n` +
-        allowanceLine +
-        `  hasWrites: ${String(part.hasWrites)},\n` +
-        `  execute: async (_this, _args, __st) => {\n${bodyText}\n` +
-        `    if (__st.isCapturing) { return ${dummyReturn}; }\n` +
-        `    return { __stEarly: ${earlyFalseLiteral}${exportFields} };\n  },\n})`;
-
-    if (isLastPartition) {
-      chunks.push(`return await ${invokedExpr};`);
-    } else {
-      const stageVar = `__stStage${String(part.stageIndex)}`;
-      chunks.push(`const ${stageVar} = await ${invokedExpr};`);
-      chunks.push(`if (${stageVar}.__stEarly) { return ${stageVar}.__stVal; }`);
-      if (exportedVars.length > 0) {
-        chunks.push(`const { ${exportedVars.join(", ")} } = ${stageVar};`);
-      }
-    }
-  }
-
-  return `{\n${chunks.join("\n")}\n}`;
+  return { code: codeLines.join("\n"), lineMappings };
 }

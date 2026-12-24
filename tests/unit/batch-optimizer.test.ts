@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canonicalizePgReadPayload,
   compilePgFusePlan,
   compilePgReadEnvelope,
   parseSimplePgSelect,
@@ -90,6 +91,45 @@ describe("Batch & CTE Query Optimizer unit suite", () => {
     const deduped = deduplicatePendingReads(entries, true);
     expect(deduped.physicalItems).toHaveLength(1);
     expect(deduped.deduplicatedCount).toBe(1);
+
+    // AST-driven Pass 1 deduplicates reordered WHERE clauses, IN vs = ANY, LIMIT $k(=1) vs LIMIT 1,
+    // table aliases, and reversed column order!
+    const semanticBatch = [
+      {
+        item: {
+          label: "drizzle-style",
+          payload: {
+            sql: 'select "members"."id", "members"."email" from "members" where ("members"."org_id" = $1 and "members"."id" in ($2, $3)) limit $4',
+            params: ["org-1", "m-2", "m-1", 1],
+          },
+          resultMode: "array" as const,
+          decodeRows: (r: readonly unknown[]) => r,
+        },
+        resolve: () => undefined,
+        reject: () => undefined,
+      },
+      {
+        item: {
+          label: "raw-aliased-reordered",
+          payload: {
+            sql: "SELECT m.email AS member_email, m.id FROM members AS m WHERE m.id = ANY($1) AND m.org_id = $2 LIMIT 1;",
+            params: [["m-1", "m-2", "m-1"], "org-1"],
+          },
+          resultMode: "object" as const,
+          decodeRows: (r: readonly unknown[]) => r,
+        },
+        resolve: () => undefined,
+        reject: () => undefined,
+      },
+    ];
+
+    const astDeduped = deduplicatePendingReads(
+      semanticBatch,
+      true,
+      canonicalizePgReadPayload,
+    );
+    expect(astDeduped.physicalItems).toHaveLength(1);
+    expect(astDeduped.deduplicatedCount).toBe(1);
   });
 
   it("Pass 2: rewrites guard subqueries in compilePgReadEnvelope to reuse a 1-row PK read CTE", () => {

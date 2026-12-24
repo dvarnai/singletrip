@@ -41,10 +41,13 @@ import { primaryUuidV7 } from "singletrip/drizzle";
 
 export const projects = pgTable("projects", {
   id: primaryUuidV7(), // defaults to column name "id"
-  externalKey: primaryUuidV7("pk"), // custom column name if needed
   name: text("name").notNull(),
 });
 ```
+
+Use `primaryUuidV7("pk")` in place of `primaryUuidV7()` when the physical column is named `pk`. Declare one primary key per table.
+
+In a transformed method, the compiler memoizes recognized `generateUuidV7()` calls across capture and replay. Each nested invocation has a separate scope, including IDs allocated before the first database call. The PostgreSQL regression suite compares the returned UUID with `RETURNING` and a separate read of the inserted row.
 
 ### Explicit Pre-Allocation (`generateUuidV7`)
 

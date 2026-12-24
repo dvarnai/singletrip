@@ -14,6 +14,10 @@ export default defineConfig({
     }),
   ],
   test: {
+    // Each integration suite owns a PostgreSQL container. Bound Docker concurrency
+    // on high-core-count hosts so parallel database startups don't exhaust Docker.
+    maxWorkers: 3,
+    minWorkers: 1,
     hookTimeout: 90_000,
     testTimeout: 60_000,
   },

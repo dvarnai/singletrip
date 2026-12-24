@@ -7,6 +7,7 @@ export {
 export type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 export type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 export type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
+export { canonicalizePgReadPayload } from "./pg-ast-canonicalizer.ts";
 export { introspectPgSchemaMetadata } from "./pg-catalog-introspector.ts";
 export { propagateCompositeKeyPredicates } from "./pg-composite-fk-pushdown.ts";
 export { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";

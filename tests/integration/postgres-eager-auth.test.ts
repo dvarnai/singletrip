@@ -1,82 +1,18 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { and, eq } from "drizzle-orm";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { adaptNodePgPool } from "../../src/connectors/pg/index.ts";
-import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
+import { beforeEach, describe, expect, it } from "vitest";
 import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import { DealRepository, OrganizationRepository } from "../fixtures/crm-repositories.ts";
 import { CRM_DDL, crmSchema, members, organizations } from "../fixtures/crm-schema.ts";
-
-class CountingPgClient implements PgDriverClient {
-  public readonly executedSql: string[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.executedSql.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.executedSql.push(config.text);
-    return this.adapted.query(config);
-  }
-}
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 const ORG_ALPHA_ID = "11111111-1111-4111-8111-111111111111";
 const MEMBER_ADMIN_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const MEMBER_VIEWER_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 describe("Non-lazy (eager) auth via verifyContextGuards (Docker)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: CountingPgClient;
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("PostgreSQL test pool was not initialized.");
-    }
-    return pool;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    spyClient = new CountingPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
+  const { requirePool } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
 
   beforeEach(async () => {
     const activePool = requirePool();
@@ -95,7 +31,7 @@ describe("Non-lazy (eager) auth via verifyContextGuards (Docker)", () => {
          ($2, $3, 'viewer@alpha.test', 'viewer')`,
       [MEMBER_ADMIN_ID, MEMBER_VIEWER_ID, ORG_ALPHA_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(activePool);
   });
 
   it("verifies multiple auth guards + loads viewer context in 1 upfront RTT before non-DB external work", async () => {

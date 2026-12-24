@@ -1,10 +1,6 @@
-import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { and, count, eq, gt, max, sql } from "drizzle-orm";
-import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { adaptNodePgPool, compilePgMutationPlan } from "../../src/connectors/pg/index.ts";
-import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import {
   createDrizzlePgSession,
   withDrizzle,
@@ -28,38 +24,8 @@ import {
   members,
   organizations,
 } from "../fixtures/crm-schema.ts";
-
-class CountingPgClient implements PgDriverClient {
-  public readonly executedSql: string[] = [];
-  private readonly adapted: PgDriverClient;
-
-  public constructor(pool: pg.Pool) {
-    this.adapted = adaptNodePgPool(pool);
-  }
-
-  public reset(): void {
-    this.executedSql.length = 0;
-  }
-
-  public query(config: {
-    readonly text: string;
-    readonly values?: readonly unknown[];
-    readonly rowMode?: "array";
-    readonly types?: {
-      readonly getTypeParser: (
-        typeId: number,
-        format?: "text" | "binary",
-      ) => (value: string) => unknown;
-    };
-  }): Promise<{
-    readonly rows: readonly unknown[];
-    readonly rowCount?: number | null;
-    readonly command?: string;
-  }> {
-    this.executedSql.push(config.text);
-    return this.adapted.query(config);
-  }
-}
+import { usePostgres } from "../fixtures/postgres.ts";
+import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
 const ORG_ALPHA_ID = "11111111-1111-4111-8111-111111111111";
 const ORG_BETA_ID = "22222222-2222-4222-8222-222222222222";
@@ -70,44 +36,8 @@ const DEAL_TWO_ID = "dddddddd-2222-4222-8222-222222222222";
 const LARGE_REVENUE_CENTS = 9_007_199_254_740_999n;
 
 describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
-  let container: StartedPostgreSqlContainer | undefined;
-  let pool: pg.Pool | undefined;
-  let spyClient: CountingPgClient;
-
-  function requirePool(): pg.Pool {
-    if (!pool) {
-      throw new Error("PostgreSQL test pool was not initialized.");
-    }
-    return pool;
-  }
-
-  function requireContainer(): StartedPostgreSqlContainer {
-    if (!container) {
-      throw new Error("PostgreSQL test container was not initialized.");
-    }
-    return container;
-  }
-
-  beforeAll(async () => {
-    const started = await new PostgreSqlContainer("postgres:16-alpine").start();
-    container = started;
-    const createdPool = new pg.Pool({
-      connectionString: started.getConnectionUri(),
-      max: 4,
-    });
-    pool = createdPool;
-    await createdPool.query(CRM_DDL);
-    spyClient = new CountingPgClient(createdPool);
-  });
-
-  afterAll(async () => {
-    if (pool) {
-      await pool.end();
-    }
-    if (container) {
-      await container.stop();
-    }
-  });
+  const { requirePool, requireContainer } = usePostgres(CRM_DDL);
+  let spyClient: RecordingPgClient;
 
   beforeEach(async () => {
     const activePool = requirePool();
@@ -135,7 +65,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
          ($2, $3, NULL, 'Unassigned Renewal', 75000, '2026-12-23T15:00:00Z')`,
       [DEAL_ONE_ID, DEAL_TWO_ID, ORG_ALPHA_ID, MEMBER_ADMIN_ID],
     );
-    spyClient.reset();
+    spyClient = new RecordingPgClient(activePool);
   });
 
   it("fuses standard Drizzle selects, joins with duplicate column names, aggregates, 64-bit bigints, dates, jsonb, and relational queries into 1 wire round trip", async () => {

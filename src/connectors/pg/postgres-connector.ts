@@ -7,9 +7,12 @@ import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
+import { canonicalizePgReadPayload } from "./pg-ast-canonicalizer.ts";
 import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
 import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
 import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
+import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
+import { parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
 
 const RAW_TEXT_TYPE_IDS = new Set<number>([
   pg.types.builtins.TIMESTAMPTZ,
@@ -37,7 +40,16 @@ function arrayModeTextTypeParser(
   return lookupParser(typeId, format ?? "text");
 }
 
-function parseJsonRowsPayload(rawCell: unknown): readonly unknown[] {
+function parseJsonRowsPayload(
+  rawCell: unknown,
+  item: {
+    readonly driverOptions?: Readonly<Record<string, unknown>>;
+    readonly resultMode?: "array" | "object";
+  },
+): readonly unknown[] {
+  if (item.driverOptions?.types === pgTextTypes) {
+    return parsePgTextRows(rawCell, item.resultMode ?? "object");
+  }
   const parsed: unknown =
     typeof rawCell === "string" ? (JSON.parse(rawCell) as unknown) : rawCell;
   if (!Array.isArray(parsed)) {
@@ -48,6 +60,7 @@ function parseJsonRowsPayload(rawCell: unknown): readonly unknown[] {
 
 export class PostgresConnector implements DatabaseConnector {
   public readonly dialectName = "postgresql";
+  public readonly fingerprintReadSql = fingerprintPgReadSql;
   public readonly capabilities: ConnectorCapabilities = {
     supportsReadFusion: true,
     supportsAtomicMutationPlan: true,
@@ -61,8 +74,26 @@ export class PostgresConnector implements DatabaseConnector {
     this.client = client;
   }
 
+  public canonicalizeRead(payload: {
+    readonly sql: string;
+    readonly params: readonly unknown[];
+  }) {
+    return canonicalizePgReadPayload(payload);
+  }
+
+  // The coordinator requests raw rows. Low-level callers may supply their own
+  // result decoders, which each determine the corresponding result type.
+  public executeReadBatch<TResult>(
+    items: readonly ReadBatchItem<TResult>[],
+    reportSavings?: (savedPhysicalQueries: number) => void,
+  ): Promise<readonly TResult[]>;
+  public executeReadBatch(
+    items: readonly ReadBatchItem[],
+    reportSavings?: (savedPhysicalQueries: number) => void,
+  ): Promise<readonly unknown[]>;
   public async executeReadBatch(
     items: readonly ReadBatchItem[],
+    reportSavings?: (savedPhysicalQueries: number) => void,
   ): Promise<readonly unknown[]> {
     if (items.length === 0) {
       return [];
@@ -73,7 +104,9 @@ export class PostgresConnector implements DatabaseConnector {
       const reducedResults = await this.executePhysicalReadItems(
         coalescedPlan.reducedItems,
       );
-      return coalescedPlan.demultiplex(reducedResults);
+      const results = coalescedPlan.demultiplex(reducedResults);
+      reportSavings?.(coalescedPlan.savedPhysicalQueries);
+      return results;
     }
 
     return this.executePhysicalReadItems(items);
@@ -125,7 +158,7 @@ export class PostgresConnector implements DatabaseConnector {
     const envelopeRow = (response.rows[0] as readonly unknown[] | undefined) ?? [];
 
     return items.map((item, index) => {
-      const decodedRows = parseJsonRowsPayload(envelopeRow[index]);
+      const decodedRows = parseJsonRowsPayload(envelopeRow[index], item);
       return item.decodeRows(decodedRows);
     });
   }
@@ -166,6 +199,7 @@ export class PostgresConnector implements DatabaseConnector {
     for (const [index, step] of plan.steps.entries()) {
       stepRows[step.name] = parseJsonRowsPayload(
         row[index + 2],
+        step,
       ) as readonly (readonly unknown[])[];
     }
 
@@ -205,7 +239,7 @@ export class PostgresConnector implements DatabaseConnector {
 
     const stepRows: Record<string, readonly unknown[]> = {};
     for (const [index, step] of plan.steps.entries()) {
-      stepRows[step.id] = parseJsonRowsPayload(row[index + 2]);
+      stepRows[step.id] = parseJsonRowsPayload(row[index + 2], step);
     }
 
     return {

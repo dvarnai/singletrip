@@ -5,7 +5,7 @@ import type { FuseStepEntry } from "../../core/types/fuse-step-entry.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
 import { camelToSnakeCase, quotePgIdent } from "./pg-fuse-guard-compiler.ts";
 import { stripPgCommentsAndLiterals } from "./pg-parameter-rewriter.ts";
-import { parseSimplePgSelect } from "./pg-simple-select-parser.ts";
+import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
 import { injectPgWriteGuardPredicate } from "./pg-write-guard-injector.ts";
 import type { SimplePgSelectAst } from "./types/simple-pg-select-ast.ts";
 
@@ -107,7 +107,7 @@ function propagateOntoReadStep(options: {
   readonly knownEqualities: Map<string, unknown>;
 }): CompiledQueryPayload {
   let payload = options.step.payload;
-  const ast = parseSimplePgSelect(payload.sql, payload.params);
+  const ast = parseOptimizablePgSelect(payload.sql, payload.params);
   if (!ast) {
     return payload;
   }

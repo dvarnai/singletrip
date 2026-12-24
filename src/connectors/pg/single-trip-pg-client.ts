@@ -7,6 +7,7 @@ import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
 import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
 import { classifyPgStatement, summarizePgLabel } from "./pg-sql-classifier.ts";
+import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
 import type { PgQueryConfig } from "./types/pg-query-config.ts";
 import type { PgQueryResult } from "./types/pg-query-result.ts";
 
@@ -35,9 +36,12 @@ function isPgCursorLike(value: unknown): value is PgCursorLike {
 function buildQueryResult<TRow>(
   rows: readonly unknown[],
   command: PgQueryResult["command"],
+  types?: PgQueryConfig["types"],
 ): PgQueryResult<TRow> {
   const preservedRows =
-    extractCteStepId(rows) !== null ? (rows as unknown as TRow[]) : ([...rows] as TRow[]);
+    extractCteStepId(rows) !== null
+      ? (rows as unknown as TRow[])
+      : (decodePgFields(rows, types) as TRow[]);
   return {
     rows: preservedRows,
     rowCount: rows.length,
@@ -152,8 +156,8 @@ export class SingleTripPgClient {
         label,
         payload: { sql: config.text, params },
         resultMode,
-        ...(config.types ? { driverOptions: { types: config.types } } : {}),
-        decodeRows: (rows) => buildQueryResult<TRow>(rows, verb),
+        driverOptions: { types: pgTextTypes },
+        decodeRows: (rows) => buildQueryResult<TRow>(rows, verb, config.types),
       });
     }
 
@@ -178,9 +182,10 @@ export class SingleTripPgClient {
             unguardedQuery: payload,
             buildGuardedQuery: () => payload,
             resultMode,
+            driverOptions: { types: pgTextTypes },
             columnCastModes: [],
             hasReturning,
-            decodeRows: (rows) => buildQueryResult<TRow>(rows, verb),
+            decodeRows: (rows) => buildQueryResult<TRow>(rows, verb, config.types),
           }),
         },
       },

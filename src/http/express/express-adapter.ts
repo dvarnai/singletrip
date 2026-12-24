@@ -13,6 +13,14 @@ import type { ExpressMiddlewareConfig } from "./types/express-middleware-config.
 import type { ExpressNextLike } from "./types/express-next-like.ts";
 import type { ExpressSingleTripToolkit } from "./types/express-single-trip-toolkit.ts";
 
+async function closeExpressSession(close: () => void | Promise<void>): Promise<void> {
+  try {
+    await close();
+  } catch {
+    // The response has closed. Neither a throw nor a rejection can go to next().
+  }
+}
+
 function attachExpressTelemetryHook(
   response: ExpressResponseLike,
   session: GuardCapableSession,
@@ -159,7 +167,7 @@ export function createExpressSingleTrip<
       if (managed.close) {
         const closeFn = managed.close;
         response.once("close", () => {
-          void Promise.resolve(closeFn()).catch(() => undefined);
+          void closeExpressSession(closeFn);
         });
       }
 
