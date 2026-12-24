@@ -11,5 +11,6 @@ export interface CompiledFusePlan<TArgs extends readonly unknown[], TResult> {
   };
   readonly hasWrites: boolean;
   readonly hasReplayOnlyGuard?: boolean;
+  readonly concreteInputIndices?: readonly number[];
   execute(thisArg: unknown, args: TArgs, helper: FuseRuntimeHelper): Promise<TResult>;
 }

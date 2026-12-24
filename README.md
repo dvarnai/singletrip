@@ -250,6 +250,20 @@ The npm package includes two agent skills. Use [`singletrip-fusion`](./.agents/s
 
 The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
 
+### Can conditional queries and loops use one trip?
+
+Yes, when the choice is available before capture or can be expressed in SQL. The default remains `maxRoundTrips: 1`. The compiler rejects unsupported query paths and never silently adds a trip.
+
+| Decision or repetition           | Supported shape                                                                                                                                          |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A request flag or mode           | Terminal `if`, ternary or non-fallthrough `switch`. Only the chosen query runs. Returning a literal can use zero trips.                                  |
+| Independent lookups by input key | A bounded `Promise.all(ids.map(...))` or `for...of` with one simple read per key. Up to 100 dense scalar inputs, in order. Prefer `ANY` for a large set. |
+| A row chooses a read             | A SQL-compatible test followed by two terminal plain PostgreSQL `SELECT` alternatives. Both must be safe to describe.                                    |
+| A row supplies a parameter       | A direct field, a choice between literals, a row count or supported numeric arithmetic in a raw query's values array.                                    |
+| Related, recursive or bulk work  | Use `pgRelatedRows`, `pgAncestors` or `pgBulkInsert` explicitly. Use `pgProcedure` outside fusion for an existing audited procedure.                     |
+
+See [dynamic control flow](./docs/cross-await-fusion.md#dynamic-control-flow) and [bulk inserts and stored procedures](./docs/mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures). A replay annotation cannot make a row-dependent JavaScript loop, a dynamic SQL choice or an opaque conditional query safe during capture.
+
 ## Public Exports Summary
 
 **Application API.** Start with session factories, `session.db`, guards, mutation steps, UUID helpers, repositories, metrics, and HTTP or platform adapters. Changes to these contracts should include an installed-consumer check and a behavior test.
@@ -270,6 +284,7 @@ The compiler recognizes supported query syntax, direct imports of common SQL hel
 
 - `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool` — Pure `pg` session & pool constructors.
 - `SingleTripPgClient` — `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads and blocks `BEGIN` transactions.
+- `pgRelatedRows` and `pgAncestors` build bounded relational and recursive read configurations. `pgBulkInsert` builds one parameterized insert. `pgProcedure` builds an explicit standalone `CALL`.
 - `pgSql` & `PgRawStepFactory` — Parameterized SQL template tag and raw CTE mutation step factory.
 - `PostgresConnector`, `canonicalizePgReadPayload`, `introspectPgSchemaMetadata`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `parseSimplePgSelect`, `planReadEnvelopeGuardReuse`, `planPkPointLookupCoalescing`, `propagateCompositeKeyPredicates`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
 

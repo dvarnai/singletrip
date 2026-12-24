@@ -136,7 +136,7 @@ When Query B needs a foreign key from Query A (`const deal = await getDeal(dealI
 
 ### 4. Replace `for (...) { await ... }` Loops with `CoalescingRepository`
 
-Sequential `for (const item of items) { await dealRepo.findById(item.id) }` loops burn `N` round trips. Bind a request-scoped `CoalescingRepository` (any ORM/raw `pg`) or `DrizzleTableRepository` (`const dealRepo = new DealRepository(session)`) and call `await dealRepo.findByIds(ids)` (or `Promise.all(items.map((item) => dealRepo.findById(item.id)))`) so duplicate keys deduplicate and all keys collapse into a single `WHERE id = ANY(...)` / `IN (...)` query inside the current 1-RTT batch.
+Outside a compiled batch, sequential `for (const item of items) { await dealRepo.findById(item.id) }` loops burn `N` round trips. Bind a request-scoped `CoalescingRepository` (any ORM/raw `pg`) or `DrizzleTableRepository` (`const dealRepo = new DealRepository(session)`) and call `await dealRepo.findByIds(ids)` (or `Promise.all(items.map((item) => dealRepo.findById(item.id)))`) so duplicate keys deduplicate and all keys collapse into a single `WHERE id = ANY(...)` / `IN (...)` query inside the current 1-RTT batch.
 
 ---
 
@@ -145,6 +145,8 @@ Sequential `for (const item of items) { await dealRepo.findById(item.id) }` loop
 Generate entity IDs upfront in memory via `generateUuidV7()` (see [Client-Side UUIDv7 IDs](./client-side-ids.md)) so parent and child rows share the foreign key before talking to PostgreSQL and execute together inside one `session.mutate({ steps })` CTE.
 
 ---
+
+For small independent input lists, the [compiler can batch](./cross-await-fusion.md#batch-independent-lookups) a complete `for...of` or `Promise.all(ids.map(...))` workflow with up to 100 scalar keys. A list obtained from a database query requires a different approach. Use a set predicate, `pgRelatedRows` for bounded children or `pgAncestors` for a bounded parent chain. Use `pgBulkInsert` when a single insert has the intended semantics. Check the [trigger and procedure constraints](./mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures) before replacing sequential writes.
 
 ## When You _Genuinely_ Need 2 Round Trips
 

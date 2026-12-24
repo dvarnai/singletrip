@@ -30,7 +30,7 @@ function isStageLocal(id: ts.Identifier, statements: ReadonlySet<ts.Statement>):
   );
 }
 
-function assignmentTarget(node: ts.Node): ts.Expression | undefined {
+export function assignmentTarget(node: ts.Node): ts.Expression | undefined {
   if (
     ts.isBinaryExpression(node) &&
     node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&

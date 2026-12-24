@@ -73,13 +73,22 @@ async function guardedHelper(session: PgSingleTripSession, allowed: boolean) {
   if (!allowed) {
     return null;
   }
+  const updated = await session.db.query("UPDATE inventory SET available = 100");
+  return updated;
+}
+
+async function selectedHelper(session: PgSingleTripSession, allowed: boolean) {
+  "use singletrip";
+  if (!allowed) {
+    return null;
+  }
   return session.db.query("UPDATE inventory SET available = 100");
 }
 
-async function nestedGuard(session: PgSingleTripSession) {
+async function nestedGuard(session: PgSingleTripSession, apply: typeof guardedHelper) {
   "use singletrip";
   await session.db.query("UPDATE inventory SET available = 0");
-  return /* @singletrip-replayable write */ guardedHelper(session, false);
+  return /* @singletrip-replayable write */ apply(session, false);
 }
 
 const actor = generateUuidV7();
@@ -169,7 +178,15 @@ describe("Guards on mutation results", () => {
 
   it("rejects a late SQL guard in a nested plan before dispatch", async () => {
     const { session, verify } = request();
-    await expect(nestedGuard(session)).rejects.toThrow(/before the first write/u);
+    await expect(nestedGuard(session, guardedHelper)).rejects.toThrow(
+      /before the first write/u,
+    );
+    await verify(0, 1);
+  });
+
+  it("rejects an input-selected plan nested after a write before dispatch", async () => {
+    const { session, verify } = request();
+    await expect(nestedGuard(session, selectedHelper)).rejects.toThrow(/outermost/u);
     await verify(0, 1);
   });
 });

@@ -9,7 +9,7 @@ const TRANSACTION = new Set([
   "SAVEPOINT",
   "RELEASE",
 ]);
-const WRITE = new Set(["INSERT", "UPDATE", "DELETE", "MERGE"]);
+const WRITE = new Set(["INSERT", "UPDATE", "DELETE", "MERGE", "CALL"]);
 const READ = new Set(["SELECT", "TABLE", "VALUES"]);
 
 function commandIntent(command: string): SqlIntent {
@@ -146,4 +146,18 @@ export function inspectStrippedSql(stripped: string) {
 
 export function classifySqlIntent(sql: string): SqlIntent {
   return inspectStrippedSql(stripSqlCommentsAndLiterals(sql)).intent;
+}
+
+// Both arms must be safe to plan. Parentheses are intentionally excluded,
+// including function calls, subqueries and locking clauses hidden in a CTE.
+export function isPlainBranchRead(sql: string): boolean {
+  const stripped = stripSqlCommentsAndLiterals(sql).trim().replace(/;$/u, "");
+  const head = /^SELECT\b/iu.exec(stripped);
+  if (!head) {
+    return false;
+  }
+  const tail = stripped.slice(head[0].length);
+  return !/[();]|\b(?:SELECT|WITH|UNION|EXCEPT|INTERSECT|INSERT|UPDATE|DELETE|MERGE|INTO|FOR|NEXT|CURRENT_\w+|LOCALTIME|LOCALTIMESTAMP|SESSION_USER|USER|SYSTEM_USER)\b/iu.test(
+    tail,
+  );
 }

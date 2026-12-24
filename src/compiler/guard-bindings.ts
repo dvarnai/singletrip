@@ -3,6 +3,7 @@ import { directQuery } from "./direct-query.ts";
 import { isPromiseAll } from "./database-operation.ts";
 import { directResultKind, inferredMethod } from "./query-wrapper.ts";
 import { methodContract } from "./replay-classes.ts";
+import { declaration } from "./local-bindings.ts";
 import type { GuardValue } from "./types/guard-value.ts";
 import type { QueryWrapperValue } from "./types/query-wrapper-value.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
@@ -133,6 +134,23 @@ export class GuardBindings {
 
   public observe(stmt: ts.Statement): void {
     if (!ts.isVariableStatement(stmt)) {
+      // Function-scoped variables escape blocks even if the initializer
+      // depends on a path or iteration that capture cannot reproduce.
+      const nested = (node: ts.Node): void => {
+        if (ts.isFunctionLike(node)) {
+          return;
+        }
+        if (
+          ts.isVariableDeclarationList(node) &&
+          !(node.flags & ts.NodeFlags.BlockScoped)
+        ) {
+          for (const entry of node.declarations) {
+            this.bind(entry.name, unsafe);
+          }
+        }
+        ts.forEachChild(node, nested);
+      };
+      nested(stmt);
       return;
     }
     const immutable = !!(stmt.declarationList.flags & ts.NodeFlags.Const);
@@ -163,12 +181,32 @@ export class GuardBindings {
     }
   }
 
+  public localClosure(decl: ts.Declaration): boolean {
+    if (ts.isFunctionDeclaration(decl)) {
+      return ts.isBlock(decl.parent);
+    }
+    if (
+      !ts.isVariableDeclaration(decl) ||
+      !decl.initializer ||
+      !ts.isBlock(decl.parent.parent.parent)
+    ) {
+      return false;
+    }
+    // A closure declared before the SELECT can still read later bindings.
+    const init = unwrapExpression(decl.initializer);
+    return ts.isArrowFunction(init) || ts.isFunctionExpression(init);
+  }
+
   public reference(node: ts.Node): string | undefined {
     if (ts.isAwaitExpression(node)) {
       return "awaited result";
     }
     if (ts.isIdentifier(node)) {
       const binding = this.names.get(node.text);
+      const decl = declaration(node);
+      if (decl && this.localClosure(decl)) {
+        return node.text;
+      }
       return binding && binding.kind !== "concrete" ? node.text : undefined;
     }
     if (ts.isTypeNode(node)) {

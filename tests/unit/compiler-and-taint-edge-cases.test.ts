@@ -171,7 +171,10 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
         ],
       });
 
-      expect(compiled.sql).toContain('("_st_r0"."metadata" #>> $2::text[]) = $3');
+      expect(compiled.sql).toContain(
+        `jsonb_typeof((to_jsonb("_st_r0"."metadata") #> $2::text[])) = 'string'`,
+      );
+      expect(compiled.sql).toContain(`#>> '{}' END COLLATE "C") = $3`);
       expect(compiled.sql).toContain('"_st_r0"."role" = ANY($4)');
       expect(compiled.sql).toContain('"_st_r0"."role" <> ALL($5)');
       expect(compiled.params).toEqual([

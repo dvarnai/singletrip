@@ -54,6 +54,12 @@ Every ORM and SQL builder on `node-postgres` funnels through `client.query(...)`
 
 ---
 
+## Conditional plans
+
+The compiler selects input-only alternatives before capture. A bounded independent batch snapshots the input once and reuses it on replay. A database-derived decision follows a different path. Capture records both plain terminal read descriptors under distinct step IDs, even when their SQL strings are equal. PostgreSQL computes `_st_read_branch` once and gates each result with `CASE`. A suppressed result carries a separate sentinel so an empty result stays distinguishable. Replay checks the chosen path before decoding.
+
+Connectors opt into `supportsFlowExpressions` to handle these branches and symbolic counts, choices and arithmetic. A connector without that capability must never receive such a plan for ordinary parameter binding. The compiler only substitutes supported complete values in direct query parameter arrays. It rejects unsupported row-dependent JavaScript that could influence new queries. The default trip budget and the prohibition on interactive transactions apply to every path.
+
 ## How PostgreSQL rows reach each caller
 
 A single physical read uses the normal driver query. For concurrent reads, `compilePgReadEnvelope`, `offsetPgParameters` and `stripTrailingSemicolon` combine multiple physical queries into one statement. The connector skips guard reuse planning when the batch has no guards.

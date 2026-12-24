@@ -27,6 +27,9 @@
     "singletrip:CoalescingRepository": 2
   },
   "tags": ["singletrip/pg:pgSql", "drizzle-orm:sql", "kysely:sql"],
+  "writeConfigs": ["singletrip/pg:pgBulkInsert"],
+  "standaloneConfigs": ["singletrip/pg:pgProcedure"],
+  "readConfigs": ["singletrip/pg:pgRelatedRows", "singletrip/pg:pgAncestors"],
   "expressions": {
     "drizzle-orm": [
       "eq",

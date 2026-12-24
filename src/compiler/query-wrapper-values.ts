@@ -9,7 +9,7 @@ function isField(key: string) {
   return key !== "then" && key !== "toJSON" && key !== "__proto__";
 }
 
-function columnMapper(call: ts.CallExpression): boolean {
+export function columnMapper(call: ts.CallExpression): boolean {
   const fn = call.arguments[0];
   if (
     call.arguments.length !== 1 ||

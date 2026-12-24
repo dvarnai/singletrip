@@ -69,6 +69,7 @@ export class PostgresConnector implements DatabaseConnector {
     supportsAtomicMutationPlan: true,
     supportsReturning: true,
     supportsUnifiedFusePlan: true,
+    supportsFlowExpressions: true,
   };
 
   private readonly client: PgDriverClient;
@@ -270,8 +271,21 @@ export class PostgresConnector implements DatabaseConnector {
     }
 
     const stepRows: Record<string, readonly unknown[]> = {};
+    let selectedReadId: string | undefined;
     for (const [index, step] of plan.steps.entries()) {
       const cell = row[index + 2];
+      if (
+        step.id === plan.readBranch?.whenTrue ||
+        step.id === plan.readBranch?.whenFalse
+      ) {
+        if (cell === null) {
+          continue;
+        }
+        if (selectedReadId) {
+          throw new Error("PostgreSQL returned both arms of a conditional read.");
+        }
+        selectedReadId = step.id;
+      }
       stepRows[step.id] =
         !step.gateOnGuardId &&
         step.hasReturning &&
@@ -285,6 +299,7 @@ export class PostgresConnector implements DatabaseConnector {
       ok,
       failedGuards,
       stepRows,
+      ...(selectedReadId ? { selectedReadId } : {}),
     };
   }
 }

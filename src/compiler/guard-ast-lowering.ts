@@ -135,6 +135,17 @@ function tryLowerBinaryExpression(
   if (!sqlOp) {
     return null;
   }
+  // JavaScript loose equality coerces types. Only its nullish idiom has
+  // SQL semantics we can preserve for a symbolic value.
+  if (
+    (tok === ts.SyntaxKind.EqualsEqualsToken ||
+      tok === ts.SyntaxKind.ExclamationEqualsToken) &&
+    binary.left.kind !== ts.SyntaxKind.NullKeyword &&
+    binary.right.kind !== ts.SyntaxKind.NullKeyword &&
+    bindings.reference(binary)
+  ) {
+    return null;
+  }
   if (
     !operandIsCompilable(binary.left, bindings) ||
     !operandIsCompilable(binary.right, bindings)

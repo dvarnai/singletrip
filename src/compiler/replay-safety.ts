@@ -16,6 +16,8 @@ import {
 } from "./replay-annotations.ts";
 import { isReplayableClass, methodContract } from "./replay-classes.ts";
 import { isQueryExpression } from "./query-expressions.ts";
+import { returnedOpaqueAlias, returnsEitherOperand } from "./returned-aliases.ts";
+import { standaloneQuery } from "./direct-query.ts";
 import { wrapperRejection } from "./query-wrapper.ts";
 import { readsGetter } from "./visible-getter.ts";
 import { isGlobal } from "./local-bindings.ts";
@@ -96,6 +98,47 @@ function isCapturedQuery(node: ts.CallExpression, stmt: ts.Statement): boolean {
   return ts.isAwaitExpression(base) && isDirectOperation(node, base.expression);
 }
 
+// Returning an opaque helper implicitly awaits its result, even without an
+// await token. Follow only expressions which can supply that return value.
+// Predicates, argument computations and returns inside callbacks stay local.
+function flowsToReturn(node: ts.CallExpression, stmt: ts.Statement): boolean {
+  let value: ts.Expression = node;
+  for (;;) {
+    const parent: ts.Node = value.parent;
+    if (ts.isReturnStatement(parent)) {
+      return (
+        parent === stmt ||
+        ts.findAncestor(parent, (p) => p === stmt || ts.isFunctionLike(p)) === stmt
+      );
+    }
+    if (
+      ts.isArrayLiteralExpression(parent) &&
+      ts.isCallExpression(parent.parent) &&
+      isPromiseAll(parent.parent)
+    ) {
+      value = parent.parent;
+      continue;
+    }
+    if (
+      ts.isAwaitExpression(parent) ||
+      (ts.isConditionalExpression(parent) && parent.condition !== value) ||
+      (ts.isBinaryExpression(parent) && returnsOperand(parent, value)) ||
+      (ts.isExpression(parent) && unwrapExpression(parent) === unwrapExpression(value))
+    ) {
+      value = parent;
+      continue;
+    }
+    return false;
+  }
+}
+
+function returnsOperand(expr: ts.BinaryExpression, value: ts.Expression): boolean {
+  const op = expr.operatorToken.kind;
+  return (
+    returnsEitherOperand(op) || (op === ts.SyntaxKind.CommaToken && value === expr.right)
+  );
+}
+
 function checkCallPosition(
   node: ts.CallExpression | ts.NewExpression,
   stmt: ts.Statement,
@@ -103,7 +146,9 @@ function checkCallPosition(
 ): void {
   if (
     ts.isCallExpression(node) &&
-    (databaseOperation(node) || isWriteHelper(node)) &&
+    (databaseOperation(node) ||
+      isWriteHelper(node) ||
+      (isReplayable(node, stmt, source) && flowsToReturn(node, stmt))) &&
     !isCapturedQuery(node, stmt)
   ) {
     reject(
@@ -212,6 +257,13 @@ function assertStatementSafe(stmt: ts.Statement, source: ts.SourceFile): void {
   const root = directCall(stmt);
   const declaredBarrier = root && methodContract(root).contract === "barrier";
   const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && standaloneQuery(node)) {
+      reject(
+        node,
+        source,
+        "Run a stored procedure as a standalone query outside fusion.",
+      );
+    }
     if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) {
       return;
     }
@@ -267,5 +319,13 @@ export function assertReplaySafe(
 ): void {
   for (const stmt of statements) {
     assertStatementSafe(stmt, source);
+  }
+  const alias = returnedOpaqueAlias(statements, source);
+  if (alias) {
+    reject(
+      alias,
+      source,
+      "A returned alias may implicitly await a conditional query. Await the helper directly in a separate statement or return the recognized query directly.",
+    );
   }
 }

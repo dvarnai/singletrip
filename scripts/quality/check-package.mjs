@@ -66,6 +66,11 @@ function prepareExamples() {
   // Compile the actual published snippets. Supply just the surrounding application
   // bindings for examples that assume an existing database or schema.
   const modules = {
+    inputChoice: example("docs/cross-await-fusion.md", "function listTasks("),
+    inputBatch: example("docs/cross-await-fusion.md", "function byId("),
+    readChoice: example("docs/cross-await-fusion.md", "function taskList("),
+    relations: example("docs/cross-await-fusion.md", "export const newestTasks ="),
+    insertTasks: example("docs/mutations-and-guarded-ctes.md", "function insertTasks("),
     quickstart: example("README.md", "export async function summary("),
     raw: example("README.md", "export async function loadProjectTeam("),
     reserve: example(
@@ -117,6 +122,7 @@ function checkFusedExamples() {
   const snippets = [
     example("README.md", "export async function loadProjectTeam("),
     example("README.md", "async function kyselyDebitWithDirective("),
+    example("docs/mutations-and-guarded-ctes.md", "function insertTasks("),
     example(".agents/skills/singletrip-fusion/SKILL.md", "function reserveStock("),
     ...[
       "class DealCheckoutService",
@@ -125,6 +131,9 @@ function checkFusedExamples() {
       "function loadLabel(",
       "function countRows(",
       "function renameDeal(",
+      "function listTasks(",
+      "function byId(",
+      "function taskList(",
     ].map((marker) => example("docs/cross-await-fusion.md", marker)),
   ];
   writeFileSync(join(consumer, "examples.json"), JSON.stringify(snippets));
@@ -185,6 +194,7 @@ function checkConsumer() {
     "entrypoints.mts",
     "decorated-repository.mts",
     "decorated-workflow.mts",
+    "pg-plans.mts",
     "application.mts",
     "routers.mts",
     "drizzle.mts",
@@ -212,6 +222,11 @@ function checkConsumer() {
     "allowance.mts",
     "raw.mts",
     "reserve.mts",
+    "inputChoice.mts",
+    "inputBatch.mts",
+    "readChoice.mts",
+    "relations.mts",
+    "insertTasks.mts",
   ]);
   run(["application.mjs"]);
   run(["routers.mjs"]);
@@ -227,11 +242,13 @@ function checkConsumer() {
     "--allowImportingTsExtensions",
     "entrypoints.mts",
     "decorated-workflow.mts",
+    "pg-plans.mts",
   ]);
   // Drizzle's declarations also reference unrelated optional database drivers.
   run([...tsc, "--skipLibCheck", "drizzle.mts"]);
   run(["--import", "singletrip/register", "entrypoints.mts"]);
   run(["--import", "singletrip/register", "decorated-workflow.mts"]);
+  run(["--import", "singletrip/register", "pg-plans.mts"]);
   run(["drizzle.mjs"]);
   return { fusionExamples };
 }
@@ -240,7 +257,7 @@ try {
   installPackage();
   const { fusionExamples } = checkConsumer();
   console.log(
-    `Verified nine packed entrypoints, Stage 3 decorators across modules, the debug inspector, application contracts, nine typed examples and ${fusionExamples} fusion examples.`,
+    `Verified nine packed entrypoints, Stage 3 decorators across modules, PostgreSQL helpers, input branches and batches, the debug inspector, application contracts, published TypeScript examples and ${fusionExamples} fusion examples.`,
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

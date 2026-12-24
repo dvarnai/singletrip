@@ -70,6 +70,16 @@ The estimate assumes all stages run. A guard may stop the workflow sooner. Opaqu
 
 `transformSingleTripFused` exposes the same `report` on success. Set `onReport(entry)` on the transform, a bundler plugin or `registerSingleTripHooks` to receive all entries before a rejection throws `UnfusableBarrierError`. A single rejection blocks output for the whole module. Include and exclude filters still control which files reach adapters. To check for missing plugin coverage, compare the standalone analysis with what the build reports.
 
+If a binding shadows a generated helper, the compiler points to the conflicting declaration. Rename that binding. Names such as `__st`, `__stExecFuse`, `__stGuard`, `__stAssertStandalone` and the early-return flag `__stEarly` have runtime roles. Ordinary property names can stay unchanged.
+
+### Inspecting decisions and loops
+
+The report gives an upper estimate for supported input choices and batches. Check the actual wire count on a selected query, a literal exit and an empty array. An opaque conditional return must report a rejection. A marker-only plan with a zero-trip estimate cannot represent an unknown conditional query.
+
+- Inspect `__stAssertStandalone` before input selection and `__st.batchInputs` inside the batch memo. A rejected batch may contain holes, index getters or more than 100 values.
+- For database-selected terminal reads, look for `__st.branch` and `_st_read_branch`. Compare the selected path with the JavaScript test on hydrated rows. Test missing rows, a match on the second row only, duplicate SQL in both arms and an empty selected result. A mismatch fails replay. Check ordering, null handling, default parsers and SQL casts.
+- For scalar parameters, the report identifies parameters computed in SQL. Look for `__st.count`, `__st.choose` or `__st.arithmetic` on capture. Check zero, one and several input rows. A symbolic JavaScript computation cannot be fixed by marking it replayable. Use a [supported SQL expression](./cross-await-fusion.md#pass-computed-values-to-sql) or move the computation after hydration.
+
 ### Programmatic Source-Map Helpers (`singletrip/compiler`)
 
 Custom build pipelines can inspect or compose `singletrip` source maps directly:

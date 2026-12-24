@@ -31,7 +31,9 @@ A call that may run twice is a compilation error. Inspect its source line and ar
 
 ### Cause E: N+1 Loop (`for` / `while`) or Dynamic Branch (`if/else` / `switch` / `try/catch`) Containing a DB `await`
 
-- **1-RTT Fix:** Replace loops with bulk `inArray(...)` / `= ANY($1)` reads or multi-row `.values([...])` inserts; replace conditional queries with SQL `CASE WHEN` or unconditional CTE reads + JS selection after the final `await`.
+- Use a terminal input-only decision, a bounded independent input batch or a SQL-compatible guard selecting two terminal plain reads. Keep those shapes outermost. An opaque conditional return must be rejected even with a replay marker.
+- Prefer `ANY($1)`, `pgRelatedRows` or `pgAncestors` for database-dependent loops. Use `pgBulkInsert` only if one insert has the intended semantics. Check permissions and statement triggers before changing the write shape.
+- If a loop or conditional feeds a later query parameter, use SQL projection, a supported count, a literal choice or explicit arithmetic on a numeric field. If the application must see the rows first, separate the stages. Never sample a symbolic array.
 
 ---
 

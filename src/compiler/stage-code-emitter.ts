@@ -5,6 +5,7 @@ import {
   hasNestedExit,
 } from "./cfg-stage-partitioner.ts";
 import { databaseReceiver } from "./database-receiver.ts";
+import { scalarSubstitution } from "./scalar-bindings.ts";
 import { GuardBindings } from "./guard-bindings.ts";
 import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
 import { isCurrentDate, isMemoizedCall } from "./replay-bindings.ts";
@@ -40,6 +41,16 @@ function rewriteMemoizedCallsInRange(
         ts.isFunctionExpression(node) ||
         ts.isArrowFunction(node))
     ) {
+      return;
+    }
+    const scalar = scalarSubstitution(node);
+    if (scalar) {
+      patches.push({
+        start: node.getStart(sourceFile) - baseStart,
+        end: node.getEnd() - baseStart,
+        replacement:
+          "(__st.isCapturing ? " + scalar + " : (" + node.getText(sourceFile) + "))",
+      });
       return;
     }
     // Structural client interfaces can also describe an ordinary driver. Check
@@ -228,6 +239,7 @@ export function pushMappedStmtLines(
 }
 
 export function lowerStageStatements(options: {
+  readonly terminalRead?: string | undefined;
   readonly statements: readonly ts.Statement[];
   readonly sourceFile: ts.SourceFile;
   readonly fullCode: string;
@@ -295,15 +307,17 @@ export function lowerStageStatements(options: {
     }
 
     if (ts.isReturnStatement(stmt)) {
-      const retCode = emitLoweredReturnStatement({
-        stmt,
-        sourceFile: options.sourceFile,
-        fullCode: options.fullCode,
-        memoCounterRef,
-        wrapEarlyReturnForMultiStage: options.wrapEarlyReturnForMultiStage,
-        dummyReturn,
-        earlyTrueLiteral,
-      });
+      const retCode =
+        (stmtIdx === options.statements.length - 1 ? options.terminalRead : undefined) ??
+        emitLoweredReturnStatement({
+          stmt,
+          sourceFile: options.sourceFile,
+          fullCode: options.fullCode,
+          memoCounterRef,
+          wrapEarlyReturnForMultiStage: options.wrapEarlyReturnForMultiStage,
+          dummyReturn,
+          earlyTrueLiteral,
+        });
       pushMappedStmtLines(codeLines, lineMappings, retCode, startOrigLine, endOrigLine);
       continue;
     }

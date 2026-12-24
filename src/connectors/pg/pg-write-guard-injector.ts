@@ -37,6 +37,40 @@ function injectIntoUpdateOrDelete(
   return `${cleanSql} WHERE ${guardPredicateSql}`;
 }
 
+// A UNION of untyped bind parameters resolves to text before the INSERT can
+// infer uuid, integer, etc. For a fully quoted, parameter-only bulk statement,
+// supply target types with a dummy VALUES tuple and always filter it out.
+// The composite type requires no schema query and reads no table rows.
+function guardedBulkValues(
+  header: string,
+  tuples: readonly (readonly string[])[],
+  predicate: string,
+): string | undefined {
+  if (tuples.length < 2) {
+    return undefined;
+  }
+  const parsed =
+    /^INSERT INTO ("(?:[^"]|"")+"(?:\."(?:[^"]|"")+")?) \(([\s\S]+)\)$/u.exec(header);
+  const source = parsed?.[1];
+  if (!source || !parsed[2]) {
+    return undefined;
+  }
+  const names = splitTopLevelItems(parsed[2]);
+  if (
+    names.some((name) => !/^"(?:[^"]|"")+"$/u.test(name)) ||
+    tuples.some(
+      (row) =>
+        row.length !== names.length || row.some((field) => !/^\$\d+$/u.test(field)),
+    )
+  ) {
+    return undefined;
+  }
+  const markers = names.map((name) => `(NULL::${source}).${name}`);
+  const projection = names.map((_, i) => "column" + String(2 + i));
+  const values = tuples.map((row) => "(TRUE, " + row.join(", ") + ")");
+  return `${header} SELECT ${projection.join(", ")} FROM (VALUES (FALSE, ${markers.join(", ")}), ${values.join(", ")}) AS "_st_values" WHERE column1 AND (${predicate})`;
+}
+
 function injectIntoInsertValues(
   cleanSql: string,
   valuesToken: TopLevelKeywordToken,
@@ -62,6 +96,10 @@ function injectIntoInsertValues(
     );
   }
 
+  const bulk = guardedBulkValues(headerPart, rawRowTuples, guardPredicateSql);
+  if (bulk) {
+    return bulk + tailPart;
+  }
   let insertTarget = headerPart;
   let columnNames: readonly string[] | undefined;
   const lastParenClose = headerPart.lastIndexOf(")");

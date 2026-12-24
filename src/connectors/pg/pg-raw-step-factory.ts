@@ -14,7 +14,7 @@ function inspectNestedStatement(sql: string) {
   if (statement.unsupported || statement.requiresTopLevel) {
     throw new UnsupportedCapabilityError(
       "postgresql",
-      "multiple statements, modifying CTEs or MERGE within a mutation step",
+      "multiple statements, modifying CTEs, MERGE or CALL within a mutation step",
     );
   }
   return statement;

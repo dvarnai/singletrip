@@ -26,6 +26,12 @@ node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
   - Post-`await` pure JavaScript formatting/loops sit _below_ `if (__st.isCapturing) { return undefined as never; }` so they only execute on hydrated replay rows.
   - Decoded V3 source-map lines map `throw` / `await` statements back to their exact 1-based original lines.
 
+### Check dynamic paths
+
+- Look for `__stAssertStandalone` before input selection and `__st.batchInputs` inside a memo for a bounded batch. Test a literal exit and an empty array (normally zero trips), both input arms and a batch of duplicate keys (one trip when reading). Sparse arrays and more than 100 items must fail before dispatch.
+- For a database-dependent decision, inspect `__st.branch` and `_st_read_branch`. Compare the selected path with replay, including empty results, identical SQL, a missing first row and later rows matching the predicate. Check SQL ordering and default driver types.
+- Trace `__st.choose`, `__st.count` and `__st.arithmetic` to complete raw parameters. Test zero, one and several rows. Verify persisted state independently of the return value. Never treat a sampled loop count or a conditional opaque query as a safe zero-trip plan.
+
 ## 2. Capture & Inspect Generated PostgreSQL SQL + `EXPLAIN ANALYZE`
 
 1. Wrap the `pg` pool/client in a lightweight query recorder (recording `{ text, values }`) or check `session.metrics()` (`roundTripsUsed`, `statementsExecuted`, `logicalStatements`, `deduplicatedStatements`, `history[i].labels`).
@@ -43,4 +49,4 @@ Consult [error-playbook.md](./references/error-playbook.md) for specific error c
 **Hard Guardrails:**
 
 - Never bypass `maxRoundTrips: 1` globally when `Promise.all`, `CoalescingRepository`, `session.mutate`, or `@fused` can keep the endpoint in `1 RTT`.
-- Only use `@fused({ maxStages: 2 })` or `session.withAdditionalBudget(1, "<explicit-reason>", ...)` when an external non-SQL async boundary (`fetch`, WebCrypto, password hashing, R2/S3/Stripe) genuinely sits between two database operations.
+- Authorize extra stages only for an identified dependency such as a JavaScript-only decision, an intervening external action or a fresh snapshot after a write. Keep additional budget scoped and documented. A larger budget cannot make an unsafe replay valid.

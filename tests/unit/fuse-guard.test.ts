@@ -51,11 +51,11 @@ describe("fuseGuard constants and symbolic predicates", () => {
         const nullSql =
           target === row
             ? 'NOT EXISTS(SELECT 1 FROM "member")'
-            : 'EXISTS(SELECT 1 FROM "member" WHERE "member"."expires" IS NULL)';
+            : 'EXISTS(SELECT 1 FROM (SELECT * FROM "member" LIMIT 1) AS "member" WHERE "member"."expires" IS NULL)';
         const nonNullSql =
           target === row
             ? 'EXISTS(SELECT 1 FROM "member")'
-            : 'EXISTS(SELECT 1 FROM "member" WHERE "member"."expires" IS NOT NULL)';
+            : 'EXISTS(SELECT 1 FROM (SELECT * FROM "member" LIMIT 1) AS "member" WHERE "member"."expires" IS NOT NULL)';
         for (const [left, right] of [
           [target, missing],
           [missing, target],
@@ -99,7 +99,7 @@ describe("fuseGuard constants and symbolic predicates", () => {
     );
     expect(result.sql).toContain('$1 < (SELECT "deal"."amount"');
     expect(result.sql).toContain(
-      'AND EXISTS(SELECT 1 FROM "member" WHERE "member"."credits" <= $2)',
+      'AND EXISTS(SELECT 1 FROM (SELECT * FROM "member" LIMIT 1) AS "member" WHERE "member"."credits" <= $2)',
     );
   });
 
@@ -118,7 +118,7 @@ describe("fuseGuard constants and symbolic predicates", () => {
     expect(compile(fuseGuard.inList("owner", ["owner"])).sql).toBe("true");
     expect(compile(fuseGuard.inList("owner", ["owner"], true)).sql).toBe("false");
     expect(compile(allowed)).toEqual({
-      sql: 'EXISTS(SELECT 1 FROM "member" WHERE "member"."role" = ANY($1))',
+      sql: 'EXISTS(SELECT 1 FROM (SELECT * FROM "member" LIMIT 1) AS "member" WHERE "member"."role" = ANY($1))',
       params: [["admin", "owner"]],
     });
   });

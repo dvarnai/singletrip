@@ -19,11 +19,14 @@ export const sessionFactories = byExport(contracts.factories);
 export const repositorySessionArguments = new Map(
   Object.entries(contracts.repositorySessionArguments),
 );
-export const sqlExpressions = new Set(
-  Object.entries(contracts.expressions).flatMap(([module, names]) =>
+export const readConfigs = new Set(contracts.readConfigs);
+export const sqlExpressions = new Set([
+  ...contracts.writeConfigs,
+  ...readConfigs,
+  ...Object.entries(contracts.expressions).flatMap(([module, names]) =>
     names.map((name) => module + ":" + name),
   ),
-);
+]);
 export const sqlTags = new Set(contracts.tags);
 export const queryBuilders = contracts;
 

@@ -30,12 +30,13 @@ export function summarizePgLabel(sqlText: string): string {
 export function describePgStatement(sqlText: string) {
   const stripped = stripPgCommentsAndLiterals(sqlText);
   const info = inspectStrippedSql(stripped);
+  const standalone = info.command === "MERGE" || info.command === "CALL";
   return {
     kind: statementKind(info),
     command: info.command,
     unsupported: info.multiple || (info.withClause && info.intent === "unknown"),
-    requiresTopLevel: info.modifyingCte || info.command === "MERGE",
-    topLevel: info.intent === "write" && (info.withClause || info.command === "MERGE"),
+    requiresTopLevel: info.modifyingCte || standalone,
+    topLevel: info.intent === "write" && (info.withClause || standalone),
     hasReturning: info.hasReturning,
     label: summarizeStrippedLabel(stripped),
   };

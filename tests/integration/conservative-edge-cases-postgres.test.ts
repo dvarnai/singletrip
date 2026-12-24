@@ -6,7 +6,12 @@ import {
   injectPgWriteGuardPredicate,
   pgSql,
 } from "../../src/connectors/pg/index.ts";
-import { UnfusableBarrierError, fused, generateUuidV7 } from "singletrip";
+import {
+  UnfusableBarrierError,
+  executeCompiledFusePlan,
+  fused,
+  generateUuidV7,
+} from "singletrip";
 import {
   DrizzleSchemaMetadataProvider,
   createDrizzlePgSession,
@@ -144,26 +149,27 @@ class ConservativeEdgeFusedService {
 
     return created;
   }
+}
 
-  public async unsafeJsStringCoercionIntoSql(session: CrmSession, actorId: string) {
-    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
-    if (!member) {
-      return [];
-    }
-    const coercedTitle = `deal_${member.orgId}`;
-    return session.db.select().from(deals).where(eq(deals.title, coercedTitle));
-  }
-
-  public async unsafeJsMethodCallIntoSql(session: CrmSession, actorId: string) {
-    const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
-    if (!member) {
-      return [];
-    }
-    const transformedEmail = /* @singletrip-replayable */ member.email.toLowerCase();
-    return session.db.select().from(members).where(eq(members.email, transformedEmail));
-  }
+// Retain coverage of older plans at the runtime boundary. New builds already
+// reject these downstream transformations during compilation.
+function legacyCoercion(session: CrmSession, actorId: string, method: boolean) {
+  return executeCompiledFusePlan(undefined, [session], {
+    targetName: "legacyCoercion",
+    hasWrites: false,
+    async execute() {
+      const member = await new MemberRepository(session).findById(actorId);
+      if (!member) {
+        return [];
+      }
+      if (method) {
+        const email = member.email.toLowerCase();
+        return session.db.select().from(members).where(eq(members.email, email));
+      }
+      const title = `deal_${member.orgId}`;
+      return session.db.select().from(deals).where(eq(deals.title, title));
+    },
+  });
 }
 
 describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)", () => {
@@ -519,18 +525,18 @@ describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)
       client: spyClient,
       schema: crmSchema,
     });
-    await expect(
-      service.unsafeJsStringCoercionIntoSql(taintSessionA, ADMIN_ID),
-    ).rejects.toThrow(UnfusableBarrierError);
+    await expect(legacyCoercion(taintSessionA, ADMIN_ID, false)).rejects.toThrow(
+      UnfusableBarrierError,
+    );
     expect(spyClient.queries).toHaveLength(0);
 
     const taintSessionB = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
-    await expect(
-      service.unsafeJsMethodCallIntoSql(taintSessionB, ADMIN_ID),
-    ).rejects.toThrow(UnfusableBarrierError);
+    await expect(legacyCoercion(taintSessionB, ADMIN_ID, true)).rejects.toThrow(
+      UnfusableBarrierError,
+    );
     expect(spyClient.queries).toHaveLength(0);
   });
 });

@@ -10,6 +10,7 @@ import {
 } from "./fuse-coordinator-discovery.ts";
 import type { CompiledFusePlan } from "./interfaces/compiled-fuse-plan.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
+import { assertNestedInputs } from "./nested-inputs.ts";
 import { unwrapWrappedFuseError } from "./symbolic-cte-proxy.ts";
 import type { FuseGuardEntry } from "./types/fuse-guard-entry.ts";
 import type { FuseSequenceItem } from "./types/fuse-sequence-item.ts";
@@ -30,7 +31,7 @@ export function assertStandaloneFusePlan(
   ) {
     throw new UnfusableBarrierError(
       plan.sourceLocation,
-      "A barrier or multi-stage method cannot run during capture or replay. Move the stage boundary to the outermost workflow.",
+      "A plan with a barrier, multiple stages, conditional queries, input batches or complex parameter binding must run as the outermost workflow.",
     );
   }
 }
@@ -109,6 +110,7 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
     coordinator.executeUnifiedFusePlan(
       {
         ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
+        ...(fuseSession.branch.plan ? { readBranch: fuseSession.branch.plan } : {}),
         steps,
         guards,
         sequence,
@@ -136,7 +138,11 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
     coordinator.markContextGuardsVerified();
   }
 
-  fuseSession.setReplayRows(response.stepRows, response.failedGuards);
+  fuseSession.setReplayRows(
+    response.stepRows,
+    response.failedGuards,
+    response.selectedReadId,
+  );
   return plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
 }
 
@@ -151,6 +157,13 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
     ? eagerCoordinator.activeFuseInterceptor
     : getAmbientFuseSlot();
   if (existingSession instanceof ActiveFusePlanSession) {
+    if (existingSession.mode === "capture" && plan.concreteInputIndices) {
+      assertNestedInputs(
+        args,
+        plan.concreteInputIndices,
+        plan.sourceLocation ?? plan.targetName,
+      );
+    }
     if (plan.hasReplayOnlyGuard && existingSession.mode === "capture") {
       existingSession.replayOnlyGuard = plan.sourceLocation ?? plan.targetName;
     }

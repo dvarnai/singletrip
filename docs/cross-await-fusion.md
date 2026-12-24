@@ -96,7 +96,7 @@ export class DealCheckoutService {
   3. **Transitive IoC-injected repositories or collaborating services** (`private readonly memberRepo: MemberRepository`—discovered up to 3 object-graph levels deep on `this`).
   4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = /* @singletrip-replayable */ st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
   5. **Direct or destructured method arguments** (`session` or `{ session }`).
-- **Nested services.** An inner single-stage method on the same coordinator can join the outer plan if it has no barrier. Declare the method replayable after auditing it, or mark the call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
+- **Nested services.** An inner straight-line method on the same coordinator can join the outer plan when it has a single stage and no barrier. Forward row fields unchanged. Computing on a symbolic argument in a nested plan fails before dispatch. Keep default parameters, rest arguments, array destructuring, dynamic keys and destructured counts on the outer workflow. Declare the method replayable after auditing it, or mark the call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
 - **Deterministic Memoization:** Calls to `generateUuidV7()` imported from `singletrip`, `randomUUID()` imported from `node:crypto` or `crypto`, global `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
 
 ### B. `"use singletrip"` Directive for Route Handlers & Standalone Functions
@@ -226,7 +226,7 @@ If a `@fused` method runs _without_ compile-time transformation (for example in 
 3. **Read-Guard-Write Methods (`1+` Writes):**
    - Every `if (<abortCondition>) throw/return` before a write is negated via De Morgan's laws into `FuseGuardAst` (`fuseGuard`), compiled into lazy `CASE WHEN` `_st_g*` CTEs, and gated on every `INSERT` / `UPDATE` / `DELETE` via `injectPgWriteGuardPredicate` + target-table TOCTOU `WHERE` predicate pushdown.
    - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
-   - Because read CTE rows return in the same 1-RTT result even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
+   - Because read CTE rows return in the same 1-RTT result even when a guard fails (the guard prevents changes to target rows, though statement triggers can still run), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
 
 The runtime allocates a capture session before executing the method, even if a private field only reveals the database coordinator on the first query. Each transformed method invocation gets a separate memoization scope in call order for recognized calls such as `generateUuidV7()`, `Date.now()` and `new Date()`. Repeated helper calls keep their own generated values on replay, independent of how many SQL steps the optimizer shares. Keep the order of those invocations stable.
 
@@ -549,6 +549,115 @@ async function countRows(request: PgSingleTripSession) {
 - Static SQL may start with a comment or a read-only `WITH` clause. Modifying CTEs count as writes and must run as [standalone statements](./mutations-and-guarded-ctes.md).
 - Inline `map` and `filter` projections are recognized on array literals and `const` bindings initialized with an array literal or an awaited database query. The compiler checks the callback body too. Other receivers and named callbacks require an explicit replay decision.
 
-Keep database work unconditional. Use direct calls or literal `Promise.all` lists of the same operation kind. Hoist generated IDs and timestamps out of callbacks and guards. Read mutation results through `RETURNING`. A subsequent read requires a new stage. Dynamic query text is conservatively treated as a possible write for stage planning. An opaque guard before a mutation still needs SQL-compatible comparisons or a separate stage, even when the helper itself is replayable.
+For straight-line work, use direct calls or literal `Promise.all` lists of the same operation kind. The [dynamic control flow](#dynamic-control-flow) forms below have additional checks. Hoist generated IDs and timestamps out of callbacks and guards. Read mutation results through `RETURNING`. A subsequent read requires a new stage. Dynamic query text is conservatively treated as a possible write for stage planning. An opaque guard before a mutation still needs SQL-compatible comparisons or a separate stage, even when the helper itself is replayable.
 
 See `tests/unit/replay-safety.test.ts` for rejected examples and `tests/integration/pg-result-equivalence.test.ts` for observed invocation counts and dispatches.
+
+## Dynamic control flow
+
+Start with the value that determines the next query. A JavaScript branch can run before capture when its inputs are already available. If it depends on database rows, PostgreSQL must be able to make the decision. Capture uses symbolic rows. Their apparent length, truthiness and field values cannot safely drive arbitrary JavaScript.
+
+### Choose a path before capture
+
+Use a block-bodied workflow with a terminal `if/else`, `if` followed by a fallback return, returned ternary, or `switch` with an explicit default and a return in each case. Use input flags, literals, stable `const` aliases, strict equality, `!`, `&&` and `||`. Each arm returns a recognized query or a literal. The compiler validates all arms. The selected arm alone constructs its plan. A literal return executes no SQL.
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function listTasks(s: PgSingleTripSession, mode: string) {
+  "use singletrip";
+  switch (mode) {
+    case "open":
+      return s.db.query("SELECT id FROM tasks WHERE done = false");
+    case "all":
+      return s.db.query("SELECT id FROM tasks");
+    default:
+      return null;
+  }
+}
+```
+
+An input can also choose a write or skip it entirely. Move conditional opaque calls such as `if (flag) return /* @singletrip-replayable */ lookup()` outside the workflow or expose a recognized query. The marker alone cannot establish the operation or determine how many queries the call will issue. Assigning the pending result to an alias and returning it later is also rejected. Await the helper directly when the call can be unconditional.
+
+### Batch independent lookups
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function byId(s: PgSingleTripSession, ids: readonly string[]) {
+  "use singletrip";
+  return Promise.all(
+    ids.map((id) => s.db.query("SELECT id, title FROM tasks WHERE id = $1", [id])),
+  );
+}
+```
+
+The batch must be the whole database workflow. Use a typed scalar array parameter, literal list or supported immutable alias. A `for (const id of ids)` loop may await one lookup or push each result into a new local array returned immediately afterward. A simple `.rows` or `.rows[0]` projection is also supported. Each iteration must be a plain parameterized read or a visible single-read repository method. Use the item directly in the values array. Calls with custom callbacks, writes, nested loops and dependencies between iterations are outside this form.
+
+The runtime snapshots up to 100 strings, finite numbers, booleans or bigints. Sparse arrays, accessors and custom iterators fail before dispatch. An empty list normally costs zero trips. A nonempty list uses one trip and preserves positions, including duplicate keys and missing rows. The plan can contain one read per item. Prefer `ANY($1)` or a repository batch for larger sets.
+
+### Choose one terminal read using database rows
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function taskList(s: PgSingleTripSession, id: string) {
+  "use singletrip";
+  const {
+    rows: [user],
+  } = await s.db.query<{ role: string }>("SELECT role FROM users WHERE id = $1", [id]);
+  if (!user) return null;
+  if (user.role === "owner") {
+    return s.db.query("SELECT id FROM tasks WHERE owner_id = $1", [id]);
+  }
+  return s.db.query("SELECT id FROM assignments WHERE user_id = $1", [id]);
+}
+```
+
+After straight-line reads, use a SQL-compatible guard and exactly two terminal raw `SELECT` calls with literal SQL and simple arguments. A returned ternary also works. Both descriptors are constructed during capture and both queries must be valid to plan. PostgreSQL gates their execution and replay verifies the selected path. Keep functions, locking clauses, modifying CTEs, writes, effects and callbacks out of the arms. An input switch, an input batch and a terminal SQL branch each own the outer workflow. Do not invoke them inside another captured plan.
+
+### Pass computed values to SQL
+
+In `s.db.query(text, [value])`, a whole parameter can use a first-row field, a SQL-compatible test selecting two literals of the same supported type (string, boolean or number), `result.rowCount`, `rows.length` or numeric `+`, `-` and `*`. For example, after checking that `row` exists, pass `[row.state === "closed" ? 0 : 1, rows.length, row.units * 2]` to a query with explicit target types. Use named row sets and immutable aliases. SQL counts the actual rows, including zero. Arithmetic uses double precision and requires non-null PostgreSQL `int2`, `int4`, `float4` or `float8` fields. Cast deliberately in the source query when appropriate. Default `pg` decoders return `numeric` and `bigint` as strings.
+
+Use deterministic ordering when selecting a first row. Guards compare that row, even if a later row matches. Use strict comparisons and explicit null checks. SQL decisions assume the default driver representation. Keep custom type parsers and ORM conversions that change these values out of the decision. For sums, groups, exact decimal arithmetic and other aggregates, project the desired value explicitly in SQL.
+
+The compiler rejects unsupported computations that feed subsequent SQL, including loop accumulators, arbitrary conversions and row-dependent query text. Pass a projected field directly. Whole row proxies and objects containing symbolic values cannot serve as ordinary bound data. Keep calculations in the workflow that reads the data. A replayable helper that depends on a symbolic value cannot compute an arbitrary parameter for a later stage in the same trip. Use ordinary JavaScript for final formatting once all database work has finished.
+
+### Fetch related rows or follow a parent chain
+
+Import `pgRelatedRows` or `pgAncestors` directly from `singletrip/pg` and pass the configuration to `s.db.query`. Use application-owned identifiers, a unique non-null `key` and a nonempty projection for each table. Each helper builds one bound statement and supports an optional `schema` on each table source.
+
+```ts
+import { pgAncestors, pgRelatedRows } from "singletrip/pg";
+
+export const newestTasks = (ids: string[]) =>
+  pgRelatedRows({
+    parent: { table: "projects", key: "id", columns: ["id", "name"] },
+    child: {
+      table: "tasks",
+      key: "id",
+      parentKey: "project_id",
+      columns: ["id", "title"],
+      orderBy: [{ column: "created_at", direction: "desc" }],
+    },
+    parentKeys: ids,
+    limitPerParent: 3,
+  });
+
+export const ancestors = (id: string) =>
+  pgAncestors({
+    table: "folders",
+    key: "id",
+    parentKey: "parent_id",
+    columns: ["id", "name"],
+    start: id,
+    maxDepth: 12,
+    maxRows: 13,
+  });
+```
+
+- `pgRelatedRows` uses `LEFT JOIN LATERAL` with a limit of 1–1,000 per parent. Supply either `parentKeys` or `where: { column, value }` on the parent. Both tables support `orderBy` with `asc` or `desc`. The key breaks ties. The result is flat, with `parent_` and `child_` prefixes. A parent without matches has null child fields. Parent keys have set semantics.
+- `pgAncestors` uses `WITH RECURSIVE`. Output includes `depth` and `node_` fields, starting at depth zero. It stops before revisiting a key, on a missing parent or at the first bound reached. Set `maxDepth` to 0–1,000 edges and `maxRows` to 1–1,001 rows including the start.
+
+For [bulk writes and existing procedures](./mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures), choose the explicit database operation. Arbitrary recursive JavaScript, an external service decision based on a row or a fresh snapshot after a write still requires redesign or a separate stage. Raising a budget alone never enables unsafe replay.

@@ -44,6 +44,7 @@ export function buildTokenColumnExpr(
   columnNameResolver: ((prop: string) => string) | undefined,
   outParams: unknown[],
   tableAliasOverride?: string,
+  preserveJsonType = false,
 ): string {
   const topProp = token.propertyPath[0] ?? "id";
   const sourceStep = stepMap.get(token.stepId);
@@ -57,27 +58,52 @@ export function buildTokenColumnExpr(
 
   const jsonPathSegments = token.propertyPath.slice(1);
   outParams.push(jsonPathSegments);
+  if (preserveJsonType) {
+    return `(to_jsonb(${baseExpr}) #> $${String(outParams.length)}::text[])`;
+  }
   return `(${baseExpr} #>> $${String(outParams.length)}::text[])`;
 }
 
-function compileOperandExpr(
-  operand: FuseOperand,
-  stepMap: ReadonlyMap<string, FuseStepEntry>,
-  columnNameResolver: ((prop: string) => string) | undefined,
-  outParams: unknown[],
-  tableAliasOverride?: string,
-): string {
-  if (operand.kind === "column") {
-    return buildTokenColumnExpr(
-      operand.token,
-      stepMap,
-      columnNameResolver,
-      outParams,
-      tableAliasOverride,
-    );
+// The JS guard inspected rows[0]. A later matching row cannot authorize it.
+function firstRow(stepId: string): string {
+  const step = quotePgIdent(stepId);
+  return `(SELECT * FROM ${step} LIMIT 1) AS ${step}`;
+}
+
+function numericField(field: string, nested: boolean, equality: boolean): string {
+  if (nested) {
+    // #>> returns text. Preserve JSON numbers for strict equality and use
+    // numeric ordering, so e.g. 10 is never treated as smaller than 2.
+    return equality
+      ? `(CASE WHEN jsonb_typeof(${field}) = 'number' THEN (${field} #>> '{}')::double precision END)`
+      : `(${field})::double precision`;
   }
-  outParams.push(operand.value);
-  return `$${String(outParams.length)}`;
+  if (!equality) {
+    return field;
+  }
+  // The default pg decoders expose bigint (including COUNT) and numeric as
+  // strings. PostgreSQL's parameter inference would equate those with JS 1.
+  return `(CASE WHEN pg_typeof(${field}) IN ('int2'::regtype, 'int4'::regtype, 'float4'::regtype, 'float8'::regtype, 'oid'::regtype) THEN ${field}::text::double precision END)`;
+}
+
+// Preserve the distinction between e.g. 1, "1" and true. Untyped parameters
+// otherwise inherit the column type and PostgreSQL attempts a coercion.
+function strictField(field: string, nested: boolean, value: unknown): string {
+  if (typeof value === "number") {
+    return numericField(field, nested, true);
+  }
+  const json = nested ? field : `to_jsonb(${field})`;
+  if (typeof value === "boolean") {
+    return `(CASE WHEN jsonb_typeof(${json}) = 'boolean' THEN (${json} #>> '{}')::boolean END)`;
+  }
+  if (typeof value === "string") {
+    const native = nested
+      ? ""
+      : `WHEN pg_typeof(${field}) IN ('int8'::regtype, 'numeric'::regtype) THEN ${field}::text
+       WHEN pg_typeof(${field}) IN ('bytea'::regtype, 'date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype, 'interval'::regtype) THEN NULL `;
+    return `(CASE ${native}WHEN jsonb_typeof(${json}) = 'string' THEN ${json} #>> '{}' END COLLATE "C")`;
+  }
+  return field;
 }
 
 function compileCompareGuardExpr(
@@ -87,33 +113,45 @@ function compileCompareGuardExpr(
   outParams: unknown[],
   resolveAlias: (stepId: string) => string | undefined,
 ): string {
-  if (
+  const equality = ast.operator === "=" || ast.operator === "<>";
+  const source =
     ast.left.kind === "column" &&
     ast.right.kind === "value" &&
     !resolveAlias(ast.left.token.stepId)
-  ) {
-    const colExpr = buildTokenColumnExpr(
-      ast.left.token,
+      ? firstRow(ast.left.token.stepId)
+      : undefined;
+  const operand = (value: FuseOperand, other: FuseOperand): string => {
+    if (value.kind === "value") {
+      return "$" + String(outParams.push(value.value));
+    }
+    const token = value.token;
+    const alias = resolveAlias(token.stepId);
+    const strict = equality && other.kind === "value";
+    const field = buildTokenColumnExpr(
+      token,
       stepMap,
       columnNameResolver,
       outParams,
+      alias,
+      strict,
     );
-    const rhs = compileOperandExpr(ast.right, stepMap, columnNameResolver, outParams);
-    return `EXISTS(SELECT 1 FROM ${quotePgIdent(ast.left.token.stepId)} WHERE ${colExpr} ${ast.operator} ${rhs})`;
-  }
-  const lhsAlias =
-    ast.left.kind === "column" ? resolveAlias(ast.left.token.stepId) : undefined;
-  const rhsAlias =
-    ast.right.kind === "column" ? resolveAlias(ast.right.token.stepId) : undefined;
-  const lhs =
-    ast.left.kind === "column" && !lhsAlias
-      ? `(SELECT ${buildTokenColumnExpr(ast.left.token, stepMap, columnNameResolver, outParams)} FROM ${quotePgIdent(ast.left.token.stepId)} LIMIT 1)`
-      : compileOperandExpr(ast.left, stepMap, columnNameResolver, outParams, lhsAlias);
-  const rhs =
-    ast.right.kind === "column" && !rhsAlias
-      ? `(SELECT ${buildTokenColumnExpr(ast.right.token, stepMap, columnNameResolver, outParams)} FROM ${quotePgIdent(ast.right.token.stepId)} LIMIT 1)`
-      : compileOperandExpr(ast.right, stepMap, columnNameResolver, outParams, rhsAlias);
-  return `COALESCE((${lhs} ${ast.operator} ${rhs}), false)`;
+    const nested = token.propertyPath.length > 1;
+    const column = strict
+      ? strictField(field, nested, other.value)
+      : other.kind === "value" && typeof other.value === "number"
+        ? numericField(field, nested, false)
+        : field;
+    return alias || source
+      ? column
+      : `(SELECT ${column} FROM ${quotePgIdent(token.stepId)} LIMIT 1)`;
+  };
+  const lhs = operand(ast.left, ast.right);
+  const rhs = operand(ast.right, ast.left);
+  const test = `${lhs} ${equality ? "=" : ast.operator} ${rhs}`;
+  const predicate = source
+    ? `EXISTS(SELECT 1 FROM ${source} WHERE ${test})`
+    : `COALESCE((${test}), false)`;
+  return ast.operator === "<>" ? `(NOT ${predicate})` : predicate;
 }
 
 export function compileGuardAstExpr(
@@ -137,7 +175,7 @@ export function compileGuardAstExpr(
     );
     return alias
       ? `${colExpr} ${predicateSuffix}`
-      : `EXISTS(SELECT 1 FROM ${quotePgIdent(token.stepId)} WHERE ${colExpr} ${predicateSuffix})`;
+      : `EXISTS(SELECT 1 FROM ${firstRow(token.stepId)} WHERE ${colExpr} ${predicateSuffix})`;
   };
 
   switch (ast.kind) {

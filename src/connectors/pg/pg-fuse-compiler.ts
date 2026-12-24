@@ -1,13 +1,11 @@
-import {
-  assertNoPoisonedCteParameters,
-  isCteColumnToken,
-} from "../../core/symbolic-cte-proxy.ts";
+import { FuseScalar } from "../../core/fuse-scalar.ts";
+import { validateCteParameter } from "../../core/nested-inputs.ts";
 import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
-import type { CteColumnToken } from "../../core/types/cte-column-token.ts";
 import type { FuseGuardEntry } from "../../core/types/fuse-guard-entry.ts";
 import type { FuseStepEntry } from "../../core/types/fuse-step-entry.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import { propagateCompositeKeyPredicates } from "./pg-composite-fk-pushdown.ts";
+import { branchCte, PgFlowExpression } from "./pg-flow-expression.ts";
 import {
   astOnlyReferencesStep,
   buildTokenColumnExpr,
@@ -29,21 +27,6 @@ const SAFE_JSON_VALUE_EXPR =
   "CASE WHEN json_typeof(e.value) = 'number' AND length(e.value::text) > 15 " +
   "THEN to_json(e.value #>> '{}') ELSE e.value END";
 
-function extractSetToken(rawParam: unknown): CteColumnToken | null {
-  if (isCteColumnToken(rawParam) && rawParam.__singletripCteToken === "set") {
-    return rawParam;
-  }
-  if (
-    Array.isArray(rawParam) &&
-    rawParam.length === 1 &&
-    isCteColumnToken(rawParam[0]) &&
-    rawParam[0].__singletripCteToken === "set"
-  ) {
-    return rawParam[0];
-  }
-  return null;
-}
-
 function substituteParamSlot(
   rawParam: unknown,
   stepMap: ReadonlyMap<string, FuseStepEntry>,
@@ -52,27 +35,20 @@ function substituteParamSlot(
   referencedStepIds: Set<string>,
   locationHint: string,
 ): string {
-  assertNoPoisonedCteParameters([rawParam], locationHint);
-  const setToken = extractSetToken(rawParam);
-  if (setToken) {
-    referencedStepIds.add(setToken.stepId);
-    const colExpr = buildTokenColumnExpr(
-      setToken,
+  if (rawParam instanceof FuseScalar) {
+    return new PgFlowExpression(
       stepMap,
       columnNameResolver,
       outParams,
-    );
-    return `SELECT ${colExpr} FROM ${quotePgIdent(setToken.stepId)}`;
+      referencedStepIds,
+    ).scalar(rawParam.expression);
   }
-  if (isCteColumnToken(rawParam)) {
-    referencedStepIds.add(rawParam.stepId);
-    const colExpr = buildTokenColumnExpr(
-      rawParam,
-      stepMap,
-      columnNameResolver,
-      outParams,
-    );
-    return `(SELECT ${colExpr} FROM ${quotePgIdent(rawParam.stepId)} LIMIT 1)`;
+  const token = validateCteParameter(rawParam, locationHint);
+  if (token) {
+    referencedStepIds.add(token.stepId);
+    const colExpr = buildTokenColumnExpr(token, stepMap, columnNameResolver, outParams);
+    const source = `SELECT ${colExpr} FROM ${quotePgIdent(token.stepId)}`;
+    return token.__singletripCteToken === "set" ? source : `(${source} LIMIT 1)`;
   }
   outParams.push(rawParam);
   return `$${String(outParams.length)}`;
@@ -209,6 +185,26 @@ function compileWriteStepCte(
   return `${quotePgIdent(step.id)} AS (${finalWriteSql})`;
 }
 
+function projectStep(
+  step: FuseStepEntry,
+  index: number,
+  plan: UnifiedFusePlanSpec,
+): string {
+  const base = buildCteProjection(step.id, index, step);
+  let result =
+    step.kind === "read" && step.gateOnGuardId
+      ? `CASE WHEN (SELECT "ok" FROM ${quotePgIdent(step.gateOnGuardId)}) THEN ${base} ELSE '[]'::json END`
+      : base;
+  const branch = plan.readBranch;
+  if (branch && (step.id === branch.whenTrue || step.id === branch.whenFalse)) {
+    // The branch CTEs have no other consumers. CASE keeps the unselected
+    // producer unevaluated. SQL NULL also distinguishes it from zero rows.
+    const negate = step.id === branch.whenTrue ? "" : "NOT ";
+    result = `CASE WHEN ${negate}(SELECT "take_first" FROM "_st_read_branch") THEN ${result} END`;
+  }
+  return `${result} AS "s${String(index)}"`;
+}
+
 export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPayload {
   const outParams: unknown[] = [];
   const optimizedSteps = propagateCompositeKeyPredicates(
@@ -286,18 +282,16 @@ export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPaylo
   }
 
   ensureGuardSummary();
+  if (plan.readBranch) {
+    ctes.push(branchCte(plan, stepMap, outParams));
+  }
 
   const okExpr = hasGuards ? '(SELECT "all_passed" FROM "_st_guard_summary")' : "true";
   const guardsArrayExpr = hasGuards
     ? `json_build_array(${plan.guards.map((guard) => `(SELECT "ok" FROM ${quotePgIdent(guard.id)})`).join(", ")})`
     : "'[]'::json";
 
-  const stepSelects = optimizedSteps.map((step, index) => {
-    const baseProj = buildCteProjection(step.id, index, step);
-    return step.kind === "read" && step.gateOnGuardId
-      ? `CASE WHEN (SELECT "ok" FROM ${quotePgIdent(step.gateOnGuardId)}) THEN ${baseProj} ELSE '[]'::json END AS "s${String(index)}"`
-      : `${baseProj} AS "s${String(index)}"`;
-  });
+  const stepSelects = optimizedSteps.map((step, index) => projectStep(step, index, plan));
 
   const commentPrefix = plan.sourceLocation
     ? `/* singletrip:fuse ${plan.sourceLocation.replaceAll("*/", "")} */ `

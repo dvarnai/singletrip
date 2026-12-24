@@ -10,6 +10,7 @@ import { describePgStatement } from "./pg-sql-classifier.ts";
 import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
 import { PgTopLevelWrite } from "./pg-top-level-write.ts";
 import type { PgQueryConfig } from "./types/pg-query-config.ts";
+import type { PgPoolQueryResult } from "./types/pg-pool-query-result.ts";
 import type { PgQueryResult } from "./types/pg-query-result.ts";
 
 function normalizePgCommand(verb: string): PgQueryResult["command"] {
@@ -18,6 +19,7 @@ function normalizePgCommand(verb: string): PgQueryResult["command"] {
     case "UPDATE":
     case "DELETE":
     case "MERGE":
+    case "CALL":
     case "COMMIT":
     case "ROLLBACK":
       return verb;
@@ -113,7 +115,7 @@ export class SingleTripPgClient {
       query: <TRow = Record<string, unknown>>(
         queryTextOrConfig: string | PgQueryConfig,
         values?: readonly unknown[],
-      ) => this.query<TRow>(queryTextOrConfig, values),
+      ) => this.poolQuery<TRow>(queryTextOrConfig, values),
       end: () => Promise.resolve(),
       on: () => poolFacade,
     };
@@ -121,17 +123,30 @@ export class SingleTripPgClient {
     return poolFacade;
   }
 
+  private poolQuery<TRow>(
+    input: string | PgQueryConfig,
+    values: readonly unknown[] | undefined,
+  ): Promise<PgPoolQueryResult<TRow>> {
+    return this.executeConfig<TRow>(
+      {
+        ...(typeof input === "string" ? { text: input } : input),
+        ...(values ? { values } : {}),
+      },
+      true,
+    );
+  }
+
   private createLeasedPoolClient(): PgPoolClientLike {
     const releaseLease = this.coordinator.beginClientLease();
     const leasedQuery = (<TRow = Record<string, unknown>>(
       queryOrCursor: string | PgQueryConfig | PgCursorLike<TRow>,
       values?: readonly unknown[],
-    ): Promise<PgQueryResult<TRow>> | PgCursorLike<TRow> => {
+    ): Promise<PgPoolQueryResult<TRow>> | PgCursorLike<TRow> => {
       releaseLease();
       if (isPgCursorLike(queryOrCursor)) {
         throw new UnsupportedCapabilityError("postgresql", "streaming-cursors");
       }
-      return this.query<TRow>(queryOrCursor, values);
+      return this.poolQuery<TRow>(queryOrCursor, values);
     }) as PgPoolClientLike["query"];
 
     return {
@@ -142,8 +157,22 @@ export class SingleTripPgClient {
     };
   }
 
-  private async executeConfig<TRow>(config: PgQueryConfig): Promise<PgQueryResult<TRow>> {
+  private executeConfig<TRow>(
+    config: PgQueryConfig,
+    pool: true,
+  ): Promise<PgPoolQueryResult<TRow>>;
+  private executeConfig<TRow>(config: PgQueryConfig): Promise<PgQueryResult<TRow>>;
+  private async executeConfig<TRow>(
+    config: PgQueryConfig,
+    pool = false,
+  ): Promise<PgQueryResult<TRow>> {
     const statement = describePgStatement(config.text);
+    if (pool && statement.command === "CALL") {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "CALL requires a direct session client",
+      );
+    }
     if (statement.kind === "transaction-control") {
       throw new InteractiveTransactionForbiddenError();
     }
@@ -173,7 +202,7 @@ export class SingleTripPgClient {
     if (topLevel && fused) {
       throw new UnsupportedCapabilityError(
         "postgresql",
-        "WITH writes and MERGE in a fused plan",
+        "WITH writes, MERGE and CALL in a fused plan",
       );
     }
     if (this.coordinator.hasUnverifiedContextGuards && !fused) {

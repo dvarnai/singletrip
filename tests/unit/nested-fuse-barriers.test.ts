@@ -102,12 +102,20 @@ async function duringReplay(
   coordinator: SingleTripCoordinator,
   inner: () => Promise<unknown>,
 ) {
-  "use singletrip";
-  const rows = await /* @singletrip-replayable */ read(coordinator);
-  if (rows.length === 0) {
-    return /* @singletrip-replayable */ inner();
-  }
-  return rows;
+  // The compiler now rejects opaque conditional returns. Also exercise the
+  // runtime boundary for plans emitted by earlier compiler versions.
+  return executeCompiledFusePlan(undefined, [coordinator], {
+    targetName: "duringReplay",
+    hasWrites: false,
+    hasReplayOnlyGuard: true,
+    async execute(_this, _args, helper) {
+      const rows = await read(coordinator);
+      if (!helper.isCapturing && rows.length === 0) {
+        return inner();
+      }
+      return rows;
+    },
+  });
 }
 
 async function notifyThenRead(

@@ -5,6 +5,7 @@ import {
   unwrapExpression,
 } from "./database-operation.ts";
 import { directExpression, isTrustedReturn } from "./replay-annotations.ts";
+import { scalarSubstitution } from "./scalar-bindings.ts";
 import type { StagePartition } from "./types/stage-partition.ts";
 
 function opaqueCall(raw: ts.Expression): boolean {
@@ -31,6 +32,10 @@ function hasOpaqueStep(stmt: ts.Statement, source: ts.SourceFile): boolean {
   return ts.isReturnStatement(stmt) && isTrustedReturn(stmt, source) && opaqueCall(expr);
 }
 
+function usesSqlParameter(node: ts.Node): boolean {
+  return !!scalarSubstitution(node) || !!ts.forEachChild(node, usesSqlParameter);
+}
+
 const explanations = {
   "before-write": "JavaScript must evaluate a guard before the write.",
   "after-write": "A guard runs after the write returns.",
@@ -43,11 +48,13 @@ export function describeFusionPlan(
 ) {
   let estimatedRoundTrips = 0;
   let opaque = false;
+  let scalars = false;
   const details: string[] = [];
   for (const [index, part] of partitions.entries()) {
     let detail: string | undefined;
     if (part.kind === "fused-stage") {
       estimatedRoundTrips += 1;
+      scalars ||= part.statements.some(usesSqlParameter);
       opaque ||= part.statements.some((stmt) => hasOpaqueStep(stmt, source));
       if (partitions[index - 1]?.kind === "fused-stage") {
         detail = "A read after a write needs a fresh snapshot.";
@@ -67,6 +74,9 @@ export function describeFusionPlan(
       : estimatedRoundTrips === 1
         ? "One database stage planned."
         : String(estimatedRoundTrips) + " database stages planned.";
+  if (scalars) {
+    details.push("SQL computes a bound parameter from earlier rows in the same trip.");
+  }
   if (opaque) {
     details.push(
       "A replayable helper may issue no SQL. Verify the actual count with session metrics.",

@@ -1,10 +1,28 @@
 import ts from "typescript";
+import { stripSqlCommentsAndLiterals } from "../core/sql-token.ts";
 import { classifySqlIntent } from "../core/sql-intent.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
 import { databaseReceiver, isSession } from "./database-receiver.ts";
-import { queryBuilders } from "./query-contracts.ts";
+import { queryBuilders, importedOperator, readConfigs } from "./query-contracts.ts";
 import { staticExecute, staticQueryText } from "./static-query.ts";
 import { hiddenQueryCallback, rawQueryArguments } from "./query-arguments.ts";
+
+const standaloneConfigs = new Set(queryBuilders.standaloneConfigs);
+export function standaloneQuery(node: ts.CallExpression): boolean {
+  const target = node.expression;
+  const arg = node.arguments[0];
+  if (!ts.isPropertyAccessExpression(target) || !arg || target.name.text !== "query") {
+    return false;
+  }
+  const receiver = databaseReceiver(target.expression);
+  if (receiver !== "client" && receiver !== "pool") {
+    return false;
+  }
+  if (ts.isCallExpression(arg) && importedOperator(arg.expression, standaloneConfigs)) {
+    return true;
+  }
+  return /^\s*CALL\b/iu.test(stripSqlCommentsAndLiterals(staticQueryText(arg) ?? ""));
+}
 
 const BUILDERS = new Set(queryBuilders.chains);
 
@@ -14,8 +32,15 @@ function isRelational(kind: string | null) {
 
 function queryKind(node: ts.CallExpression): "read" | "write" | null {
   const arg = node.arguments[0];
-  if (!arg || !rawQueryArguments(node)) {
+  if (!arg || !rawQueryArguments(node) || standaloneQuery(node)) {
     return null;
+  }
+  if (
+    ts.isCallExpression(arg) &&
+    importedOperator(arg.expression, readConfigs) &&
+    node.arguments.length === 1
+  ) {
+    return "read";
   }
   const text = staticQueryText(arg) ?? "";
   return classifySqlIntent(text) === "read" ? "read" : "write";

@@ -43,6 +43,43 @@ These standalone writes preserve the driver's row count, column order in array m
 
 ---
 
+## Bulk inserts and stored procedures
+
+Use `pgBulkInsert` from `singletrip/pg` for one parameterized `INSERT`. Generate UUIDv7 keys before assembling the rows. A request flag can skip the statement entirely.
+
+```ts
+import { pgBulkInsert, type PgSingleTripSession } from "singletrip/pg";
+
+export async function insertTasks(
+  s: PgSingleTripSession,
+  enabled: boolean,
+  rows: readonly (readonly [string, string])[],
+) {
+  "use singletrip";
+  if (enabled) {
+    return s.db.query(
+      pgBulkInsert({
+        table: "tasks",
+        columns: ["id", "title"],
+        rows,
+        returning: ["id"],
+      }),
+    );
+  }
+  return null;
+}
+```
+
+Supply a fixed table, optional schema, distinct columns, 1–1,000 dense positional rows and at most 65,000 values. Each row has one value per column. Allowed inputs are strings, finite numbers, booleans, bigints and null. Skip empty batches in application code. Choose a nonempty `returning` list to observe affected rows. A single insert statement can have different trigger, conflict and error behavior from a sequence of inserts. The compiler never combines a variable write loop automatically.
+
+For a decision that needs database data, use a guard or a conditional write predicate. Put concurrency-sensitive checks on the mutation itself. A guarded statement can still run statement-level triggers when it changes zero rows. Use a pre-capture input decision if the statement itself must be absent. For a database-dependent decision requiring different writes or imperative read-after-write logic, consider an audited stored procedure.
+
+Use `pgProcedure` only with the direct `PgSingleTripSession.db.query` API outside a compiled workflow. For an existing `app.advance_total(steps integer, INOUT result integer)` procedure, call `await s.db.query(pgProcedure({ schema: "app", name: "advance_total", values: [3, 0] }))`. The response has command `CALL` and includes the output row where the procedure produces one.
+
+- The application deploys and audits the procedure separately. Review authorization, concurrency, error handling, transaction behavior, triggers, runtime bounds and permissions in its body. SingleTrip supplies no generated procedure or client-side transaction.
+- Supply fixed schema and procedure names (1–63 UTF-8 bytes each), with up to 100 positional parameters. Use `null` for an `OUT` placeholder. Values are bound separately.
+- A top-level `CALL` consumes one mutation trip. It cannot run via `asPgPool()`, a mutation step, a guarded read, capture or replay, or with pending context guards. If authorization must happen in that same trip, enforce it inside the audited operation. Eager verification followed by a procedure requires a separately budgeted trip.
+
 ## Anatomy of a Compiled Guarded CTE
 
 `compilePgMutationPlan` compiles context guards, route guards, and write steps into one atomic PostgreSQL `WITH` statement:
@@ -103,7 +140,7 @@ When an early guard fails (for example `"_st_g0"` session validation returns `fa
 
 1. **Downstream Guards Short-Circuit (`CASE WHEN`):** Because PostgreSQL evaluates `CASE WHEN` lazily, `"_st_g1"` and `"_st_g2"` jump straight to `ELSE false`—their `EXISTS(...)` subqueries are **never executed** (an unauthenticated request never probes tenant or quota tables). `PostgresConnector` reports the exact guard that tripped (`failedGuards: ["auth:session_active"]`).
 2. **Write Steps Short-Circuit (`One-Time Filter`):** PostgreSQL plans `(SELECT "all_passed" FROM "_st_guard_summary")` as an `InitPlan` inside a gating `Result` node (`One-Time Filter`) above every `INSERT`, `UPDATE`, and `DELETE` scan:
-   - Zero heap tuples or WAL records are written.
+   - No target rows pass the guard. Statement-level triggers may still run and produce their own effects.
    - Target `UPDATE` / `DELETE` index scans show `Actual Loops: 0` (`never executed` in `EXPLAIN ANALYZE`) and acquire **zero row locks**.
 
 ---

@@ -3,4 +3,5 @@ export type ConnectorCapabilities = {
   readonly supportsAtomicMutationPlan: boolean;
   readonly supportsReturning: boolean;
   readonly supportsUnifiedFusePlan?: boolean;
+  readonly supportsFlowExpressions?: boolean;
 };

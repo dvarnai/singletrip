@@ -6,6 +6,7 @@ import { FUSE_DISPATCH } from "./coordinator-symbol.ts";
 import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import { GuardedReadScope } from "./guarded-read-scope.ts";
+import { usesFlowExpressions } from "./fuse-scalar.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
@@ -314,6 +315,15 @@ export class SingleTripCoordinator {
       throw new UnsupportedCapabilityError(
         this.connector.dialectName,
         "supportsUnifiedFusePlan",
+      );
+    }
+    if (
+      !this.connector.capabilities.supportsFlowExpressions &&
+      usesFlowExpressions(plan)
+    ) {
+      throw new UnsupportedCapabilityError(
+        this.connector.dialectName,
+        "supportsFlowExpressions",
       );
     }
     const labels = [

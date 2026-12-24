@@ -1,17 +1,17 @@
 import { SINGLETRIP_COORDINATOR_SYMBOL } from "./coordinator-symbol.ts";
 import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
+import { copyBatchInputs } from "./input-batch.ts";
 import { adaptCanonicalAstRows } from "./canonical-row-remapper.ts";
+import { FuseReadBranch } from "./fuse-read-branch.ts";
+import { FuseScalar } from "./fuse-scalar.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { FuseRuntimeHelper } from "./interfaces/fuse-runtime-helper.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
+import { assertBindableParameters } from "./nested-inputs.ts";
 import { normalizeQuerySource } from "./query-source.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
-import {
-  assertNoPoisonedCteParameters,
-  createCteRowRef,
-  createCteSymbolicResult,
-} from "./symbolic-cte-proxy.ts";
+import { createCteRowRef, createCteSymbolicResult } from "./symbolic-cte-proxy.ts";
 import type { CanonicalReadAst } from "./types/canonical-read-ast.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { FuseGuardAst } from "./types/fuse-guard-ast.ts";
@@ -61,6 +61,12 @@ export class ActiveFusePlanSession implements FuseInterceptor {
   private readonly mutationGuardNames = new Map<string, string>();
   private failedMutationGuards: readonly string[] = [];
   private replayCursor = 0;
+  public readonly branch = new FuseReadBranch(this.steps, () => ({
+    nextId: this.replayEntries[this.replayCursor]?.stepId,
+    skip: () => {
+      this.nextReplayEntry();
+    },
+  }));
 
   public get coordinator(): SingleTripCoordinator | undefined {
     return this.boundCoordinator;
@@ -103,9 +109,14 @@ export class ActiveFusePlanSession implements FuseInterceptor {
     const occurrences = new Map<string, number>();
     const checkCapturing = (): boolean => this.mode === "capture";
     return {
+      batchInputs: (input) => copyBatchInputs(input, targetName),
       get isCapturing(): boolean {
         return checkCapturing();
       },
+      choose: (...args) => FuseScalar.choose(...args),
+      count: (rows) => FuseScalar.count(rows),
+      arithmetic: (...args) => FuseScalar.arithmetic(...args),
+      branch: (...args) => this.branch.run(...args),
       requireBound: <T>(value: T): T => {
         const coordinator = (
           value as Partial<Record<symbol, SingleTripCoordinator>> | null
@@ -122,6 +133,7 @@ export class ActiveFusePlanSession implements FuseInterceptor {
         if (this.mode !== "capture") {
           return;
         }
+        this.branch.assertAllowed();
         this.assertGuardBeforeWrites(targetName);
         const sanitized = hintName.replaceAll(/[^A-Za-z0-9_]/gu, "_");
         const id = `_st_g${String(this.guardCounter)}_${sanitized}`;
@@ -147,8 +159,10 @@ export class ActiveFusePlanSession implements FuseInterceptor {
   public setReplayRows(
     rows: Readonly<Record<string, readonly unknown[]>>,
     failedGuards: readonly string[] = [],
+    selectedReadId?: string,
   ): void {
     this.hydratedRows = rows;
+    this.branch.beginReplay(selectedReadId);
     this.failedMutationGuards = failedGuards
       .map((id) => this.mutationGuardNames.get(id))
       .filter((name) => name !== undefined);
@@ -175,14 +189,17 @@ export class ActiveFusePlanSession implements FuseInterceptor {
       return Promise.resolve(item.decodeRows(adapted));
     }
 
-    assertNoPoisonedCteParameters(item.payload.params, item.label);
+    this.branch.assertAllowed(true);
+    assertBindableParameters(item.payload.params, item.label);
     const coordinator = this.boundCoordinator;
     if (!coordinator) {
       throw new Error("Cannot capture a read without a bound coordinator.");
     }
     const itemMode = item.resultMode ?? "object";
     const driverTypes = item.driverOptions?.types;
-    const { key: fp, ast } = coordinator.readDedupKey(item);
+    const { key: fp, ast } = this.branch.capturing
+      ? { key: null, ast: null }
+      : coordinator.readDedupKey(item);
     const existing = fp !== null ? this.readStepByFingerprint.get(fp) : undefined;
 
     if (existing && existing.driverTypes === driverTypes) {
@@ -308,6 +325,7 @@ export class ActiveFusePlanSession implements FuseInterceptor {
       });
     }
 
+    this.branch.assertAllowed();
     if (planInput.guards) {
       for (const [guardName, source] of Object.entries(planInput.guards)) {
         this.assertGuardBeforeWrites("session.mutate");
@@ -324,7 +342,7 @@ export class ActiveFusePlanSession implements FuseInterceptor {
     const symbolicResults: Record<string, unknown> = {};
     for (const [name, descriptor] of Object.entries(planInput.steps)) {
       const spec = descriptor.toMutationStepSpec(name);
-      assertNoPoisonedCteParameters(spec.unguardedQuery.params, `mutate:${name}`);
+      assertBindableParameters(spec.unguardedQuery.params, `mutate:${name}`);
       const stepId = `_st_w${String(this.writeCounter)}`;
       this.writeCounter += 1;
       this.lastCapturedStepId = stepId;
