@@ -1,0 +1,55 @@
+{
+  "name": "singletrip",
+  "version": "0.1.0",
+  "description": "Opinionated 1-RTT database framework built on top of Drizzle ORM for Cloudflare Workers, Hyperdrive, and PlanetScale",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dvarnai/singletrip.git"
+  },
+  "homepage": "https://github.com/dvarnai/singletrip#readme",
+  "bugs": {
+    "url": "https://github.com/dvarnai/singletrip/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./postgres": "./src/connectors/postgres/index.ts",
+    "./hono": "./src/http/hono/index.ts",
+    "./itty": "./src/http/itty/index.ts",
+    "./express": "./src/http/express/index.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "check:strict": "tsc --noEmit -p tsconfig.quality.json",
+    "lint": "eslint . --max-warnings=0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test:architecture": "node scripts/quality/check-architecture.mjs",
+    "test": "vitest run",
+    "quality": "npm run check:strict && npm run lint && npm run format:check && npm run test:architecture && npm run test"
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.45.2",
+    "pg": "^8.20.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "@testcontainers/postgresql": "^11.11.0",
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.3.0",
+    "@types/pg": "^8.15.6",
+    "eslint": "^9.39.0",
+    "express": "^5.3.0",
+    "hono": "^5.0.5",
+    "itty-router": "^5.0.24",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.2",
+    "typescript-eslint": "^8.46.0",
+    "vitest": "^3.2.4"
+  }
+}

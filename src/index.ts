@@ -1,0 +1,41 @@
+export { GuardRejectedError } from "./core/errors/guard-rejected-error.ts";
+export { InteractiveTransactionForbiddenError } from "./core/errors/interactive-transaction-forbidden-error.ts";
+export { RoundTripBudgetExceededError } from "./core/errors/round-trip-budget-exceeded-error.ts";
+export { UnsupportedCapabilityError } from "./core/errors/unsupported-capability-error.ts";
+export {
+  defaultGuardFailureMapper,
+  unwrapGuardedOutcome,
+} from "./core/guard-outcomes.ts";
+export type { DatabaseConnector } from "./core/interfaces/database-connector.ts";
+export type { GuardCapableSession } from "./core/interfaces/guard-capable-session.ts";
+export type { GuardQueryDescriptor } from "./core/interfaces/guard-query-descriptor.ts";
+export type { MutationStepDescriptor } from "./core/interfaces/mutation-step-descriptor.ts";
+export { KeyCoalescer } from "./core/key-coalescer.ts";
+export { SingleTripCoordinator } from "./core/single-trip-coordinator.ts";
+export { SingleTripSession } from "./core/single-trip-session.ts";
+export type { CoalescedBatchLoader } from "./core/types/coalesced-batch-loader.ts";
+export type { CompiledQueryPayload } from "./core/types/compiled-query-payload.ts";
+export type { ConnectorCapabilities } from "./core/types/connector-capabilities.ts";
+export type { ConnectorMutationResponse } from "./core/types/connector-mutation-response.ts";
+export type { EagerGuardFollowUpBudget } from "./core/types/eager-guard-follow-up-budget.ts";
+export type { GuardFailureMapper } from "./core/types/guard-failure-mapper.ts";
+export type { GuardHttpResolution } from "./core/types/guard-http-resolution.ts";
+export type { GuardedReadOutcome } from "./core/types/guarded-read-outcome.ts";
+export type { InferDatabaseSession } from "./core/types/infer-database-session.ts";
+export type { InferredStepResults } from "./core/types/inferred-step-results.ts";
+export type { ManagedSession } from "./core/types/managed-session.ts";
+export type { MutationGuardSpec } from "./core/types/mutation-guard-spec.ts";
+export type { MutationOutcome } from "./core/types/mutation-outcome.ts";
+export type { MutationPlanInput } from "./core/types/mutation-plan-input.ts";
+export type { MutationPlanSpec } from "./core/types/mutation-plan-spec.ts";
+export type { MutationStepKind } from "./core/types/mutation-step-kind.ts";
+export type { MutationStepSpec } from "./core/types/mutation-step-spec.ts";
+export type { ReadBatchItem } from "./core/types/read-batch-item.ts";
+export type { RoundTripRecord } from "./core/types/round-trip-record.ts";
+export type { SessionMetrics } from "./core/types/session-metrics.ts";
+export type { SessionOptions } from "./core/types/session-options.ts";
+export type { VerifyContextGuardsOptions } from "./core/types/verify-context-guards-options.ts";
+export { generateUuidV7 } from "./core/uuid-v7.ts";
+export { DrizzleTableRepository } from "./repositories/drizzle-table-repository.ts";
+export type { SelectableDrizzleDatabase } from "./repositories/interfaces/selectable-drizzle-database.ts";
+export type { TableRepositoryConfig } from "./repositories/types/table-repository-config.ts";
