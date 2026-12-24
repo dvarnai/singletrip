@@ -6,6 +6,46 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 
 ---
 
+## Why `singletrip` Exists
+
+Running an API on **Cloudflare Workers** backed by a single-region PostgreSQL database (PlanetScale Postgres, Neon, Supabase, RDS) via **Cloudflare Hyperdrive** exposes a harsh latency bottleneck:
+
+- **Hyperdrive eliminates connection handshakes, _not_ query round trips.** Hyperdrive keeps warm regional connection pools near your database so your Worker doesn't pay `5–7` TCP + TLS + Postgres auth round trips on cold connect—**but every uncached SQL statement still pays a full speed-of-light WAN round trip between the edge Worker and your database region** (`~35–120 ms` per RTT outside the database's home region).
+- **Clean layered backend code turns into a `300–600 ms` waterfall at the edge.** A typical authenticated endpoint easily performs `5–7` sequential round trips:
+  1. Auth middleware checks session / tenant membership (`RTT #1`)
+  2. Service loads primary record (`RTT #2`), runs a JS check
+  3. Service loads dependent tenant/quota record (`RTT #3`), runs a JS check
+  4. `db.transaction()` executes `BEGIN` (`RTT #4`) -> `INSERT` (`RTT #5`) -> `UPDATE` (`RTT #6`) -> `COMMIT` (`RTT #7`)
+     On a co-located server (`0.3 ms` per RTT), `7 RTTs` costs `~2 ms` and nobody notices. Over Worker <-> Hyperdrive <-> single-region Postgres (`70 ms` per RTT), those same `7 RTTs` burn **`~490 ms` of pure network wait time** while holding scarce pooled Hyperdrive connections and row locks open across WAN hops.
+
+`singletrip` enforces a hard **`1-RTT` request budget (`maxRoundTrips: 1`)** by collapsing lazy auth guards, DataLoader repository lookups, concurrent queries across heterogeneous ORMs, cross-`await` sequential reads/guards (`@fused`), and multi-table mutations into **one atomic PostgreSQL round trip**.
+
+---
+
+## Compromises & Trade-Offs We Intentionally Accept
+
+Reducing database round trips to `1` across an edge-to-origin link is not free. `singletrip` makes explicit, opinionated trade-offs that favor **Cloudflare Workers + Hyperdrive + remote Postgres** over traditional stateful server patterns:
+
+1. **No Interactive `BEGIN ... COMMIT` Transactions (`InteractiveTransactionForbiddenError`)**
+   - You cannot open an interactive transaction (`db.transaction(...)`), run arbitrary JavaScript or `fetch()` calls mid-transaction, and `COMMIT` later.
+   - Instead, multi-step writes and preconditions must compile into single-statement **Guarded CTEs** (`session.mutate(...)` or `@fused`). This keeps lock hold duration sub-millisecond inside PostgreSQL and works cleanly with **Hyperdrive transaction-mode connection pooling** (where consecutive statements aren't guaranteed the same backend connection unless pinned to a transaction).
+2. **Fused Envelopes Bypass Hyperdrive's Per-Query Edge Cache**
+   - Hyperdrive can cache identical standalone read-only `SELECT` queries at the edge. Packing user-specific auth guards + multiple reads into a composite JSON/CTE envelope cuts uncached origin trips from `N -> 1`, **at the cost of making that composite query uncacheable by Hyperdrive** (note: when Pass 1 deduplicates a batch down to a single read, `singletrip` intentionally unwraps the JSON envelope into a plain `SELECT` so Hyperdrive _can_ still cache it). High-hit-rate public catalog queries are better served via edge cache (`caches.default` / KV) or an isolated cacheable read than fused with per-user state.
+3. **PostgreSQL JSON Serialization CPU vs. Network RTT Latency**
+   - Fusing heterogeneous queries into one statement uses PostgreSQL `row_to_json` / `json_agg` / `json_object_agg` (plus stringification for `> 15`-digit 64-bit `bigint`s), trading `~0.1–0.5 ms` of database CPU and slightly larger JSON wire framing to save `35–120 ms` per eliminated network hop. That is a `~100x` win over Hyperdrive/WAN, **but the wrong trade-off** for `0.1 ms` Unix-socket localhost databases at extreme CPU saturation or multi-megabyte bulk streaming queries.
+4. **PostgreSQL Pre-Statement MVCC Snapshot Semantics Inside CTEs**
+   - Every CTE inside a single `WITH` statement observes the **same pre-statement table snapshot**. Step B cannot `SELECT FROM "deals"` expecting to see rows inserted into `"deals"` by Step A in the same 1-RTT plan—it must reference Step A's `.returning()` output or share client-generated IDs upfront.
+5. **Client-Side UUIDv7 Primary Keys Instead of `SERIAL` / `gen_random_uuid()`**
+   - Inserting parent and child rows (`deals` + `line_items` + `audit_logs`) in 1 RTT means you cannot wait for the database to generate and return an auto-increment `SERIAL` ID first. Application entities are expected to generate monotonic, B-tree-friendly RFC 9562 UUIDv7 IDs on the client (`generateUuidV7` / `primaryUuidV7`).
+6. **Lazy `0-RTT` Auth Defers DB Revocation Checks Until the First Query**
+   - `session.addContextGuard(...)` runs in `0 RTT` during middleware and attaches the SQL check to your route's first read or mutation (`1 RTT` total instead of `2`). Consequently, code executing _before_ your first DB call runs prior to database-level session/role verification: any route that triggers an external side effect first (Stripe, email, R2 upload) **must** explicitly call `await session.verifyContextGuards()` (`1` upfront RTT).
+7. **Compile-Time Subset & In-Memory Capture Replay for `@fused`**
+   - Cross-`await` fusion (`@fused` / `"use singletrip"`) requires a build plugin (`singletrip/compiler`) or Node loader (`singletrip/register`), runs the function body twice in memory (`0`-I/O symbolic proxy capture + hydrated replay), and **forbids dynamic SQL control flow** (`for`/`while` loops containing `await`, `if/else` branching across different SQL queries, or JS string/math transformations fed into downstream SQL parameters). Genuine multi-trip flows (`read user -> await argon2.verify(...) -> insert session`) must explicitly opt into `@fused({ maxStages: 2 })` or `session.withAdditionalBudget(...)`.
+8. **Loud Budget Failures Instead of Silent Waterfalls**
+   - Sequential unbudgeted queries throw `RoundTripBudgetExceededError` at runtime instead of silently degrading latency. Integrating legacy multi-query code requires either refactoring to fused patterns or consciously raising `maxRoundTrips` / wrapping sections in `withAdditionalBudget`.
+
+---
+
 ## Documentation
 
 - [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
