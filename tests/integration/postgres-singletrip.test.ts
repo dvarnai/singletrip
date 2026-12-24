@@ -3,13 +3,13 @@ import type { StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { and, count, eq, gt, max, sql } from "drizzle-orm";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { adaptNodePgPool, compilePgMutationPlan } from "../../src/connectors/pg/index.ts";
+import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import {
-  adaptNodePgPool,
-  compilePgMutationPlan,
-  createPostgresSession,
-  withPostgresPoolSession,
-} from "../../src/connectors/postgres/index.ts";
-import type { PgQueryableClient } from "../../src/connectors/postgres/index.ts";
+  createDrizzlePgSession,
+  withDrizzle,
+  withDrizzlePgPoolSession,
+} from "../../src/orm/drizzle/index.ts";
 import { withHyperdriveSession } from "../../src/platforms/cloudflare/index.ts";
 import {
   InteractiveTransactionForbiddenError,
@@ -29,32 +29,35 @@ import {
   organizations,
 } from "../fixtures/crm-schema.ts";
 
-class CountingPgClient implements PgQueryableClient {
+class CountingPgClient implements PgDriverClient {
   public readonly executedSql: string[] = [];
-  private readonly pool: pg.Pool;
+  private readonly adapted: PgDriverClient;
 
   public constructor(pool: pg.Pool) {
-    this.pool = pool;
+    this.adapted = adaptNodePgPool(pool);
   }
 
   public reset(): void {
     this.executedSql.length = 0;
   }
 
-  public async query(config: {
+  public query(config: {
     readonly text: string;
     readonly values?: readonly unknown[];
-    readonly rowMode: "array";
+    readonly rowMode?: "array";
     readonly types?: {
       readonly getTypeParser: (
         typeId: number,
         format?: "text" | "binary",
       ) => (value: string) => unknown;
     };
-  }): Promise<{ readonly rows: readonly (readonly unknown[])[] }> {
+  }): Promise<{
+    readonly rows: readonly unknown[];
+    readonly rowCount?: number | null;
+    readonly command?: string;
+  }> {
     this.executedSql.push(config.text);
-    const pgClient = this.pool as unknown as PgQueryableClient;
-    return pgClient.query(config);
+    return this.adapted.query(config);
   }
 }
 
@@ -136,7 +139,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("fuses standard Drizzle selects, joins with duplicate column names, aggregates, 64-bit bigints, dates, jsonb, and relational queries into 1 wire round trip", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -201,7 +204,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("coalesces multiple repository lookups per table and fuses across 3 repositories into 1 wire round trip", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -236,7 +239,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("executes lazy middleware context guards + data reads in 1 round trip via readWithGuards", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -268,7 +271,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("executes context guards + explicit quota guards + multi-table writes (with DB defaults & serial PK) atomically in 1 round trip", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -333,7 +336,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("prevents all writes and reports failed guard names in 1 round trip when a mutation guard fails", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -388,7 +391,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("short-circuits downstream guards via CASE WHEN and skips target table scans via One-Time Filter (EXPLAIN ANALYZE)", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -489,7 +492,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("supports onConflictDoUpdate and delete steps inside 1-RTT mutation plans", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -534,7 +537,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   });
 
   it("blocks sequential waterfalls after 1 RTT and forbids interactive db.transaction()", async () => {
-    const session = createPostgresSession({
+    const session = createDrizzlePgSession({
       client: spyClient,
       schema: crmSchema,
     });
@@ -566,7 +569,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
   it("works standalone via pure singletrip/postgres pool helpers and via first-party singletrip/cloudflare Hyperdrive bindings", async () => {
     const connectionUri = requireContainer().getConnectionUri();
     const adaptedClient = adaptNodePgPool(requirePool());
-    const directSession = createPostgresSession({
+    const directSession = createDrizzlePgSession({
       client: adaptedClient,
       schema: crmSchema,
     });
@@ -574,7 +577,7 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
     expect(directOrgs).toHaveLength(2);
     expect(directSession.metrics().roundTripsUsed).toBe(1);
 
-    const standalonePoolPayload = await withPostgresPoolSession({
+    const standalonePoolPayload = await withDrizzlePgPoolSession({
       connectionString: connectionUri,
       schema: crmSchema,
       action: async (session) => {
@@ -591,8 +594,8 @@ describe("PostgreSQL + Hyperdrive 1-RTT Integration (Docker)", () => {
 
     const payload = await withHyperdriveSession({
       binding: hyperdriveBinding,
-      schema: crmSchema,
-      action: async (session) => {
+      action: async (pgSession) => {
+        const session = withDrizzle(pgSession, { schema: crmSchema });
         const orgRepo = new OrganizationRepository(session);
         const dealRepo = new DealRepository(session);
         const [org, orgDeals] = await Promise.all([

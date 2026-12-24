@@ -8,46 +8,50 @@ import { Hono } from "hono";
 import { AutoRouter } from "itty-router";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createPostgresSession } from "../../src/connectors/postgres/index.ts";
-import type { PgQueryableClient } from "../../src/connectors/postgres/index.ts";
+import { adaptNodePgPool } from "../../src/connectors/pg/index.ts";
+import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import { createExpressSingleTrip } from "../../src/http/express/index.ts";
 import { createHonoSingleTrip } from "../../src/http/hono/index.ts";
 import { createIttySingleTrip } from "../../src/http/itty/index.ts";
 import type { InferDatabaseSession } from "../../src/index.ts";
+import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import { DealRepository, OrganizationRepository } from "../fixtures/crm-repositories.ts";
 import { CRM_DDL, crmSchema, members, organizations } from "../fixtures/crm-schema.ts";
 
-class CountingPgClient implements PgQueryableClient {
+class CountingPgClient implements PgDriverClient {
   public readonly executedSql: string[] = [];
-  private readonly pool: pg.Pool;
+  private readonly adapted: PgDriverClient;
 
   public constructor(pool: pg.Pool) {
-    this.pool = pool;
+    this.adapted = adaptNodePgPool(pool);
   }
 
   public reset(): void {
     this.executedSql.length = 0;
   }
 
-  public async query(config: {
+  public query(config: {
     readonly text: string;
     readonly values?: readonly unknown[];
-    readonly rowMode: "array";
+    readonly rowMode?: "array";
     readonly types?: {
       readonly getTypeParser: (
         typeId: number,
         format?: "text" | "binary",
       ) => (value: string) => unknown;
     };
-  }): Promise<{ readonly rows: readonly (readonly unknown[])[] }> {
+  }): Promise<{
+    readonly rows: readonly unknown[];
+    readonly rowCount?: number | null;
+    readonly command?: string;
+  }> {
     this.executedSql.push(config.text);
-    const pgClient = this.pool as unknown as PgQueryableClient;
-    return pgClient.query(config);
+    return this.adapted.query(config);
   }
 }
 
-function buildAppSession(client: PgQueryableClient) {
-  return createPostgresSession({ client, schema: crmSchema });
+function buildAppSession(client: PgDriverClient) {
+  return createDrizzlePgSession({ client, schema: crmSchema });
 }
 
 type AppSession = InferDatabaseSession<typeof buildAppSession>;

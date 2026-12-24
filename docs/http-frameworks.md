@@ -30,6 +30,7 @@ Exports: `createHonoSingleTrip`, `singleTripHonoErrorHandler`.
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { openHyperdriveSession } from "singletrip/cloudflare";
+import { withDrizzle } from "singletrip/drizzle";
 import { createHonoSingleTrip, singleTripHonoErrorHandler } from "singletrip/hono";
 
 type Env = { Bindings: { DATABASE: { connectionString: string } } };
@@ -38,7 +39,7 @@ const app = new Hono<Env>();
 
 const st = createHonoSingleTrip({
   createSession: (c: Context<Env>) =>
-    openHyperdriveSession({ binding: c.env.DATABASE, schema }),
+    withDrizzle(openHyperdriveSession({ binding: c.env.DATABASE }), { schema }),
 });
 
 app.onError(st.errorHandler);
@@ -88,13 +89,14 @@ Because `itty-router` middlewares return `undefined` to continue rather than wra
 ```ts
 import { AutoRouter } from "itty-router";
 import { openHyperdriveSession } from "singletrip/cloudflare";
+import { withDrizzle } from "singletrip/drizzle";
 import { createIttySingleTrip, singleTripIttyErrorHandler } from "singletrip/itty";
 
 type Env = { DATABASE: { connectionString: string } };
 
 const st = createIttySingleTrip({
   createSession: ({ env }: { request: Request; env: Env; ctx: ExecutionContext }) =>
-    openHyperdriveSession({ binding: env.DATABASE, schema }),
+    withDrizzle(openHyperdriveSession({ binding: env.DATABASE }), { schema }),
 });
 
 const router = AutoRouter({ catch: st.errorHandler });
@@ -138,18 +140,19 @@ In Express, `st.middleware` hooks `res.writeHead` to emit `x-singletrip-rtt` and
 
 ```ts
 import express from "express";
+import { createDrizzlePgSession } from "singletrip/drizzle";
 import {
   createExpressSingleTrip,
   singleTripExpressErrorHandler,
 } from "singletrip/express";
-import { adaptNodePgPool, createPostgresSession } from "singletrip/postgres";
+import { adaptNodePgPool } from "singletrip/pg";
 
 const app = express();
 app.use(express.json());
 const sharedClient = adaptNodePgPool(pool);
 
 const st = createExpressSingleTrip({
-  createSession: () => createPostgresSession({ client: sharedClient, schema }),
+  createSession: () => createDrizzlePgSession({ client: sharedClient, schema }),
 });
 
 app.use(st.middleware);

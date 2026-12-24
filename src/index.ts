@@ -1,3 +1,4 @@
+export { CoalescingRepository } from "./core/coalescing-repository.ts";
 export { GuardRejectedError } from "./core/errors/guard-rejected-error.ts";
 export { InteractiveTransactionForbiddenError } from "./core/errors/interactive-transaction-forbidden-error.ts";
 export { RoundTripBudgetExceededError } from "./core/errors/round-trip-budget-exceeded-error.ts";
@@ -6,11 +7,12 @@ export {
   defaultGuardFailureMapper,
   unwrapGuardedOutcome,
 } from "./core/guard-outcomes.ts";
+export type { CoalescingSessionLike } from "./core/interfaces/coalescing-session-like.ts";
 export type { DatabaseConnector } from "./core/interfaces/database-connector.ts";
 export type { GuardCapableSession } from "./core/interfaces/guard-capable-session.ts";
-export type { GuardQueryDescriptor } from "./core/interfaces/guard-query-descriptor.ts";
 export type { MutationStepDescriptor } from "./core/interfaces/mutation-step-descriptor.ts";
 export { KeyCoalescer } from "./core/key-coalescer.ts";
+export { normalizeQuerySource } from "./core/query-source.ts";
 export { SingleTripCoordinator } from "./core/single-trip-coordinator.ts";
 export { SingleTripSession } from "./core/single-trip-session.ts";
 export type { CoalescedBatchLoader } from "./core/types/coalesced-batch-loader.ts";
@@ -30,12 +32,10 @@ export type { MutationPlanInput } from "./core/types/mutation-plan-input.ts";
 export type { MutationPlanSpec } from "./core/types/mutation-plan-spec.ts";
 export type { MutationStepKind } from "./core/types/mutation-step-kind.ts";
 export type { MutationStepSpec } from "./core/types/mutation-step-spec.ts";
+export type { QuerySource } from "./core/types/query-source.ts";
 export type { ReadBatchItem } from "./core/types/read-batch-item.ts";
 export type { RoundTripRecord } from "./core/types/round-trip-record.ts";
 export type { SessionMetrics } from "./core/types/session-metrics.ts";
 export type { SessionOptions } from "./core/types/session-options.ts";
 export type { VerifyContextGuardsOptions } from "./core/types/verify-context-guards-options.ts";
 export { generateUuidV7 } from "./core/uuid-v7.ts";
-export { DrizzleTableRepository } from "./repositories/drizzle-table-repository.ts";
-export type { SelectableDrizzleDatabase } from "./repositories/interfaces/selectable-drizzle-database.ts";
-export type { TableRepositoryConfig } from "./repositories/types/table-repository-config.ts";

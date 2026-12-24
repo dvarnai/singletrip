@@ -29,27 +29,31 @@ Pairing `singletrip` with **Cloudflare Hyperdrive** and **Worker Placement** rem
 Cloudflare Workers forbid sharing open TCP sockets (`pg.Pool` / `pg.Client`) across distinct request invocations. `withHyperdriveSession` manages a strictly request-scoped pool and closes it in `finally`:
 
 - **Default `poolMax: 1`:** Because `singletrip` fuses concurrent reads into one SQL envelope and compiles multi-step writes into one CTE, each Worker request only needs **1 active connection** from Hyperdrive—doubling or quadrupling effective upstream connection capacity under concurrency spikes.
-  For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool` outside Cloudflare, import from `singletrip/postgres` (`createPostgresSession({ client: adaptNodePgPool(pool), schema })` or `withPostgresPoolSession`) without pulling in `singletrip/cloudflare`.
+  For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool` outside Cloudflare, import from `singletrip/pg` (`createPgSession({ client: adaptNodePgPool(pool) })` or `withPgPoolSession`) or `singletrip/drizzle` (`createDrizzlePgSession` / `withDrizzlePgPoolSession`) without pulling in `singletrip/cloudflare`.
 
 ```ts
-import { withHyperdriveSession } from "singletrip/cloudflare";
+import { openHyperdriveSession, withHyperdriveSession } from "singletrip/cloudflare";
+import { withDrizzle } from "singletrip/drizzle";
 
-export async function handleApiRequest(
-  request: Request,
-  env: { DATABASE: { connectionString: string } },
-): Promise<Response> {
+// ORM-agnostic raw pg / Kysely on Hyperdrive:
+export async function handleRawPgRequest(env: {
+  DATABASE: { connectionString: string };
+}): Promise<Response> {
   return withHyperdriveSession({
     binding: env.DATABASE,
-    schema,
-    action: async (session) => {
-      // session.metrics() tracks roundTripsUsed, statementsExecuted, coalescedLookups
-      const rows = await session.db.select().from(organizations);
+    action: async (pgSession) => {
+      const res = await pgSession.db.query("SELECT id, name FROM organizations");
       return Response.json({
-        rows,
-        dbRoundTrips: session.metrics().roundTripsUsed,
+        rows: res.rows,
+        dbRoundTrips: pgSession.metrics().roundTripsUsed,
       });
     },
   });
+}
+
+// First-party Drizzle + Hyperdrive composition:
+export function openAppSession(env: { DATABASE: { connectionString: string } }) {
+  return withDrizzle(openHyperdriveSession({ binding: env.DATABASE }), { schema });
 }
 ```
 

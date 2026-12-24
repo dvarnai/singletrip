@@ -1,9 +1,9 @@
 import { RoundTripBudgetExceededError } from "./errors/round-trip-budget-exceeded-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
-import type { GuardQueryDescriptor } from "./interfaces/guard-query-descriptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
+import { normalizeQuerySource } from "./query-source.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
 import type { InferredStepResults } from "./types/inferred-step-results.ts";
@@ -11,6 +11,7 @@ import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
 import type { MutationOutcome } from "./types/mutation-outcome.ts";
 import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
 import type { PendingReadEntry } from "./types/pending-read-entry.ts";
+import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
 import type { RoundTripRecord } from "./types/round-trip-record.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
@@ -18,9 +19,10 @@ import type { SessionOptions } from "./types/session-options.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
 export class SingleTripCoordinator {
+  private static readonly QUIESCENCE_TICKS = 8;
   private readonly connector: DatabaseConnector;
   private readonly coalescer = new KeyCoalescer();
-  private readonly contextGuards = new Map<string, GuardQueryDescriptor>();
+  private readonly contextGuards = new Map<string, QuerySource>();
   private readonly verifiedContextGuards = new Set<string>();
   private readonly pendingReads: PendingReadEntry[] = [];
   private readonly history: RoundTripRecord[] = [];
@@ -28,7 +30,8 @@ export class SingleTripCoordinator {
   private roundTripsUsed = 0;
   private statementsExecuted = 0;
   private flushScheduled = false;
-  private enqueuedSinceLastTick = false;
+  private quietTicksRemaining = 0;
+  private activeClientLeases = 0;
   private activeAllowanceReason: string | undefined;
   private pendingFollowUpReason: string | undefined;
   private pendingFollowUpRemaining = 0;
@@ -42,12 +45,36 @@ export class SingleTripCoordinator {
     this.maxRoundTrips = configuredMax;
   }
 
-  public addContextGuard(name: string, guard: GuardQueryDescriptor): void {
+  public get hasUnverifiedContextGuards(): boolean {
+    for (const name of this.contextGuards.keys()) {
+      if (!this.verifiedContextGuards.has(name)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public addContextGuard(name: string, guard: QuerySource): void {
     if (!name.trim()) {
       throw new Error("Context guard name cannot be empty.");
     }
     this.verifiedContextGuards.delete(name);
     this.contextGuards.set(name, guard);
+  }
+
+  public beginClientLease(): () => void {
+    this.activeClientLeases += 1;
+    this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
+    this.scheduleMicrotaskFlush();
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      this.activeClientLeases = Math.max(0, this.activeClientLeases - 1);
+      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
+    };
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
@@ -57,7 +84,7 @@ export class SingleTripCoordinator {
         resolve: resolve as (value: unknown) => void,
         reject,
       });
-      this.enqueuedSinceLastTick = true;
+      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.scheduleMicrotaskFlush();
     });
   }
@@ -68,7 +95,7 @@ export class SingleTripCoordinator {
     loader: CoalescedBatchLoader<TKey, TValue>,
   ): Promise<TValue | null> {
     return this.coalescer.enqueue(bucketKey, key, loader, () => {
-      this.enqueuedSinceLastTick = true;
+      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.scheduleMicrotaskFlush();
     });
   }
@@ -97,6 +124,7 @@ export class SingleTripCoordinator {
       const hasRow = await this.enqueueRead<boolean>({
         label: `guard:${guard.name}`,
         payload: guard.query,
+        resultMode: "array",
         decodeRows: (rows) => rows.length > 0,
       });
       return { name: guard.name, passed: hasRow };
@@ -141,7 +169,7 @@ export class SingleTripCoordinator {
   }
 
   public async readWithGuards<TData>(
-    guards: Readonly<Record<string, GuardQueryDescriptor>>,
+    guards: Readonly<Record<string, QuerySource>>,
     executeReads: () => Promise<TData>,
   ): Promise<GuardedReadOutcome<string, TData>> {
     const mergedGuards = this.collectGuards(guards);
@@ -149,6 +177,7 @@ export class SingleTripCoordinator {
       const hasRow = await this.enqueueRead<boolean>({
         label: `guard:${guard.name}`,
         payload: guard.query,
+        resultMode: "array",
         decodeRows: (rows) => rows.length > 0,
       });
       return { name: guard.name, passed: hasRow };
@@ -177,8 +206,8 @@ export class SingleTripCoordinator {
   }
 
   public async mutate<
-    TGuards extends Readonly<Record<string, GuardQueryDescriptor>> = Readonly<
-      Record<string, GuardQueryDescriptor>
+    TGuards extends Readonly<Record<string, QuerySource>> = Readonly<
+      Record<string, QuerySource>
     >,
     TSteps extends Readonly<Record<string, MutationStepDescriptor<unknown>>> = Readonly<
       Record<string, MutationStepDescriptor<unknown>>
@@ -262,17 +291,17 @@ export class SingleTripCoordinator {
   }
 
   private collectGuards(
-    explicitGuards?: Readonly<Record<string, GuardQueryDescriptor>>,
+    explicitGuards?: Readonly<Record<string, QuerySource>>,
   ): MutationGuardSpec[] {
     const specs: MutationGuardSpec[] = [];
-    for (const [name, descriptor] of this.contextGuards.entries()) {
+    for (const [name, source] of this.contextGuards.entries()) {
       if (!this.verifiedContextGuards.has(name)) {
-        specs.push({ name, query: descriptor.toSQL() });
+        specs.push({ name, query: normalizeQuerySource(source) });
       }
     }
     if (explicitGuards) {
-      for (const [name, descriptor] of Object.entries(explicitGuards)) {
-        specs.push({ name, query: descriptor.toSQL() });
+      for (const [name, source] of Object.entries(explicitGuards)) {
+        specs.push({ name, query: normalizeQuerySource(source) });
       }
     }
     return specs;
@@ -290,7 +319,7 @@ export class SingleTripCoordinator {
 
   private runMicrotaskPhase(): void {
     if (this.coalescer.hasPending) {
-      this.enqueuedSinceLastTick = false;
+      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
       this.coalescer.dispatchAll();
       queueMicrotask(() => {
         this.runMicrotaskPhase();
@@ -298,8 +327,15 @@ export class SingleTripCoordinator {
       return;
     }
 
-    if (this.enqueuedSinceLastTick) {
-      this.enqueuedSinceLastTick = false;
+    if (this.activeClientLeases > 0) {
+      queueMicrotask(() => {
+        this.runMicrotaskPhase();
+      });
+      return;
+    }
+
+    if (this.quietTicksRemaining > 0) {
+      this.quietTicksRemaining -= 1;
       queueMicrotask(() => {
         this.runMicrotaskPhase();
       });

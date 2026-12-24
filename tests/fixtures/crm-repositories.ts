@@ -1,16 +1,16 @@
 import { desc, eq, inArray, sql } from "drizzle-orm";
 import type { InferSelectModel } from "drizzle-orm";
+import { DrizzleTableRepository } from "../../src/orm/drizzle/index.ts";
 import type {
+  DrizzlePgSession,
   PgInsertStepBuilder,
   PgMutationStepFactory,
   PgUpdateStepBuilder,
-  PostgresSingleTripSession,
-} from "../../src/connectors/postgres/index.ts";
-import { DrizzleTableRepository } from "../../src/index.ts";
+} from "../../src/orm/drizzle/index.ts";
 import { auditLogs, deals, members, organizations } from "./crm-schema.ts";
 import type { crmSchema } from "./crm-schema.ts";
 
-type CrmSession = PostgresSingleTripSession<typeof crmSchema>;
+type CrmSession = DrizzlePgSession<typeof crmSchema>;
 type OrganizationRow = InferSelectModel<typeof organizations>;
 type MemberRow = InferSelectModel<typeof members>;
 type DealRow = InferSelectModel<typeof deals>;

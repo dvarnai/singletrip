@@ -8,6 +8,7 @@ const REQUIRED_DOC_FILES = [
   "AGENTS.md",
   "README.md",
   "docs/architecture.md",
+  "docs/eliminating-waterfalls.md",
   "docs/mutations-and-guarded-ctes.md",
   "docs/auth-and-middleware.md",
   "docs/http-frameworks.md",
@@ -16,7 +17,8 @@ const REQUIRED_DOC_FILES = [
 ];
 const PUBLIC_ENTRYPOINTS = [
   "src/index.ts",
-  "src/connectors/postgres/index.ts",
+  "src/connectors/pg/index.ts",
+  "src/orm/drizzle/index.ts",
   "src/platforms/cloudflare/index.ts",
   "src/http/hono/index.ts",
   "src/http/itty/index.ts",
@@ -31,8 +33,12 @@ function isTest(file) {
   return file.startsWith("tests/");
 }
 
-function isPostgresConnector(file) {
-  return file.startsWith("src/connectors/postgres/");
+function isPgConnector(file) {
+  return file.startsWith("src/connectors/pg/");
+}
+
+function isDrizzleOrmLayer(file) {
+  return file.startsWith("src/orm/drizzle/");
 }
 
 function location(file, source, node, rule, message) {
@@ -66,17 +72,23 @@ async function filesIn(root, directory) {
 }
 
 function checkLayerImport(file, specifier, node, report) {
+  if (specifier === "pg" && !isPgConnector(file) && !isTest(file)) {
+    report(
+      node,
+      "driver-boundary",
+      "Direct node-postgres (pg) imports belong strictly inside src/connectors/pg/.",
+    );
+  }
+
   if (
-    (specifier === "pg" ||
-      specifier.startsWith("drizzle-orm/pg-core") ||
-      specifier.startsWith("drizzle-orm/node-postgres")) &&
-    !isPostgresConnector(file) &&
+    (specifier === "drizzle-orm" || specifier.startsWith("drizzle-orm/")) &&
+    !isDrizzleOrmLayer(file) &&
     !isTest(file)
   ) {
     report(
       node,
-      "connector-boundary",
-      "PostgreSQL driver and pg-core imports belong strictly inside src/connectors/postgres/.",
+      "orm-boundary",
+      "Drizzle ORM imports belong strictly inside src/orm/drizzle/; core, connectors, platforms, and HTTP layers must stay 100% ORM-agnostic.",
     );
   }
 
@@ -104,37 +116,64 @@ function checkLayerImport(file, specifier, node, report) {
   );
 
   if (
-    (file.startsWith("src/core/") || file.startsWith("src/repositories/")) &&
+    file.startsWith("src/core/") &&
     (resolved.startsWith("src/connectors/") ||
+      resolved.startsWith("src/orm/") ||
       resolved.startsWith("src/platforms/") ||
       resolved.startsWith("src/http/"))
   ) {
     report(
       node,
       "layer-boundary",
-      "Core and repository layers cannot depend on connectors, platforms, or HTTP adapters.",
+      "Core layer cannot depend on connectors, ORM layers, platforms, or HTTP adapters.",
     );
   }
 
   if (
     file.startsWith("src/connectors/") &&
+    (resolved.startsWith("src/orm/") ||
+      resolved.startsWith("src/platforms/") ||
+      resolved.startsWith("src/http/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "Database driver connectors cannot depend on ORM layers, platform layers, or HTTP adapters.",
+    );
+  }
+
+  if (
+    file.startsWith("src/platforms/") &&
+    (resolved.startsWith("src/orm/") || resolved.startsWith("src/http/"))
+  ) {
+    report(
+      node,
+      "layer-boundary",
+      "Platform integrations (such as Cloudflare/Hyperdrive) must stay ORM-agnostic and HTTP-router-agnostic.",
+    );
+  }
+
+  if (
+    file.startsWith("src/orm/") &&
     (resolved.startsWith("src/platforms/") || resolved.startsWith("src/http/"))
   ) {
     report(
       node,
       "layer-boundary",
-      "Database dialect connectors cannot depend on platform layers (such as Cloudflare/Hyperdrive) or HTTP adapters.",
+      "ORM layers cannot depend on platform layers or HTTP adapters.",
     );
   }
 
   if (
     file.startsWith("src/http/") &&
-    (resolved.startsWith("src/connectors/") || resolved.startsWith("src/platforms/"))
+    (resolved.startsWith("src/connectors/") ||
+      resolved.startsWith("src/orm/") ||
+      resolved.startsWith("src/platforms/"))
   ) {
     report(
       node,
       "layer-boundary",
-      "HTTP framework adapters must stay dialect-agnostic and platform-agnostic.",
+      "HTTP framework adapters must stay ORM-agnostic, dialect-agnostic, and platform-agnostic.",
     );
   }
 }
@@ -153,11 +192,19 @@ function inspectSource(file, text) {
   const report = (node, rule, message) =>
     findings.push(location(file, source, node, rule, message));
 
-  if (isPostgresConnector(file) && /hyperdrive/iu.test(text)) {
+  if (isPgConnector(file) && /hyperdrive/iu.test(text)) {
     report(
       source,
       "platform-leak",
-      "Keep Hyperdrive and Cloudflare specifics in src/platforms/cloudflare/, out of pure database connectors.",
+      "Keep Hyperdrive and Cloudflare specifics in src/platforms/cloudflare/, out of src/connectors/pg/.",
+    );
+  }
+
+  if (isPgConnector(file) && /drizzle/iu.test(text)) {
+    report(
+      source,
+      "orm-leak",
+      "Keep Drizzle specifics in src/orm/drizzle/, out of the ORM-agnostic src/connectors/pg/ engine.",
     );
   }
 

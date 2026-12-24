@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyPgStatement,
   offsetPgParameters,
+  pgSql,
   stripTrailingSemicolon,
-} from "../../src/connectors/postgres/index.ts";
+} from "../../src/connectors/pg/index.ts";
 
 describe("offsetPgParameters", () => {
   it("shifts positional parameters while ignoring quoted literals and comments", () => {
@@ -31,5 +33,22 @@ describe("offsetPgParameters", () => {
   it("returns original SQL untouched when offset is zero", () => {
     const sqlText = `SELECT * FROM "users" WHERE "id" = $1`;
     expect(offsetPgParameters(sqlText, 0)).toBe(sqlText);
+  });
+
+  it("classifies transaction control, read-only CTEs, modifying CTEs, and builds nested pgSql fragments", () => {
+    expect(classifyPgStatement("/* comment */ BEGIN")).toBe("transaction-control");
+    expect(
+      classifyPgStatement("WITH cte AS (SELECT 'INSERT INTO x') SELECT * FROM cte"),
+    ).toBe("read");
+    expect(
+      classifyPgStatement("WITH upd AS (UPDATE items SET qty = 1) SELECT * FROM upd"),
+    ).toBe("write");
+
+    const inner = pgSql`org_id = ${"org-1"}`;
+    const outer = pgSql`SELECT * FROM deals WHERE amount > ${100} AND ${inner} ${pgSql.raw("LIMIT 5")}`;
+    expect(outer).toEqual({
+      sql: "SELECT * FROM deals WHERE amount > $1 AND org_id = $2 LIMIT 5",
+      params: [100, "org-1"],
+    });
   });
 });

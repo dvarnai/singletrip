@@ -11,7 +11,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
-import { primaryUuidV7 } from "../../src/connectors/postgres/index.ts";
+import { primaryUuidV7 } from "../../src/orm/drizzle/index.ts";
 
 export interface OrgMetadata {
   readonly tier: "starter" | "enterprise";

@@ -1,0 +1,179 @@
+import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
+import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
+import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
+import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
+import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
+
+const JSON_ARRAY_CHUNK_SIZE = 50;
+
+const SAFE_JSON_VALUE_EXPR =
+  "CASE WHEN json_typeof(e.value) = 'number' AND length(e.value::text) > 15 " +
+  "THEN to_json(e.value #>> '{}') ELSE e.value END";
+
+function buildPositionalRowArrayExpr(
+  rowAlias: string,
+  castModes: readonly ("json" | "text")[],
+): string {
+  const expressions = castModes.map((mode, index) => {
+    const colRef = `"${rowAlias}"."c${String(index)}"`;
+    return mode === "text" ? `${colRef}::text` : colRef;
+  });
+
+  if (expressions.length <= JSON_ARRAY_CHUNK_SIZE) {
+    return `json_build_array(${expressions.join(", ")})`;
+  }
+
+  const chunks: string[] = [];
+  for (let start = 0; start < expressions.length; start += JSON_ARRAY_CHUNK_SIZE) {
+    const slice = expressions.slice(start, start + JSON_ARRAY_CHUNK_SIZE);
+    chunks.push(`to_jsonb(json_build_array(${slice.join(", ")}))`);
+  }
+  return `(${chunks.join(" || ")})::json`;
+}
+
+function buildColumnAliasList(count: number): string {
+  const aliases: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    aliases.push(`"c${String(index)}"`);
+  }
+  return aliases.join(", ");
+}
+
+function buildReadSubqueryProjection(
+  shiftedSql: string,
+  index: number,
+  resultMode: "array" | "object" | undefined,
+  castModes?: readonly ("json" | "text")[],
+): string {
+  const alias = `_st_q${String(index)}`;
+  if (castModes && castModes.length > 0) {
+    const colList = buildColumnAliasList(castModes.length);
+    const rowArray = buildPositionalRowArrayExpr(alias, castModes);
+    return `COALESCE(to_json(ARRAY(SELECT ${rowArray} FROM (${shiftedSql}) AS "${alias}" (${colList}))), '[]'::json)`;
+  }
+
+  if (resultMode === "array") {
+    return (
+      `COALESCE(to_json(ARRAY(` +
+      `SELECT COALESCE((SELECT json_agg(${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${alias}")) AS e), '[]'::json) ` +
+      `FROM (${shiftedSql}) AS "${alias}"` +
+      `)), '[]'::json)`
+    );
+  }
+
+  return (
+    `COALESCE(to_json(ARRAY(` +
+    `SELECT COALESCE((SELECT json_object_agg(e.key, ${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${alias}")) AS e), '{}'::json) ` +
+    `FROM (${shiftedSql}) AS "${alias}"` +
+    `)), '[]'::json)`
+  );
+}
+
+export function compilePgReadEnvelope(
+  items: readonly ReadBatchItem[],
+): CompiledQueryPayload {
+  const params: unknown[] = [];
+  const projections = items.map((item, index) => {
+    const cleanSql = stripTrailingSemicolon(item.payload.sql);
+    const shiftedSql = offsetPgParameters(cleanSql, params.length);
+    params.push(...item.payload.params);
+    const projection = buildReadSubqueryProjection(
+      shiftedSql,
+      index,
+      item.resultMode,
+      item.columnCastModes,
+    );
+    return `${projection} AS "r${String(index)}"`;
+  });
+
+  return {
+    sql: `SELECT ${projections.join(", ")}`,
+    params,
+  };
+}
+
+function buildStepOutputProjection(
+  cteName: string,
+  index: number,
+  step: MutationStepSpec,
+): string {
+  if (!step.hasReturning) {
+    return `'[]'::json AS "s${String(index)}"`;
+  }
+  const rowAlias = `_st_r${String(index)}`;
+  if (step.columnCastModes.length > 0) {
+    const colList = buildColumnAliasList(step.columnCastModes.length);
+    const rowArray = buildPositionalRowArrayExpr(rowAlias, step.columnCastModes);
+    return `COALESCE(to_json(ARRAY(SELECT ${rowArray} FROM "${cteName}" AS "${rowAlias}" (${colList}))), '[]'::json) AS "s${String(index)}"`;
+  }
+
+  if (step.resultMode === "array") {
+    return (
+      `COALESCE(to_json(ARRAY(` +
+      `SELECT COALESCE((SELECT json_agg(${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${rowAlias}")) AS e), '[]'::json) ` +
+      `FROM "${cteName}" AS "${rowAlias}"` +
+      `)), '[]'::json) AS "s${String(index)}"`
+    );
+  }
+
+  return (
+    `COALESCE(to_json(ARRAY(` +
+    `SELECT COALESCE((SELECT json_object_agg(e.key, ${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${rowAlias}")) AS e), '{}'::json) ` +
+    `FROM "${cteName}" AS "${rowAlias}"` +
+    `)), '[]'::json) AS "s${String(index)}"`
+  );
+}
+
+export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayload {
+  const params: unknown[] = [];
+  const ctes: string[] = [];
+  const hasGuards = plan.guards.length > 0;
+
+  if (hasGuards) {
+    for (const [index, guard] of plan.guards.entries()) {
+      const cleanGuard = stripTrailingSemicolon(guard.query.sql);
+      const shiftedGuard = offsetPgParameters(cleanGuard, params.length);
+      params.push(...guard.query.params);
+      const cteName = `_st_g${String(index)}`;
+      if (index === 0) {
+        ctes.push(`"${cteName}" AS (SELECT EXISTS(${shiftedGuard}) AS "ok")`);
+      } else {
+        const prevCte = `_st_g${String(index - 1)}`;
+        ctes.push(
+          `"${cteName}" AS (SELECT CASE WHEN "${prevCte}"."ok" THEN EXISTS(${shiftedGuard}) ELSE false END AS "ok" FROM "${prevCte}")`,
+        );
+      }
+    }
+    const lastGuardCte = `_st_g${String(plan.guards.length - 1)}`;
+    ctes.push(
+      `"_st_guard_summary" AS (SELECT (SELECT "ok" FROM "${lastGuardCte}") AS "all_passed")`,
+    );
+  }
+
+  const guardPredicate = '(SELECT "all_passed" FROM "_st_guard_summary")';
+  const stepProjections: string[] = [];
+
+  for (const [index, step] of plan.steps.entries()) {
+    const cteName = `_st_s${String(index)}`;
+    const sourcePayload = hasGuards
+      ? step.buildGuardedQuery(guardPredicate)
+      : step.unguardedQuery;
+    const cleanStep = stripTrailingSemicolon(sourcePayload.sql);
+    const shiftedStep = offsetPgParameters(cleanStep, params.length);
+    params.push(...sourcePayload.params);
+    ctes.push(`"${cteName}" AS (${shiftedStep})`);
+    stepProjections.push(buildStepOutputProjection(cteName, index, step));
+  }
+
+  const okExpr = hasGuards ? guardPredicate : "true";
+  const guardsArrayExpr = hasGuards
+    ? `json_build_array(${plan.guards.map((_, index) => `(SELECT "ok" FROM "_st_g${String(index)}")`).join(", ")})`
+    : "'[]'::json";
+
+  return {
+    sql:
+      `WITH ${ctes.join(", ")} ` +
+      `SELECT ${okExpr} AS "ok", ${guardsArrayExpr} AS "guards", ${stepProjections.join(", ")}`,
+    params,
+  };
+}

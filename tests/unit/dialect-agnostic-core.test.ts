@@ -59,7 +59,10 @@ describe("Dialect-agnostic SingleTripCoordinator & SingleTripSession", () => {
             label,
             payload: { sql: `SELECT '${label}'`, params: [] },
             decodeRows: (rows) => {
-              const cell = rows[0]?.[0];
+              const firstRow = rows[0];
+              const cell = Array.isArray(firstRow)
+                ? (firstRow as readonly unknown[])[0]
+                : undefined;
               return typeof cell === "string" ? cell : "";
             },
           }),
@@ -100,7 +103,12 @@ describe("Dialect-agnostic SingleTripCoordinator & SingleTripSession", () => {
           coordinator.enqueueRead({
             label,
             payload: { sql: "SELECT 1", params: [] },
-            decodeRows: (rows) => rows[0]?.[0],
+            decodeRows: (rows) => {
+              const firstRow = rows[0];
+              return Array.isArray(firstRow)
+                ? (firstRow as readonly unknown[])[0]
+                : undefined;
+            },
           }),
       },
       step: {},

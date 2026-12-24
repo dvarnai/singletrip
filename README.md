@@ -1,193 +1,138 @@
 # singletrip
 
-An opinionated, cleanly layered **1-RTT database framework** built on top of **Drizzle ORM**—usable anywhere PostgreSQL runs (Node.js, Docker, VPS, serverless) with **first-party Cloudflare Workers + Hyperdrive support** (`singletrip/cloudflare`).
+An opinionated, **ORM-agnostic 1-RTT database framework** built directly on **`node-postgres` (`pg`)**, with **first-party Drizzle ORM** (`singletrip/drizzle`), **Cloudflare Workers + Hyperdrive** (`singletrip/cloudflare`), and **Hono / `itty-router` / Express** support.
 
-Serverless edge apps rarely suffer from slow SQL execution—they suffer from **sequential round-trip waterfalls**: auth middleware (`RTT 1`) -> tenancy check (`RTT 2`) -> sequential queries (`RTT 3..4`) -> interactive transaction `BEGIN` / writes / `COMMIT` (`RTT 5..8`). `singletrip` gives every request a **hard budget of 1 database round trip** while keeping Drizzle's exact query builders, types, and schema ecosystem.
+Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`SingleTripPgClient`)**, **any** SQL builder or ORM that speaks `node-postgres` (raw `pg`, Kysely, Knex, Drizzle) automatically fuses concurrent reads into **1 round trip** and enforces the `maxRoundTrips: 1` budget—while `singletrip/drizzle` adds zero-`.toSQL()` first-party Drizzle ergonomics on top of official `drizzle-orm/node-postgres`.
 
 ---
 
 ## Documentation
 
-- [Architecture & Read Fusion](./docs/architecture.md) — Two-phase microtask quiescence barrier, DataLoader key coalescing, JSON read envelopes, and dialect-agnostic connector boundaries.
-- [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and PostgreSQL `One-Time Filter` write gating.
-- [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard`, eager `verifyContextGuards` before external I/O, `readWithGuards`, and guard-to-HTTP-status mapping.
+- [Architecture & Read Fusion](./docs/architecture.md) — 5-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
+- [Eliminating `READ -> CHECK -> READ / WRITE` Waterfalls](./docs/eliminating-waterfalls.md) — Backwards compatibility for legacy multi-RTT flows and 5 patterns for refactoring sequential JS checks into 1-RTT SQL guards and fused reads.
+- [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
+- [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard` (accepting raw SQL, Drizzle, or Kysely queries), and eager `verifyContextGuards`.
 - [HTTP Framework Adapters (Hono, itty-router, Express)](./docs/http-frameworks.md) — First-class request lifecycle, lazy/eager auth middlewares, `GuardRejectedError` status mapping, and `Server-Timing` RTT headers.
-- [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Why client-generated monotonic UUIDv7s (`generateUuidV7` & `primaryUuidV7`) eliminate parent-child waterfalls and B-Tree fragmentation.
-- [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `withHyperdriveSession` per-invocation pooling (`max: 1`), and controlled budget escapes.
-- [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, architectural boundaries, and documentation sync requirements.
+- [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Monotonic client-side UUIDv7 generation (`generateUuidV7` & `primaryUuidV7`).
+- [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
+- [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, 5-layer boundaries, and automated documentation sync rules.
 
 ---
 
-## Quickstart
+## Usage Styles
 
-### 1. Define Schemas with Client-Side UUIDv7 Primary Keys
+### Style A: Any ORM or Raw `pg` (`singletrip/pg` — Zero Drizzle Required)
 
-Use `primaryUuidV7()` from `singletrip/postgres` so IDs are generated monotonically on the Worker without waiting on database `RETURNING` round trips:
-
-```ts
-import { integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import { primaryUuidV7 } from "singletrip/postgres";
-
-export const organizations = pgTable("organizations", {
-  id: primaryUuidV7(),
-  name: text("name").notNull(),
-  credits: integer("credits").notNull().default(0),
-});
-
-export const deals = pgTable("deals", {
-  id: primaryUuidV7(),
-  orgId: uuid("org_id")
-    .notNull()
-    .references(() => organizations.id),
-  ownerId: uuid("owner_id").notNull(),
-  title: text("title").notNull(),
-  amountCents: integer("amount_cents").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
-```
-
-### 2. Layer Purpose-Built Coalescing Repositories on Top of Drizzle
-
-`session.db` is a real Drizzle `PgDatabase`—you can run `session.db.select(...)`, joins, aggregates, and `session.db.query.<table>.findFirst({ with: ... })` directly, and build domain repositories extending `DrizzleTableRepository`:
+Hand `pgSession.db` (`SingleTripPgClient`) or `pgSession.db.asPgPool()` to Kysely, Knex, or raw `pg` queries. Concurrent queries fuse automatically in **1 wire RTT**, and Kysely/raw queries work directly as guards without calling `.compile()`:
 
 ```ts
-import { desc, eq } from "drizzle-orm";
-import { DrizzleTableRepository, generateUuidV7 } from "singletrip";
-import type { InferDatabaseSession } from "singletrip";
+import { Kysely, PostgresDialect } from "kysely";
+import { adaptNodePgPool, createPgSession, pgSql } from "singletrip/pg";
 
-type AppSession = InferDatabaseSession<typeof createAppSession>;
+const pgSession = createPgSession({ client: adaptNodePgPool(pool) });
 
-export class DealRepository extends DrizzleTableRepository<
-  typeof deals,
-  typeof deals.id,
-  AppSession["db"],
-  AppSession["step"]
-> {
-  public constructor(session: AppSession) {
-    super({
-      session,
-      name: "deals",
-      table: deals,
-      idColumn: deals.id,
-      extractId: (row) => row.id,
-    });
-  }
+const kysely = new Kysely<Database>({
+  dialect: new PostgresDialect({ pool: pgSession.db.asPgPool() }),
+});
 
-  public listByOrg(orgId: string) {
-    return this.db
-      .select()
-      .from(deals)
-      .where(eq(deals.orgId, orgId))
-      .orderBy(desc(deals.amountCents));
-  }
+// Pass a Kysely builder or pgSql fragment directly as a guard (no .compile() needed)
+pgSession.addContextGuard(
+  "auth:active",
+  kysely.selectFrom("members").select("id").where("id", "=", actorId),
+);
 
-  public createStep(input: {
-    orgId: string;
-    ownerId: string;
-    title: string;
-    amountCents: number;
-  }) {
-    const id = generateUuidV7();
-    return this.step
-      .insert(deals)
-      .values({ id, ...input })
-      .returning();
-  }
-}
+// Kysely + raw pg queries in the same tick fuse into 1 SQL round trip!
+const outcome = await pgSession.readWithGuards({}, () =>
+  Promise.all([
+    kysely.selectFrom("organizations").selectAll().where("id", "=", orgId).execute(),
+    pgSession.db.query<{ total: number }>(
+      "SELECT count(*)::int AS total FROM deals WHERE org_id = $1",
+      [orgId],
+    ),
+  ]),
+);
 ```
 
-### 3. Execute Auth + Reads or Multi-Table Mutations in 1 Round Trip
+### Style B: First-Party Drizzle ORM + Cloudflare Hyperdrive (`singletrip/drizzle` + `singletrip/cloudflare`)
 
-Use `singletrip/postgres` (`createPostgresSession` / `adaptNodePgPool` / `withPostgresPoolSession`) on Node.js / containers, or `singletrip/cloudflare` (`withHyperdriveSession` / `openHyperdriveSession`) on Cloudflare Workers + Hyperdrive:
+`withDrizzle(...)` wraps any `PgSingleTripSession` (or `openHyperdriveSession(...)`) with **official `drizzle-orm/node-postgres`** (`session.db`), typed CTE mutation builders (`session.step`), `DrizzleTableRepository`, and `primaryUuidV7()`—with **zero `.toSQL()` calls**:
 
 ```ts
 import { and, eq, gt, sql } from "drizzle-orm";
-import { withHyperdriveSession } from "singletrip/cloudflare";
+import { openHyperdriveSession } from "singletrip/cloudflare";
+import { DrizzleTableRepository, primaryUuidV7, withDrizzle } from "singletrip/drizzle";
+import { createHonoSingleTrip } from "singletrip/hono";
 
-export default {
-  async fetch(request: Request, env: { DATABASE: Hyperdrive }): Promise<Response> {
-    return withHyperdriveSession({
-      binding: env.DATABASE,
-      schema,
-      action: async (session) => {
-        // 0 RTTs in middleware: lazy guard inlined into the next read or mutation
-        session.addContextGuard(
-          "auth:session_active",
-          session.db
-            .select({ id: authSessions.id })
-            .from(authSessions)
-            .where(eq(authSessions.id, claims.sid)),
-        );
+const st = createHonoSingleTrip({
+  createSession: (c: Context<Env>) =>
+    withDrizzle(openHyperdriveSession({ binding: c.env.DATABASE }), { schema }),
+});
 
-        const dealRepo = new DealRepository(session);
+app.use("*", st.middleware);
 
-        // 1 RTT atomic CTE: short-circuits on failed auth/quota guards, writes 0 rows if denied
-        const outcome = await session.mutate({
-          guards: {
-            "domain:has_credits": session.db
-              .select({ id: organizations.id })
-              .from(organizations)
-              .where(
-                and(eq(organizations.id, claims.orgId), gt(organizations.credits, 0)),
-              ),
-          },
-          steps: {
-            createdDeal: dealRepo.createStep({
-              orgId: claims.orgId,
-              ownerId: claims.userId,
-              title: "Global Enterprise Plan",
-              amountCents: 250_000,
-            }),
-            debitOrg: session.step
-              .update(organizations)
-              .set({ credits: sql`${organizations.credits} - 1` })
-              .where(eq(organizations.id, claims.orgId))
-              .returning({ credits: organizations.credits }),
-          },
-        });
+app.post("/api/deals", async (c) => {
+  const session = st.getSession(c);
 
-        if (!outcome.ok) {
-          const status = outcome.failedGuards.includes("auth:session_active") ? 401 : 409;
-          return Response.json({ failedGuards: outcome.failedGuards }, { status });
-        }
-
-        return Response.json(outcome.results.createdDeal[0], { status: 201 });
+  // 1-RTT atomic Guarded CTE: evaluates auth + quota guards, inserts deal, debits credit
+  const results = session.unwrap(
+    await session.mutate({
+      guards: {
+        "domain:has_credits": session.db
+          .select({ id: organizations.id })
+          .from(organizations)
+          .where(and(eq(organizations.id, orgId), gt(organizations.credits, 0))),
       },
-    });
-  },
-};
+      steps: {
+        deal: session.step
+          .insert(deals)
+          .values({ orgId, ownerId: actorId, title: "Enterprise", amountCents: 250_000 })
+          .returning(),
+        debit: session.step
+          .update(organizations)
+          .set({ credits: sql`${organizations.credits} - 1` })
+          .where(eq(organizations.id, orgId))
+          .returning({ credits: organizations.credits }),
+      },
+    }),
+  );
+
+  return c.json(results.deal[0], 201);
+});
 ```
 
 ---
 
 ## Public Exports Summary
 
-### `singletrip` (Dialect-Agnostic Core & Repositories)
+### `singletrip` (ORM-Agnostic & DB-Agnostic Core)
 
-- `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`) — Request-scoped façade exposing `db`, `step`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, and `metrics`.
-- `SingleTripCoordinator` & `KeyCoalescer` — Core microtask quiescence scheduler, DataLoader key deduplicator, and RTT budget tracker.
-- `DrizzleTableRepository` — Base repository class providing coalesced `findById`, `findByIds`, and custom `coalesceBy` loaders.
-- `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator using WebCrypto (`crypto.getRandomValues`).
-- `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError` — Ergonomic guard outcome unwrapping and `401` / `403` / `409` HTTP status resolution.
-- `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError` — Typed runtime guardrail errors.
+- `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
+- `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
+- `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
+- `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`.
 
-### `singletrip/hono`, `singletrip/itty`, `singletrip/express` (HTTP Router Adapters)
+### `singletrip/pg` (ORM-Agnostic `node-postgres` Engine)
+
+- `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool` — Pure `pg` session & pool constructors.
+- `SingleTripPgClient` — Drop-in `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads from any ORM and blocks `BEGIN` transactions.
+- `pgSql` & `PgRawStepFactory` — Parameterized SQL template tag and raw CTE mutation step factory.
+- `PostgresConnector`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
+
+### `singletrip/drizzle` (First-Party Drizzle ORM Layer)
+
+- `withDrizzle`, `createDrizzlePgSession`, `openDrizzlePgPoolSession`, `withDrizzlePgPoolSession` — Official `drizzle-orm/node-postgres` session wrappers.
+- `DrizzleTableRepository` & `primaryUuidV7` — Typed Drizzle coalescing repository and UUIDv7 primary-key column helper.
+- `PgMutationStepFactory`, `PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder` — Typed Drizzle CTE mutation builders.
+
+### `singletrip/cloudflare` (First-Party Cloudflare Workers & Hyperdrive Layer)
+
+- `openHyperdriveSession` & `withHyperdriveSession` — ORM-agnostic Cloudflare Hyperdrive per-invocation session helpers (`poolMax: 1`).
+
+### `singletrip/hono`, `singletrip/itty`, `singletrip/express` (HTTP Router Toolkits)
 
 - `singletrip/hono`: `createHonoSingleTrip`, `singleTripHonoErrorHandler`.
 - `singletrip/itty`: `createIttySingleTrip`, `singleTripIttyErrorHandler`.
 - `singletrip/express`: `createExpressSingleTrip`, `singleTripExpressErrorHandler`.
-
-### `singletrip/postgres` (Pure PostgreSQL Connector — Any Runtime)
-
-- `createPostgresSession`, `adaptNodePgPool`, `openPostgresPoolSession`, `withPostgresPoolSession` — Pure `pg` session constructors and pool helpers (no Cloudflare/Hyperdrive coupling).
-- `primaryUuidV7` — Drizzle `pg-core` UUID primary key column helper pre-wired with `$defaultFn(() => generateUuidV7())`.
-- `PostgresConnector` — `DatabaseConnector` implementation executing single-query reads, fused JSON read envelopes, and guarded CTE mutation plans.
-- `PgMutationStepFactory`, `PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder` — Typed step builders compiled into `session.mutate()`.
-- `compilePgReadEnvelope`, `compilePgMutationPlan`, `offsetPgParameters`, `stripTrailingSemicolon` — Low-level SQL envelope and parameter re-indexing utilities.
-
-### `singletrip/cloudflare` (First-Party Cloudflare Workers & Hyperdrive Layer)
-
-- `withHyperdriveSession` & `openHyperdriveSession` — Per-invocation Cloudflare Hyperdrive lifecycle helpers (`poolMax: 1` default, automatic request teardown).
 
 ---
 
@@ -197,7 +142,7 @@ export default {
 npm run check:strict       # TypeScript strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes
 npm run lint               # ESLint strictTypeChecked + stylisticTypeChecked (--max-warnings=0)
 npm run format:check       # Prettier verification
-npm run test:architecture  # Architecture boundaries + documentation sync gate
-npm run test               # Unit tests + disposable Docker PostgreSQL 16 integration tests
+npm run test:architecture  # 5-layer ORM-agnostic DAG + documentation sync gate
+npm run test               # Unit tests + Docker PostgreSQL 16 (raw pg + Kysely + Drizzle + routers)
 npm run quality            # Full gate suite
 ```

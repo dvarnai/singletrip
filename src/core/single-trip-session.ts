@@ -1,6 +1,6 @@
 import { unwrapGuardedOutcome } from "./guard-outcomes.ts";
+import type { CoalescingSessionLike } from "./interfaces/coalescing-session-like.ts";
 import type { GuardCapableSession } from "./interfaces/guard-capable-session.ts";
-import type { GuardQueryDescriptor } from "./interfaces/guard-query-descriptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
@@ -8,19 +8,19 @@ import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
 import type { InferredStepResults } from "./types/inferred-step-results.ts";
 import type { MutationOutcome } from "./types/mutation-outcome.ts";
 import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
+import type { QuerySource } from "./types/query-source.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
-export class SingleTripSession<
-  TDrizzleDb = unknown,
-  TMutationBuilder = unknown,
-> implements GuardCapableSession {
-  public readonly db: TDrizzleDb;
+export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
+  implements GuardCapableSession, CoalescingSessionLike
+{
+  public readonly db: TDbClient;
   public readonly step: TMutationBuilder;
-  private readonly coordinator: SingleTripCoordinator;
+  public readonly coordinator: SingleTripCoordinator;
 
   public constructor(options: {
-    readonly db: TDrizzleDb;
+    readonly db: TDbClient;
     readonly step: TMutationBuilder;
     readonly coordinator: SingleTripCoordinator;
   }) {
@@ -29,7 +29,7 @@ export class SingleTripSession<
     this.coordinator = options.coordinator;
   }
 
-  public addContextGuard(name: string, guard: GuardQueryDescriptor): void {
+  public addContextGuard(name: string, guard: QuerySource): void {
     this.coordinator.addContextGuard(name, guard);
   }
 
@@ -48,15 +48,15 @@ export class SingleTripSession<
   }
 
   public readWithGuards<TData>(
-    guards: Readonly<Record<string, GuardQueryDescriptor>>,
+    guards: Readonly<Record<string, QuerySource>>,
     executeReads: () => Promise<TData>,
   ): Promise<GuardedReadOutcome<string, TData>> {
     return this.coordinator.readWithGuards(guards, executeReads);
   }
 
   public mutate<
-    TGuards extends Readonly<Record<string, GuardQueryDescriptor>> = Readonly<
-      Record<string, GuardQueryDescriptor>
+    TGuards extends Readonly<Record<string, QuerySource>> = Readonly<
+      Record<string, QuerySource>
     >,
     TSteps extends Readonly<Record<string, MutationStepDescriptor<unknown>>> = Readonly<
       Record<string, MutationStepDescriptor<unknown>>

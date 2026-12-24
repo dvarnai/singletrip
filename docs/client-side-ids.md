@@ -30,11 +30,11 @@ Random `UUIDv4` values scatter inserts uniformly across the entire keyspace, cau
 
 ### Automatic Schema Default (`primaryUuidV7`)
 
-Use `primaryUuidV7()` from `singletrip/postgres` on Drizzle table definitions. When `id` is omitted in `.values(...)`, `PgInsertStepBuilder` automatically runs `$defaultFn` on the Worker before compiling SQL:
+Use `primaryUuidV7()` from `singletrip/drizzle` on Drizzle table definitions. When `id` is omitted in `.values(...)`, `PgInsertStepBuilder` automatically runs `$defaultFn` on the Worker before compiling SQL:
 
 ```ts
 import { pgTable, text } from "drizzle-orm/pg-core";
-import { primaryUuidV7 } from "singletrip/postgres";
+import { primaryUuidV7 } from "singletrip/drizzle";
 
 export const projects = pgTable("projects", {
   id: primaryUuidV7(), // defaults to column name "id"

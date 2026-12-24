@@ -1,0 +1,187 @@
+import { InteractiveTransactionForbiddenError } from "../../core/errors/interactive-transaction-forbidden-error.ts";
+import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
+import type { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
+import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
+import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
+import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
+import { classifyPgStatement, summarizePgLabel } from "./pg-sql-classifier.ts";
+import type { PgQueryConfig } from "./types/pg-query-config.ts";
+import type { PgQueryResult } from "./types/pg-query-result.ts";
+
+function normalizePgCommand(verb: string): PgQueryResult["command"] {
+  switch (verb) {
+    case "INSERT":
+    case "UPDATE":
+    case "DELETE":
+    case "MERGE":
+    case "COMMIT":
+    case "ROLLBACK":
+      return verb;
+    default:
+      return "SELECT";
+  }
+}
+
+function isPgCursorLike(value: unknown): value is PgCursorLike {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as { readonly read?: unknown; readonly close?: unknown };
+  return typeof candidate.read === "function" && typeof candidate.close === "function";
+}
+
+function buildQueryResult<TRow>(
+  rows: readonly unknown[],
+  command: PgQueryResult["command"],
+): PgQueryResult<TRow> {
+  return {
+    rows: [...rows] as TRow[],
+    rowCount: rows.length,
+    command,
+    oid: 0,
+    fields: [],
+  };
+}
+
+export class SingleTripPgClient {
+  private readonly coordinator: SingleTripCoordinator;
+
+  public constructor(coordinator: SingleTripCoordinator) {
+    this.coordinator = coordinator;
+  }
+
+  public query<TRow = Record<string, unknown>>(
+    queryTextOrConfig: string | PgQueryConfig,
+    valuesOrCallback?:
+      readonly unknown[] | ((error: Error | null, result?: PgQueryResult<TRow>) => void),
+    maybeCallback?: (error: Error | null, result?: PgQueryResult<TRow>) => void,
+  ): Promise<PgQueryResult<TRow>> {
+    const callback =
+      typeof valuesOrCallback === "function"
+        ? valuesOrCallback
+        : typeof maybeCallback === "function"
+          ? maybeCallback
+          : undefined;
+
+    const explicitValues = Array.isArray(valuesOrCallback)
+      ? (valuesOrCallback as readonly unknown[])
+      : undefined;
+
+    const config: PgQueryConfig =
+      typeof queryTextOrConfig === "string"
+        ? {
+            text: queryTextOrConfig,
+            ...(explicitValues ? { values: explicitValues } : {}),
+          }
+        : {
+            ...queryTextOrConfig,
+            ...(explicitValues ? { values: explicitValues } : {}),
+          };
+
+    const promise = this.executeConfig<TRow>(config);
+    if (callback) {
+      promise.then(
+        (result) => {
+          callback(null, result);
+        },
+        (error: unknown) => {
+          callback(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    }
+    return promise;
+  }
+
+  public asPgPool(): PgPoolLike {
+    const poolFacade: PgPoolLike = {
+      options: {},
+      totalCount: 1,
+      idleCount: 1,
+      waitingCount: 0,
+      connect: () => Promise.resolve(this.createLeasedPoolClient()),
+      query: <TRow = Record<string, unknown>>(
+        queryTextOrConfig: string | PgQueryConfig,
+        values?: readonly unknown[],
+      ) => this.query<TRow>(queryTextOrConfig, values),
+      end: () => Promise.resolve(),
+      on: () => poolFacade,
+    };
+    return poolFacade;
+  }
+
+  private createLeasedPoolClient(): PgPoolClientLike {
+    const releaseLease = this.coordinator.beginClientLease();
+    const leasedQuery = (<TRow = Record<string, unknown>>(
+      queryOrCursor: string | PgQueryConfig | PgCursorLike<TRow>,
+      values?: readonly unknown[],
+    ): Promise<PgQueryResult<TRow>> | PgCursorLike<TRow> => {
+      releaseLease();
+      if (isPgCursorLike(queryOrCursor)) {
+        throw new UnsupportedCapabilityError("postgresql", "streaming-cursors");
+      }
+      return this.query<TRow>(queryOrCursor, values);
+    }) as PgPoolClientLike["query"];
+
+    return {
+      query: leasedQuery,
+      release: () => {
+        releaseLease();
+      },
+    };
+  }
+
+  private async executeConfig<TRow>(config: PgQueryConfig): Promise<PgQueryResult<TRow>> {
+    const statementKind = classifyPgStatement(config.text);
+    if (statementKind === "transaction-control") {
+      throw new InteractiveTransactionForbiddenError();
+    }
+
+    const params = config.values ?? [];
+    const label = summarizePgLabel(config.text);
+    const resultMode = config.rowMode === "array" ? "array" : "object";
+    const verb = normalizePgCommand(label.split(":")[0]?.toUpperCase() ?? "SELECT");
+
+    if (statementKind === "read") {
+      return this.coordinator.enqueueRead<PgQueryResult<TRow>>({
+        label,
+        payload: { sql: config.text, params },
+        resultMode,
+        ...(config.types ? { driverOptions: { types: config.types } } : {}),
+        decodeRows: (rows) => buildQueryResult<TRow>(rows, verb),
+      });
+    }
+
+    if (this.coordinator.hasUnverifiedContextGuards) {
+      throw new Error(
+        "Direct driver writes cannot execute while unverified context guards exist on the session. " +
+          "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",
+      );
+    }
+
+    const hasReturning = /\breturning\b/iu.test(config.text);
+    const payload = { sql: config.text, params };
+    const outcome = await this.coordinator.mutate({
+      steps: {
+        [label]: {
+          toMutationStepSpec: (name) => ({
+            name,
+            kind: verb === "DELETE" ? "delete" : verb === "UPDATE" ? "update" : "insert",
+            unguardedQuery: payload,
+            buildGuardedQuery: () => payload,
+            resultMode,
+            columnCastModes: [],
+            hasReturning,
+            decodeRows: (rows) => buildQueryResult<TRow>(rows, verb),
+          }),
+        },
+      },
+    });
+
+    if (!outcome.ok) {
+      throw new Error(
+        `Guard failed during direct driver write: ${outcome.failedGuards.join(", ")}`,
+      );
+    }
+    return outcome.results[label] ?? buildQueryResult<TRow>([], verb);
+  }
+}

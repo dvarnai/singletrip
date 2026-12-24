@@ -1,10 +1,10 @@
 import type { GuardedReadOutcome } from "../types/guarded-read-outcome.ts";
+import type { QuerySource } from "../types/query-source.ts";
 import type { SessionMetrics } from "../types/session-metrics.ts";
 import type { VerifyContextGuardsOptions } from "../types/verify-context-guards-options.ts";
-import type { GuardQueryDescriptor } from "./guard-query-descriptor.ts";
 
 export interface GuardCapableSession {
-  addContextGuard(name: string, guard: GuardQueryDescriptor): void;
+  addContextGuard(name: string, guard: QuerySource): void;
   verifyContextGuards<TData = undefined>(
     options?: VerifyContextGuardsOptions<TData>,
   ): Promise<GuardedReadOutcome<string, TData>>;
