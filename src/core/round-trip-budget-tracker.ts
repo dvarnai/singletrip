@@ -7,6 +7,8 @@ export class RoundTripBudgetTracker {
   private maxRoundTrips: number;
   private roundTripsUsed = 0;
   private statementsExecuted = 0;
+  private logicalStatements = 0;
+  private deduplicatedStatements = 0;
   private activeAllowanceReason: string | undefined;
   private pendingFollowUpReason: string | undefined;
   private pendingFollowUpRemaining = 0;
@@ -49,6 +51,7 @@ export class RoundTripBudgetTracker {
     kind: RoundTripRecord["kind"],
     statementCount: number,
     labels: readonly string[],
+    logicalCount?: number,
   ): void {
     if (this.roundTripsUsed >= this.maxRoundTrips) {
       throw new RoundTripBudgetExceededError({
@@ -58,8 +61,13 @@ export class RoundTripBudgetTracker {
         history: [...this.history],
       });
     }
+    const effectiveLogical = logicalCount ?? statementCount;
     this.roundTripsUsed += 1;
     this.statementsExecuted += statementCount;
+    this.logicalStatements += effectiveLogical;
+    if (effectiveLogical > statementCount) {
+      this.deduplicatedStatements += effectiveLogical - statementCount;
+    }
     const effectiveReason = this.activeAllowanceReason ?? this.pendingFollowUpReason;
     if (!this.activeAllowanceReason && this.pendingFollowUpRemaining > 0) {
       this.pendingFollowUpRemaining -= 1;
@@ -85,12 +93,33 @@ export class RoundTripBudgetTracker {
     );
   }
 
+  public recordDeduplicatedLogicalOnly(savedCount: number): void {
+    if (savedCount <= 0) {
+      return;
+    }
+    this.logicalStatements += savedCount;
+    this.deduplicatedStatements += savedCount;
+  }
+
+  public recordAdditionalSavings(savedPhysicalStatements: number): void {
+    if (savedPhysicalStatements <= 0) {
+      return;
+    }
+    this.statementsExecuted = Math.max(
+      1,
+      this.statementsExecuted - savedPhysicalStatements,
+    );
+    this.deduplicatedStatements += savedPhysicalStatements;
+  }
+
   public snapshot(dialect: string, coalescedLookups: number): SessionMetrics {
     return {
       dialect,
       roundTripsUsed: this.roundTripsUsed,
       maxRoundTrips: this.maxRoundTrips,
       statementsExecuted: this.statementsExecuted,
+      logicalStatements: this.logicalStatements,
+      deduplicatedStatements: this.deduplicatedStatements,
       coalescedLookups,
       history: [...this.history],
     };

@@ -1,9 +1,13 @@
-import { isCteColumnToken } from "../../core/symbolic-cte-proxy.ts";
+import {
+  assertNoPoisonedCteParameters,
+  isCteColumnToken,
+} from "../../core/symbolic-cte-proxy.ts";
 import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
 import type { CteColumnToken } from "../../core/types/cte-column-token.ts";
 import type { FuseGuardEntry } from "../../core/types/fuse-guard-entry.ts";
 import type { FuseStepEntry } from "../../core/types/fuse-step-entry.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
+import { propagateCompositeKeyPredicates } from "./pg-composite-fk-pushdown.ts";
 import {
   astOnlyReferencesStep,
   buildTokenColumnExpr,
@@ -47,7 +51,9 @@ function substituteParamSlot(
   columnNameResolver: ((prop: string) => string) | undefined,
   outParams: unknown[],
   referencedStepIds: Set<string>,
+  locationHint: string,
 ): string {
+  assertNoPoisonedCteParameters([rawParam], locationHint);
   const setToken = extractSetToken(rawParam);
   if (setToken) {
     referencedStepIds.add(setToken.stepId);
@@ -97,6 +103,7 @@ function rewriteStepSqlAndParams(
             columnNameResolver,
             outParams,
             referencedStepIds,
+            "compilePgFusePlan",
           ),
         );
         index += paramMatch[0].length;
@@ -203,8 +210,14 @@ function compileWriteStepCte(
 
 export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPayload {
   const outParams: unknown[] = [];
+  const optimizedSteps = propagateCompositeKeyPredicates(
+    plan.steps,
+    plan.schemaMetadata,
+    plan.columnNameResolver,
+    plan.optimizer?.propagateCompositeKeyPredicates ?? true,
+  );
   const stepMap = new Map<string, FuseStepEntry>(
-    plan.steps.map((step) => [step.id, step]),
+    optimizedSteps.map((step) => [step.id, step]),
   );
   const guardMap = new Map<string, FuseGuardEntry>(
     plan.guards.map((guard) => [guard.id, guard]),
@@ -278,7 +291,7 @@ export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPaylo
     ? `json_build_array(${plan.guards.map((guard) => `(SELECT "ok" FROM ${quotePgIdent(guard.id)})`).join(", ")})`
     : "'[]'::json";
 
-  const stepSelects = plan.steps.map((step, index) => {
+  const stepSelects = optimizedSteps.map((step, index) => {
     const baseProj = buildCteJsonProjection(step.id, index, step);
     return step.kind === "read" && step.gateOnGuardId
       ? `CASE WHEN (SELECT "ok" FROM ${quotePgIdent(step.gateOnGuardId)}) THEN ${baseProj} ELSE '[]'::json END AS "s${String(index)}"`

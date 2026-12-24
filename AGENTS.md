@@ -24,14 +24,17 @@ failing quality gates.
 - **Strict 6-layer ORM-agnostic dependency DAG:**
   1. **Core (`src/core/`):** 100% ORM-agnostic, database-agnostic, and
      platform-agnostic (`SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`,
-     `normalizeQuerySource`, `fused`, `executeCompiledFusePlan`, `generateUuidV7`,
-     budgets, guards). Cannot import `pg`, `drizzle-orm`, `typescript`, or any other
-     layer.
+     `SchemaMetadataProvider`, `deduplicatePendingReads`, `normalizeQuerySource`,
+     `fused`, `executeCompiledFusePlan`, `generateUuidV7`, budgets, guards). Cannot
+     import `pg`, `drizzle-orm`, `typescript`, or any other layer.
   2. **Driver Connectors (`src/connectors/pg/`):** Pure `node-postgres` (`pg`) driver
-     proxy (`SingleTripPgClient`), `pgSql`, and SQL envelope/CTE/fuse compilers. Must
-     work with any ORM or SQL builder (raw `pg`, Kysely, Knex, Drizzle) with zero
-     `drizzle-orm` or Cloudflare/Hyperdrive references (`orm-leak`, `orm-boundary`, and
-     `platform-leak` enforce this).
+     proxy (`SingleTripPgClient`), `pgSql`, `introspectPgSchemaMetadata`, and SQL
+     envelope/CTE/fuse compilers and batch optimizer passes. Must work with any ORM or
+     SQL builder (raw `pg`, Kysely, Knex, Drizzle) with zero `drizzle-orm` or
+     Cloudflare/Hyperdrive references (`orm-leak`, `orm-boundary`, and `platform-leak`
+     enforce this). Any schema-aware optimization must consume the generic
+     `TableOptimizerMetadata` / `SchemaMetadataProvider` contract—never ORM-specific
+     types.
   3. **First-Party ORM Layers (`src/orm/drizzle/`):** First-party Drizzle integration
      built on official `drizzle-orm/node-postgres` + `src/connectors/pg/` without
      subclassing private Drizzle `PgSession` internals. Cannot depend on platforms, HTTP

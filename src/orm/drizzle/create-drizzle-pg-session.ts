@@ -16,6 +16,7 @@ import {
   buildDrizzleQueryColumnMap,
   prepareDrizzleSchemaForFuse,
 } from "./drizzle-fuse-metadata.ts";
+import { DrizzleSchemaMetadataProvider } from "./drizzle-schema-metadata-provider.ts";
 import { PgMutationStepFactory } from "./pg-mutation-step-factory.ts";
 import type { DrizzlePgPoolSessionRequest } from "./types/drizzle-pg-pool-session-request.ts";
 import type { DrizzlePgSession } from "./types/drizzle-pg-session.ts";
@@ -98,6 +99,9 @@ function buildDrizzleSessionFromPg<
   )._.session;
 
   const schemaColumnMap = prepareDrizzleSchemaForFuse(options?.schema);
+  if (options?.schema) {
+    pgSession.registerSchema(new DrizzleSchemaMetadataProvider(options.schema));
+  }
   patchDrizzleSessionErrors(internalSession, pgSession.coordinator, schemaColumnMap);
 
   const step = new PgMutationStepFactory(dialect, internalSession);

@@ -1,3 +1,4 @@
+import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import { stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
 import type { TopLevelKeywordToken } from "./types/top-level-keyword-token.ts";
 
@@ -43,8 +44,20 @@ function skipCommentOrDollarBlock(sqlText: string, index: number): number {
     return nl === -1 ? sqlText.length : nl + 1;
   }
   if (ch === "/" && next === "*") {
-    const close = sqlText.indexOf("*/", index + 2);
-    return close === -1 ? sqlText.length : close + 2;
+    let cur = index + 2;
+    let depth = 1;
+    while (cur < sqlText.length && depth > 0) {
+      if (sqlText[cur] === "/" && sqlText[cur + 1] === "*") {
+        depth += 1;
+        cur += 2;
+      } else if (sqlText[cur] === "*" && sqlText[cur + 1] === "/") {
+        depth -= 1;
+        cur += 2;
+      } else {
+        cur += 1;
+      }
+    }
+    return cur;
   }
   if (ch === "$") {
     const tagMatch = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sqlText.slice(index));
@@ -59,7 +72,8 @@ function skipCommentOrDollarBlock(sqlText: string, index: number): number {
 export function skipPgLiteralOrComment(sqlText: string, index: number): number {
   const ch = sqlText[index];
   const next = sqlText[index + 1];
-  if ((ch === "E" || ch === "e") && next === "'") {
+  const prev = index > 0 ? (sqlText[index - 1] ?? "") : "";
+  if ((ch === "E" || ch === "e") && next === "'" && !/[A-Za-z0-9_]/u.test(prev)) {
     return skipEscapedSingleQuote(sqlText, index + 2);
   }
   if (ch === "'") {
@@ -217,28 +231,62 @@ function injectIntoInsertValues(
   const firstTuple = rawRowTuples[0] ?? [];
   const keptIndices: number[] = [];
   for (let colIdx = 0; colIdx < firstTuple.length; colIdx += 1) {
-    const allDefault = rawRowTuples.every((tuple) =>
+    const defaultCount = rawRowTuples.filter((tuple) =>
       /^default$/iu.test((tuple[colIdx] ?? "").trim()),
-    );
-    if (!allDefault) {
-      keptIndices.push(colIdx);
+    ).length;
+    if (defaultCount === rawRowTuples.length) {
+      continue;
     }
+    if (defaultCount > 0) {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "guarded multi-row INSERT mixing DEFAULT and explicit values in the same column",
+      );
+    }
+    keptIndices.push(colIdx);
   }
 
-  const effectiveIndices = keptIndices.length > 0 ? keptIndices : [0];
+  if (keptIndices.length === 0) {
+    const selectAllDefault = rawRowTuples
+      .map(() => `SELECT WHERE ${guardPredicateSql}`)
+      .join(" UNION ALL ");
+    return `${insertTarget} ${selectAllDefault}${tailPart}`;
+  }
+
   const filteredHeader = columnNames
-    ? `${insertTarget} (${effectiveIndices.map((idx) => columnNames[idx] ?? "").join(", ")})`
+    ? `${insertTarget} (${keptIndices.map((idx) => columnNames[idx] ?? "").join(", ")})`
     : headerPart;
 
   const selectBranches = rawRowTuples.map((tuple) => {
-    const exprs = effectiveIndices.map((idx) => {
-      const cell = (tuple[idx] ?? "NULL").trim();
-      return /^default$/iu.test(cell) ? "NULL" : cell;
-    });
+    const exprs = keptIndices.map((idx) => (tuple[idx] ?? "NULL").trim());
     return `SELECT ${exprs.join(", ")} WHERE ${guardPredicateSql}`;
   });
 
   return `${filteredHeader} ${selectBranches.join(" UNION ALL ")}${tailPart}`;
+}
+
+function injectIntoInsertSelect(
+  cleanSql: string,
+  selectToken: TopLevelKeywordToken,
+  tokens: readonly TopLevelKeywordToken[],
+  guardPredicateSql: string,
+): string {
+  const afterSelectToken = tokens.find((tok, idx) => {
+    if (tok.start <= selectToken.start) {
+      return false;
+    }
+    if (tok.word === "RETURNING") {
+      return true;
+    }
+    return tok.word === "ON" && tokens[idx + 1]?.word === "CONFLICT";
+  });
+  const selectEnd = afterSelectToken ? afterSelectToken.start : cleanSql.length;
+  const selectCore = cleanSql.slice(selectToken.start, selectEnd).trim();
+  const tailPart = afterSelectToken ? ` ${cleanSql.slice(afterSelectToken.start)}` : "";
+  return (
+    cleanSql.slice(0, selectToken.start) +
+    `SELECT * FROM (${selectCore}) AS "_st_ins_src" WHERE ${guardPredicateSql}${tailPart}`
+  );
 }
 
 export function injectPgWriteGuardPredicate(
@@ -254,16 +302,23 @@ export function injectPgWriteGuardPredicate(
   }
 
   if (firstVerb === "INSERT") {
-    const valuesToken = tokens.find((tok) => tok.word === "VALUES");
+    const valuesIdx = tokens.findIndex((tok) => tok.word === "VALUES");
+    const valuesToken = valuesIdx >= 0 ? tokens[valuesIdx] : undefined;
     if (valuesToken) {
+      if (valuesIdx > 0 && tokens[valuesIdx - 1]?.word === "DEFAULT") {
+        const defaultTok = tokens[valuesIdx - 1];
+        const prefix = cleanSql
+          .slice(0, defaultTok?.start ?? valuesToken.start)
+          .trimEnd();
+        const afterValues = cleanSql.slice(valuesToken.end).trim();
+        const suffix = afterValues.length > 0 ? ` ${afterValues}` : "";
+        return `${prefix} SELECT WHERE ${guardPredicateSql}${suffix}`;
+      }
       return injectIntoInsertValues(cleanSql, valuesToken, tokens, guardPredicateSql);
     }
     const selectToken = tokens.find((tok) => tok.word === "SELECT");
     if (selectToken) {
-      const subSql = cleanSql.slice(selectToken.start);
-      const subTokens = scanTopLevelKeywords(subSql);
-      const gatedSelect = injectIntoUpdateOrDelete(subSql, subTokens, guardPredicateSql);
-      return `${cleanSql.slice(0, selectToken.start)}${gatedSelect}`;
+      return injectIntoInsertSelect(cleanSql, selectToken, tokens, guardPredicateSql);
     }
   }
 

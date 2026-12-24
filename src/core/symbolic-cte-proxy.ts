@@ -1,13 +1,73 @@
+import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import type { CteColumnToken } from "./types/cte-column-token.ts";
 
 const CTE_STEP_ID_SYMBOL = Symbol.for("singletrip.cte.stepId");
+export const CTE_COERCION_SENTINEL_PREFIX = "\u0000__singletrip_cte_taint__:";
 
 export function isCteColumnToken(value: unknown): value is CteColumnToken {
-  if (typeof value !== "object" || value === null) {
+  if (typeof value !== "object" && typeof value !== "function") {
+    return false;
+  }
+  if (value === null) {
     return false;
   }
   const tag = (value as { readonly __singletripCteToken?: unknown }).__singletripCteToken;
-  return tag === "scalar" || tag === "set";
+  return tag === "scalar" || tag === "set" || tag === "poisoned";
+}
+
+export function isPoisonedCteValue(value: unknown): string | null {
+  if (typeof value === "string" && value.includes(CTE_COERCION_SENTINEL_PREFIX)) {
+    const idx = value.indexOf(CTE_COERCION_SENTINEL_PREFIX);
+    return value.slice(idx + CTE_COERCION_SENTINEL_PREFIX.length);
+  }
+  if (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    (value as { readonly __singletripCteToken?: unknown }).__singletripCteToken ===
+      "poisoned"
+  ) {
+    const token = value as CteColumnToken;
+    return `${token.stepId}.${token.propertyPath.join(".")}`;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const nested = isPoisonedCteValue(item);
+      if (nested !== null) {
+        return nested;
+      }
+    }
+  } else if (typeof value === "object" && value !== null && !isCteColumnToken(value)) {
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      for (const val of Object.values(value as Record<string, unknown>)) {
+        const nested = isPoisonedCteValue(val);
+        if (nested !== null) {
+          return nested;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function unwrapWrappedFuseError(error: unknown): never {
+  if (error instanceof Error && error.cause instanceof UnfusableBarrierError) {
+    throw error.cause;
+  }
+  throw error;
+}
+
+export function assertNoPoisonedCteParameters(
+  params: readonly unknown[],
+  locationHint: string,
+): void {
+  const poisonedSource = isPoisonedCteValue(params);
+  if (poisonedSource !== null) {
+    throw new UnfusableBarrierError(
+      locationHint,
+      `Downstream SQL parameter depends on a JavaScript transformation or coercion of symbolic CTE reference "${poisonedSource}". Move the transformation into SQL or opt into @fused({ maxStages: 2 }).`,
+    );
+  }
 }
 
 export function extractCteStepId(value: unknown): string | null {
@@ -24,10 +84,36 @@ export function extractCteStepId(value: unknown): string | null {
   return typeof stepId === "string" ? stepId : null;
 }
 
+const KNOWN_JS_VALUE_METHODS = new Set([
+  "toLowerCase",
+  "toUpperCase",
+  "toLocaleLowerCase",
+  "toLocaleUpperCase",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "substring",
+  "slice",
+  "split",
+  "replace",
+  "replaceAll",
+  "padStart",
+  "padEnd",
+  "startsWith",
+  "endsWith",
+  "charAt",
+  "charCodeAt",
+  "normalize",
+  "repeat",
+  "toFixed",
+  "toExponential",
+  "toPrecision",
+]);
+
 export function createCteColumnToken(
   stepId: string,
   propertyPath: readonly string[],
-  cardinality: "scalar" | "set" = "scalar",
+  cardinality: "scalar" | "set" | "poisoned" = "scalar",
 ): CteColumnToken {
   const base: CteColumnToken = {
     __singletripCteToken: cardinality,
@@ -41,7 +127,12 @@ export function createCteColumnToken(
 
   return new Proxy(base, {
     get(target, prop): unknown {
-      if (prop === "then") {
+      if (
+        prop === "then" ||
+        prop === "getSQL" ||
+        prop === "toOperationNode" ||
+        prop === "toPostgres"
+      ) {
         return undefined;
       }
       if (prop === CTE_STEP_ID_SYMBOL) {
@@ -60,12 +151,17 @@ export function createCteColumnToken(
         return target.toJSON;
       }
       if (prop === Symbol.toPrimitive) {
-        return () => `$cte:${stepId}.${propertyPath.join(".")}`;
+        return () => `${CTE_COERCION_SENTINEL_PREFIX}${stepId}.${propertyPath.join(".")}`;
       }
       if (typeof prop === "symbol") {
         return Reflect.get(target, prop);
       }
-      return createCteColumnToken(stepId, [...propertyPath, prop], cardinality);
+      if (KNOWN_JS_VALUE_METHODS.has(prop)) {
+        return () =>
+          createCteColumnToken(stepId, [...propertyPath, `${prop}()`], "poisoned");
+      }
+      const nextCard = cardinality === "poisoned" ? "poisoned" : cardinality;
+      return createCteColumnToken(stepId, [...propertyPath, prop], nextCard);
     },
   });
 }
@@ -84,7 +180,7 @@ export function createCteRowRef(stepId: string): unknown {
         return () => ({ $cteRow: stepId });
       }
       if (prop === Symbol.toPrimitive) {
-        return () => `$cteRow:${stepId}`;
+        return () => `${CTE_COERCION_SENTINEL_PREFIX}${stepId}`;
       }
       if (typeof prop === "symbol") {
         return undefined;
@@ -93,6 +189,23 @@ export function createCteRowRef(stepId: string): unknown {
     },
   });
 }
+
+const POISONED_ARRAY_METHODS = new Set([
+  "filter",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "reduce",
+  "reduceRight",
+  "flatMap",
+  "slice",
+  "sort",
+  "toSorted",
+  "reverse",
+  "toReversed",
+  "join",
+]);
 
 export function createCteSymbolicResult(stepId: string): unknown {
   const rowRef = createCteRowRef(stepId);
@@ -112,10 +225,19 @@ export function createCteSymbolicResult(stepId: string): unknown {
         ): readonly unknown[] => {
           const mapped = mapper(rowRef, 0);
           if (isCteColumnToken(mapped)) {
-            return [createCteColumnToken(mapped.stepId, mapped.propertyPath, "set")];
+            const nextCard =
+              mapped.__singletripCteToken === "poisoned" ? "poisoned" : "set";
+            return [createCteColumnToken(mapped.stepId, mapped.propertyPath, nextCard)];
+          }
+          const tainted = isPoisonedCteValue(mapped);
+          if (tainted !== null) {
+            return [createCteColumnToken(stepId, [tainted], "poisoned")];
           }
           return [mapped];
         };
+      }
+      if (typeof prop === "string" && POISONED_ARRAY_METHODS.has(prop)) {
+        return () => createCteColumnToken(stepId, [`${prop}()`], "poisoned");
       }
       if (typeof prop === "symbol" || prop in Array.prototype || /^\d+$/u.test(prop)) {
         return Reflect.get(target, prop);

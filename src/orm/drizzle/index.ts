@@ -4,6 +4,7 @@ export {
   withDrizzle,
   withDrizzlePgPoolSession,
 } from "./create-drizzle-pg-session.ts";
+export { DrizzleSchemaMetadataProvider } from "./drizzle-schema-metadata-provider.ts";
 export { DrizzleTableRepository } from "./drizzle-table-repository.ts";
 export type { SelectableDrizzleDatabase } from "./interfaces/selectable-drizzle-database.ts";
 export { PgDeleteStepBuilder } from "./pg-delete-step-builder.ts";

@@ -1,5 +1,6 @@
 import ts from "typescript";
 import {
+  classifyStatementAwaitKind,
   collectStatementBoundDbVars,
   statementUnconditionallyAborts,
 } from "./cfg-stage-partitioner.ts";
@@ -149,6 +150,84 @@ function formatAbortBranchForStage(
   return raw;
 }
 
+function computeLastCaptureIndex(
+  statements: readonly ts.Statement[],
+  sourceFile: ts.SourceFile,
+): number {
+  const dbVars = new Set<string>();
+  let lastIdx = -1;
+  for (const [idx, stmt] of statements.entries()) {
+    const awaitKind = classifyStatementAwaitKind(stmt, sourceFile);
+    if (awaitKind !== "none") {
+      lastIdx = idx;
+      collectStatementBoundDbVars(stmt, sourceFile, dbVars);
+      continue;
+    }
+    if (
+      ts.isIfStatement(stmt) &&
+      !stmt.elseStatement &&
+      statementUnconditionallyAborts(stmt.thenStatement) &&
+      tryLowerGuardExpression(stmt.expression, sourceFile, dbVars, true, "__stGuard") !==
+        null
+    ) {
+      lastIdx = idx;
+    }
+  }
+  return lastIdx;
+}
+
+function emitLoweredReturnStatement(options: {
+  readonly stmt: ts.ReturnStatement;
+  readonly sourceFile: ts.SourceFile;
+  readonly fullCode: string;
+  readonly memoCounterRef: { count: number };
+  readonly wrapEarlyReturnForMultiStage: boolean;
+  readonly dummyReturn: string;
+  readonly earlyTrueLiteral: string;
+}): string {
+  const rawExprText = options.stmt.expression
+    ? rewriteMemoizedCallsInRange(
+        options.stmt.expression,
+        options.sourceFile,
+        options.fullCode,
+        options.memoCounterRef,
+      )
+    : "undefined";
+  const returnAwaitKind = classifyStatementAwaitKind(options.stmt, options.sourceFile);
+  if (returnAwaitKind !== "none") {
+    const needsImplicitAwait =
+      options.stmt.expression !== undefined &&
+      !ts.isAwaitExpression(options.stmt.expression);
+    const awaitedExpr = needsImplicitAwait ? `await (${rawExprText})` : rawExprText;
+    return options.wrapEarlyReturnForMultiStage
+      ? `{ const __stRet = ${awaitedExpr}; if (__st.isCapturing) { return ${options.dummyReturn}; } return { __stEarly: ${options.earlyTrueLiteral}, __stVal: __stRet }; }`
+      : `return ${awaitedExpr};`;
+  }
+  return options.wrapEarlyReturnForMultiStage
+    ? `if (__st.isCapturing) { return ${options.dummyReturn}; } return { __stEarly: ${options.earlyTrueLiteral}, __stVal: ${rawExprText} };`
+    : `if (__st.isCapturing) { try { return ${rawExprText}; } catch { return ${options.dummyReturn}; } } return ${rawExprText};`;
+}
+
+function shouldEmitPostCaptureCutoff(
+  statements: readonly ts.Statement[],
+  lastCaptureIdx: number,
+  wrapEarlyReturnForMultiStage: boolean,
+): boolean {
+  if (lastCaptureIdx < 0) {
+    return false;
+  }
+  const tailAfterCapture = statements.slice(lastCaptureIdx + 1);
+  if (tailAfterCapture.length === 0) {
+    return false;
+  }
+  const singleTailReturn =
+    !wrapEarlyReturnForMultiStage &&
+    tailAfterCapture.length === 1 &&
+    tailAfterCapture[0] !== undefined &&
+    ts.isReturnStatement(tailAfterCapture[0]);
+  return !singleTailReturn;
+}
+
 export function lowerStageStatements(options: {
   readonly statements: readonly ts.Statement[];
   readonly hasWrites: boolean;
@@ -162,9 +241,15 @@ export function lowerStageStatements(options: {
   const memoCounterRef = { count: 0 };
   const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
   const earlyTrueLiteral = options.isTsFile ? "true as const" : "true";
+  const lastCaptureIdx = computeLastCaptureIndex(options.statements, options.sourceFile);
+  const shouldInsertCaptureCutoff = shouldEmitPostCaptureCutoff(
+    options.statements,
+    lastCaptureIdx,
+    options.wrapEarlyReturnForMultiStage,
+  );
   const emitted: string[] = [];
 
-  for (const stmt of options.statements) {
+  for (const [stmtIdx, stmt] of options.statements.entries()) {
     if (
       ts.isIfStatement(stmt) &&
       !stmt.elseStatement &&
@@ -196,22 +281,23 @@ export function lowerStageStatements(options: {
           ? `if (__st.isCapturing) { __st.registerGuard("L${String(line)}", () => ${lowered}); } else if (${condText}) ${thenText}`
           : `if (!__st.isCapturing && (${condText})) ${thenText}`,
       );
+      if (shouldInsertCaptureCutoff && stmtIdx === lastCaptureIdx) {
+        emitted.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+      }
       continue;
     }
 
     if (ts.isReturnStatement(stmt)) {
-      const exprText = stmt.expression
-        ? rewriteMemoizedCallsInRange(
-            stmt.expression,
-            options.sourceFile,
-            options.fullCode,
-            memoCounterRef,
-          )
-        : "undefined";
       emitted.push(
-        options.wrapEarlyReturnForMultiStage
-          ? `if (__st.isCapturing) { return ${dummyReturn}; } return { __stEarly: ${earlyTrueLiteral}, __stVal: ${exprText} };`
-          : `if (__st.isCapturing) { try { return ${exprText}; } catch { return ${dummyReturn}; } } return ${exprText};`,
+        emitLoweredReturnStatement({
+          stmt,
+          sourceFile: options.sourceFile,
+          fullCode: options.fullCode,
+          memoCounterRef,
+          wrapEarlyReturnForMultiStage: options.wrapEarlyReturnForMultiStage,
+          dummyReturn,
+          earlyTrueLiteral,
+        }),
       );
       continue;
     }
@@ -225,6 +311,9 @@ export function lowerStageStatements(options: {
         memoCounterRef,
       ),
     );
+    if (shouldInsertCaptureCutoff && stmtIdx === lastCaptureIdx) {
+      emitted.push(`if (__st.isCapturing) { return ${dummyReturn}; }`);
+    }
   }
 
   return emitted.join("\n");

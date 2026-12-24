@@ -3,6 +3,7 @@ import { unwrapGuardedOutcome } from "./guard-outcomes.ts";
 import type { CoalescingSessionLike } from "./interfaces/coalescing-session-like.ts";
 import type { GuardCapableSession } from "./interfaces/guard-capable-session.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
+import type { SchemaMetadataProvider } from "./interfaces/schema-metadata-provider.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
@@ -11,6 +12,7 @@ import type { MutationOutcome } from "./types/mutation-outcome.ts";
 import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
 import type { QuerySource } from "./types/query-source.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
+import type { TableOptimizerMetadata } from "./types/table-optimizer-metadata.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
 export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
@@ -32,6 +34,12 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     if (typeof options.db === "object" && options.db !== null) {
       attachCoordinatorSymbol(options.db, options.coordinator);
     }
+  }
+
+  public registerSchema(
+    source: Readonly<Record<string, TableOptimizerMetadata>> | SchemaMetadataProvider,
+  ): void {
+    this.coordinator.registerSchemaMetadata(source);
   }
 
   public addContextGuard(name: string, guard: QuerySource): void {

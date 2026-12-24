@@ -1,5 +1,8 @@
 export function stripTrailingSemicolon(sqlText: string): string {
-  return sqlText.trim().replace(/;+\s*$/u, "");
+  return sqlText
+    .trim()
+    .replace(/(?:;\s*)+$/u, "")
+    .trim();
 }
 
 function readSingleQuoted(sqlText: string, start: number, escaped: boolean): number {

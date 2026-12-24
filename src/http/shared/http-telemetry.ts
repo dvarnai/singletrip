@@ -14,7 +14,11 @@ export function normalizeManagedSession<TSession extends GuardCapableSession>(
 }
 
 export function formatSingleTripServerTiming(metrics: SessionMetrics): string {
-  return `singletrip;desc="${String(metrics.roundTripsUsed)} RTT (${String(metrics.statementsExecuted)} stmts, ${String(metrics.coalescedLookups)} coalesced)"`;
+  const dedupSuffix =
+    metrics.deduplicatedStatements > 0
+      ? `, ${String(metrics.deduplicatedStatements)} deduped`
+      : "";
+  return `singletrip;desc="${String(metrics.roundTripsUsed)} RTT (${String(metrics.statementsExecuted)} stmts, ${String(metrics.coalescedLookups)} coalesced${dedupSuffix})"`;
 }
 
 export function buildGuardFailureWebResponse(

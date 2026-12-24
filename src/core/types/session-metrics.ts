@@ -5,6 +5,8 @@ export type SessionMetrics = {
   readonly roundTripsUsed: number;
   readonly maxRoundTrips: number;
   readonly statementsExecuted: number;
+  readonly logicalStatements: number;
+  readonly deduplicatedStatements: number;
   readonly coalescedLookups: number;
   readonly history: readonly RoundTripRecord[];
 };

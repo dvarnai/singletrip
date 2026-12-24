@@ -86,15 +86,20 @@ function compileCompareGuardExpr(
   columnNameResolver: ((prop: string) => string) | undefined,
   outParams: unknown[],
   resolveAlias: (stepId: string) => string | undefined,
-  wrapScalar: (token: CteColumnToken, predicateSuffix: string) => string,
 ): string {
   if (
     ast.left.kind === "column" &&
     ast.right.kind === "value" &&
     !resolveAlias(ast.left.token.stepId)
   ) {
+    const colExpr = buildTokenColumnExpr(
+      ast.left.token,
+      stepMap,
+      columnNameResolver,
+      outParams,
+    );
     const rhs = compileOperandExpr(ast.right, stepMap, columnNameResolver, outParams);
-    return wrapScalar(ast.left.token, `${ast.operator} ${rhs}`);
+    return `EXISTS(SELECT 1 FROM ${quotePgIdent(ast.left.token.stepId)} WHERE ${colExpr} ${ast.operator} ${rhs})`;
   }
   const lhsAlias =
     ast.left.kind === "column" ? resolveAlias(ast.left.token.stepId) : undefined;
@@ -167,7 +172,6 @@ export function compileGuardAstExpr(
         columnNameResolver,
         outParams,
         resolveAlias,
-        wrapScalar,
       );
     case "and":
       return `(${ast.items.map((item) => compileGuardAstExpr(item, stepMap, columnNameResolver, outParams, targetStepOverride)).join(" AND ")})`;

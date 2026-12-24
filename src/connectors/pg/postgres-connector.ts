@@ -9,6 +9,7 @@ import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spe
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
 import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
+import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
 
 const RAW_TEXT_TYPE_IDS = new Set<number>([
   pg.types.builtins.TIMESTAMPTZ,
@@ -67,7 +68,25 @@ export class PostgresConnector implements DatabaseConnector {
       return [];
     }
 
-    if (items.length === 1) {
+    const coalescedPlan = planPkPointLookupCoalescing(items);
+    if (coalescedPlan) {
+      const reducedResults = await this.executePhysicalReadItems(
+        coalescedPlan.reducedItems,
+      );
+      return coalescedPlan.demultiplex(reducedResults);
+    }
+
+    return this.executePhysicalReadItems(items);
+  }
+
+  private async executePhysicalReadItems(
+    items: readonly ReadBatchItem[],
+  ): Promise<readonly unknown[]> {
+    if (items.length === 0) {
+      return [];
+    }
+
+    if (items.length === 1 && !items[0]?.driverOptions?.singletripForceJsonEnvelope) {
       const single = items[0];
       if (!single) {
         return [];

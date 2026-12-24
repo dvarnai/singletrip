@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { partitionFusedStatements } from "./cfg-stage-partitioner.ts";
+import {
+  classifyStatementAwaitKind,
+  partitionFusedStatements,
+} from "./cfg-stage-partitioner.ts";
 import {
   applyTextPatches,
   emitMultiStageBody,
@@ -92,12 +95,23 @@ function compileTargetFunctionBody(options: {
   readonly fullCode: string;
   readonly fileName: string;
   readonly isTsFile: boolean;
-}): TextEditPatch | null {
+}): { readonly patch: TextEditPatch; readonly needsRuntimeImport: boolean } | null {
   const rawStatements = options.skipFirstDirectiveStmt
     ? options.body.statements.slice(1)
     : [...options.body.statements];
-  if (rawStatements.length === 0) {
-    return null;
+  const hasAnyAwait = rawStatements.some(
+    (stmt) => classifyStatementAwaitKind(stmt, options.sourceFile) !== "none",
+  );
+  if (rawStatements.length === 0 || !hasAnyAwait) {
+    const insertPos = options.body.getStart(options.sourceFile) + 1;
+    return {
+      patch: {
+        start: insertPos,
+        end: insertPos,
+        replacement: ' void "__singletrip_compiled__";',
+      },
+      needsRuntimeImport: false,
+    };
   }
 
   const partitions = partitionFusedStatements(
@@ -108,7 +122,15 @@ function compileTargetFunctionBody(options: {
   );
   const fusedStages = partitions.filter((part) => part.kind === "fused-stage");
   if (fusedStages.length === 0) {
-    return null;
+    const insertPos = options.body.getStart(options.sourceFile) + 1;
+    return {
+      patch: {
+        start: insertPos,
+        end: insertPos,
+        replacement: ' void "__singletrip_compiled__";',
+      },
+      needsRuntimeImport: false,
+    };
   }
 
   const line =
@@ -137,9 +159,12 @@ function compileTargetFunctionBody(options: {
       `    hasWrites: ${String(single.hasWrites)},\n` +
       `    execute: async (_this, _args, __st) => {\n${loweredBody}\n    },\n  });\n}`;
     return {
-      start: options.body.getStart(options.sourceFile),
-      end: options.body.getEnd(),
-      replacement,
+      patch: {
+        start: options.body.getStart(options.sourceFile),
+        end: options.body.getEnd(),
+        replacement,
+      },
+      needsRuntimeImport: true,
     };
   }
 
@@ -155,9 +180,12 @@ function compileTargetFunctionBody(options: {
   });
 
   return {
-    start: options.body.getStart(options.sourceFile),
-    end: options.body.getEnd(),
-    replacement: multiStageReplacement,
+    patch: {
+      start: options.body.getStart(options.sourceFile),
+      end: options.body.getEnd(),
+      replacement: multiStageReplacement,
+    },
+    needsRuntimeImport: true,
   };
 }
 
@@ -167,8 +195,12 @@ function collectFusedTargetPatches(options: {
   readonly fileName: string;
   readonly isTsFile: boolean;
   readonly fileDirectiveMaxStages: number | null;
-}): readonly TextEditPatch[] {
+}): {
+  readonly patches: readonly TextEditPatch[];
+  readonly needsRuntimeImport: boolean;
+} {
   const patches: TextEditPatch[] = [];
+  let needsRuntimeImport = false;
   const processedBodies = new Set<ts.Block>();
 
   const tryCompileFunction = (
@@ -192,7 +224,7 @@ function collectFusedTargetPatches(options: {
       return;
     }
     processedBodies.add(fnNode.body);
-    const patch = compileTargetFunctionBody({
+    const compiled = compileTargetFunctionBody({
       fnNode,
       body: fnNode.body,
       targetName,
@@ -203,8 +235,11 @@ function collectFusedTargetPatches(options: {
       fileName: options.fileName,
       isTsFile: options.isTsFile,
     });
-    if (patch) {
-      patches.push(patch);
+    if (compiled) {
+      patches.push(compiled.patch);
+      if (compiled.needsRuntimeImport) {
+        needsRuntimeImport = true;
+      }
     }
   };
 
@@ -247,7 +282,7 @@ function collectFusedTargetPatches(options: {
   };
 
   visit(options.sourceFile);
-  return patches;
+  return { patches, needsRuntimeImport };
 }
 
 export function transformSingleTripFused(
@@ -270,7 +305,7 @@ export function transformSingleTripFused(
   );
 
   const fileDirectiveMaxStages = parseDirectiveMaxStages(sourceFile.statements[0]);
-  const patches = collectFusedTargetPatches({
+  const { patches, needsRuntimeImport } = collectFusedTargetPatches({
     sourceFile,
     fullCode: code,
     fileName,
@@ -287,14 +322,18 @@ export function transformSingleTripFused(
   const insertOffset =
     fileDirectiveMaxStages !== null && firstStmt ? firstStmt.getEnd() + 1 : 0;
 
-  const bodyPatched = applyTextPatches(code, [
-    ...patches,
-    {
-      start: Math.min(insertOffset, code.length),
-      end: Math.min(insertOffset, code.length),
-      replacement: importHeader,
-    },
-  ]);
+  const allPatches = needsRuntimeImport
+    ? [
+        ...patches,
+        {
+          start: Math.min(insertOffset, code.length),
+          end: Math.min(insertOffset, code.length),
+          replacement: importHeader,
+        },
+      ]
+    : patches;
+
+  const bodyPatched = applyTextPatches(code, allPatches);
 
   return {
     code: bodyPatched,

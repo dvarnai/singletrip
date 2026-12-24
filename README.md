@@ -9,6 +9,7 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 ## Documentation
 
 - [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, dual object/array JSON read envelopes, and DataLoader coalescing.
+- [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard-from-read 1-row CTE reuse, zero-repo PK auto-coalescing, and cross-CTE composite-key/partition pushdown.
 - [Cross-`await` Query Fusion (`@fused` & `"use singletrip"`)](./docs/cross-await-fusion.md) — Zero-indentation compile-time + symbolic CTE lowering of sequential `READ -> CHECK -> READ / WRITE` TypeScript into 1-RTT SQL across Drizzle, Kysely, and raw `pg`.
 - [Eliminating `READ -> CHECK -> READ / WRITE` Waterfalls](./docs/eliminating-waterfalls.md) — Backwards compatibility for legacy multi-RTT flows and 5 patterns for refactoring sequential JS checks into 1-RTT SQL guards and fused reads.
 - [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
@@ -16,12 +17,7 @@ Because `singletrip/pg` intercepts queries at the **`pg` client/pool boundary (`
 - [HTTP Framework Adapters (Hono, itty-router, Express)](./docs/http-frameworks.md) — First-class request lifecycle, lazy/eager auth middlewares, `GuardRejectedError` status mapping, and `Server-Timing` RTT headers.
 - [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Monotonic client-side UUIDv7 generation (`generateUuidV7` & `primaryUuidV7`).
 - [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
-- [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, 5-layer boundaries, and automated documentation sync rules.
-
-### Proposed Design Plans (Roadmap)
-
-- [Cross-`await` Query Fusion Design Spec (Implemented)](./docs/cross-await-fusion-plan.md) — Architectural design notes for `@fused`, `"use singletrip"`, and symbolic `CteColumnToken` lowering.
-- [Batch & CTE Query Optimizer Plan](./docs/batch-query-optimizer-plan.md) — Proposed multi-query deduplication, guard-read sharing, schema-aware PK coalescing, and cross-CTE composite-key pushdown passes.
+- [Contributor & Agent Rules](./AGENTS.md) — Hard quality gates, 6-layer boundaries, and automated documentation sync rules.
 
 ---
 
@@ -140,6 +136,51 @@ export class BillingService {
 }
 ```
 
+**What hits PostgreSQL over the wire (`1 RTT`, `0` interactive `BEGIN`/`COMMIT`):**
+
+```sql
+/* singletrip:fuse DealCheckoutService.purchaseDeal */
+WITH
+  "_st_r0" AS (
+    SELECT "id", "org_id", "title" FROM "deals" WHERE "deals"."id" = $1 LIMIT 1
+  ),
+  "_st_g0" AS (
+    SELECT (EXISTS(SELECT 1 FROM "_st_r0")) AS "ok"
+  ),
+  "_st_r1" AS (
+    -- Symbolic `deal.orgId` token lowered into a correlated CTE scalar reference:
+    SELECT "id", "active", "credits" FROM "organizations"
+    WHERE "organizations"."id" = (SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1) LIMIT 1
+  ),
+  "_st_g1" AS (
+    -- De Morgan negation of `if (!org || !org.active || org.credits < cost)`
+    SELECT CASE WHEN "_st_g0"."ok" THEN (
+      EXISTS(SELECT 1 FROM "_st_r1")
+      AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."active" IS TRUE)
+      AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."credits" >= $2)
+    ) ELSE false END AS "ok" FROM "_st_g0"
+  ),
+  "_st_guard_summary" AS (
+    SELECT (SELECT "ok" FROM "_st_g1") AS "all_passed"
+  ),
+  "_st_w2" AS (
+    -- Gated on _st_guard_summary.all_passed PLUS automatic TOCTOU WHERE pushdown:
+    UPDATE "organizations" SET "credits" = "organizations"."credits" - $3
+    WHERE ("organizations"."id" = (SELECT "_st_r1"."id" FROM "_st_r1" LIMIT 1))
+      AND (
+        (SELECT "all_passed" FROM "_st_guard_summary")
+        AND (true AND "organizations"."active" IS TRUE AND "organizations"."credits" >= $4)
+      )
+    RETURNING "id", "name", "active", "credits", "revenue_cents"
+  )
+SELECT
+  (SELECT "all_passed" FROM "_st_guard_summary") AS "ok",
+  json_build_array((SELECT "ok" FROM "_st_g0"), (SELECT "ok" FROM "_st_g1")) AS "guards",
+  ...
+```
+
+See [Cross-`await` Query Fusion](./docs/cross-await-fusion.md) and [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) for full before/after generated SQL examples across all 4 optimizer passes.
+
 ---
 
 ## Public Exports Summary
@@ -148,6 +189,7 @@ export class BillingService {
 
 - `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
 - `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
+- `deduplicatePendingReads`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `hasVolatileSqlFunction` — Batch-level Common Subexpression Elimination (Pass 1) and volatile SQL detection.
 - `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `tryDiscoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, IoC/parameter session discovery, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
 - `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
 - `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`.
@@ -157,12 +199,12 @@ export class BillingService {
 - `createPgSession`, `openPgPoolSession`, `withPgPoolSession`, `adaptNodePgPool` — Pure `pg` session & pool constructors.
 - `SingleTripPgClient` — Drop-in `pg` client/pool proxy (`query`, `asPgPool`) that fuses concurrent reads from any ORM and blocks `BEGIN` transactions.
 - `pgSql` & `PgRawStepFactory` — Parameterized SQL template tag and raw CTE mutation step factory.
-- `PostgresConnector`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
+- `PostgresConnector`, `introspectPgSchemaMetadata`, `compilePgReadEnvelope`, `compilePgMutationPlan`, `compilePgFusePlan`, `parseSimplePgSelect`, `planReadEnvelopeGuardReuse`, `planPkPointLookupCoalescing`, `propagateCompositeKeyPredicates`, `injectPgWriteGuardPredicate`, `camelToSnakeCase`, `offsetPgParameters`, `stripPgCommentsAndLiterals`, `stripTrailingSemicolon`, `classifyPgStatement`, `summarizePgLabel`.
 
 ### `singletrip/drizzle` (First-Party Drizzle ORM Layer)
 
 - `withDrizzle`, `createDrizzlePgSession`, `openDrizzlePgPoolSession`, `withDrizzlePgPoolSession` — Official `drizzle-orm/node-postgres` session wrappers.
-- `DrizzleTableRepository` & `primaryUuidV7` — Typed Drizzle coalescing repository and UUIDv7 primary-key column helper.
+- `DrizzleTableRepository`, `primaryUuidV7`, & `DrizzleSchemaMetadataProvider` — Typed Drizzle coalescing repository, UUIDv7 primary-key column helper, and `SchemaMetadataProvider` implementation.
 - `PgMutationStepFactory`, `PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder` — Typed Drizzle CTE mutation builders.
 
 ### `singletrip/cloudflare` (First-Party Cloudflare Workers & Hyperdrive Layer)
@@ -188,7 +230,7 @@ export class BillingService {
 npm run check:strict       # TypeScript strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes
 npm run lint               # ESLint strictTypeChecked + stylisticTypeChecked (--max-warnings=0)
 npm run format:check       # Prettier verification
-npm run test:architecture  # 5-layer ORM-agnostic DAG + documentation sync gate
+npm run test:architecture  # 6-layer ORM-agnostic DAG + documentation sync gate
 npm run test               # Unit tests + Docker PostgreSQL 16 (raw pg + Kysely + Drizzle + routers)
 npm run quality            # Full gate suite
 ```

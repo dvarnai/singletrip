@@ -1,3 +1,9 @@
+export {
+  buildQueryFingerprint,
+  deduplicatePendingReads,
+  hasVolatileSqlFunction,
+  normalizeSqlForFingerprint,
+} from "./core/batch-read-deduplicator.ts";
 export { CoalescingRepository } from "./core/coalescing-repository.ts";
 export { GuardRejectedError } from "./core/errors/guard-rejected-error.ts";
 export { InteractiveTransactionForbiddenError } from "./core/errors/interactive-transaction-forbidden-error.ts";
@@ -23,6 +29,7 @@ export type { FuseInterceptor } from "./core/interfaces/fuse-interceptor.ts";
 export type { FuseRuntimeHelper } from "./core/interfaces/fuse-runtime-helper.ts";
 export type { GuardCapableSession } from "./core/interfaces/guard-capable-session.ts";
 export type { MutationStepDescriptor } from "./core/interfaces/mutation-step-descriptor.ts";
+export type { SchemaMetadataProvider } from "./core/interfaces/schema-metadata-provider.ts";
 export { KeyCoalescer } from "./core/key-coalescer.ts";
 export { normalizeQuerySource } from "./core/query-source.ts";
 export { SingleTripCoordinator } from "./core/single-trip-coordinator.ts";
@@ -35,8 +42,10 @@ export {
   isCteColumnToken,
 } from "./core/symbolic-cte-proxy.ts";
 export type { AsyncMethod } from "./core/types/async-method.ts";
+export type { BatchOptimizerOptions } from "./core/types/batch-optimizer-options.ts";
 export type { CoalescedBatchLoader } from "./core/types/coalesced-batch-loader.ts";
 export type { CompiledQueryPayload } from "./core/types/compiled-query-payload.ts";
+export type { CompositeForeignKeyMetadata } from "./core/types/composite-foreign-key-metadata.ts";
 export type { ConnectorCapabilities } from "./core/types/connector-capabilities.ts";
 export type { ConnectorMutationResponse } from "./core/types/connector-mutation-response.ts";
 export type { ConnectorUnifiedPlanResponse } from "./core/types/connector-unified-plan-response.ts";
@@ -66,6 +75,7 @@ export type { ReadBatchItem } from "./core/types/read-batch-item.ts";
 export type { RoundTripRecord } from "./core/types/round-trip-record.ts";
 export type { SessionMetrics } from "./core/types/session-metrics.ts";
 export type { SessionOptions } from "./core/types/session-options.ts";
+export type { TableOptimizerMetadata } from "./core/types/table-optimizer-metadata.ts";
 export type { UnifiedFusePlanSpec } from "./core/types/unified-fuse-plan-spec.ts";
 export type { VerifyContextGuardsOptions } from "./core/types/verify-context-guards-options.ts";
 export { generateUuidV7 } from "./core/uuid-v7.ts";

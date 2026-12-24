@@ -2,6 +2,11 @@ import type { CompiledQueryPayload } from "../../core/types/compiled-query-paylo
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
+import {
+  buildGuardReusedQuery,
+  buildSharedReadCteDef,
+  planReadEnvelopeGuardReuse,
+} from "./pg-guard-read-optimizer.ts";
 import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
 
 const JSON_ARRAY_CHUNK_SIZE = 50;
@@ -69,11 +74,58 @@ function buildReadSubqueryProjection(
   );
 }
 
+function buildCteRefReadProjection(
+  cteName: string,
+  index: number,
+  resultMode: "array" | "object" | undefined,
+): string {
+  const alias = `_st_q${String(index)}`;
+  const aggExpr =
+    resultMode === "array"
+      ? `SELECT COALESCE((SELECT json_agg(${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${alias}")) AS e), '[]'::json)`
+      : `SELECT COALESCE((SELECT json_object_agg(e.key, ${SAFE_JSON_VALUE_EXPR}) FROM json_each(row_to_json("${alias}")) AS e), '{}'::json)`;
+  return `COALESCE(to_json(ARRAY(${aggExpr} FROM "${cteName}" AS "${alias}")), '[]'::json)`;
+}
+
 export function compilePgReadEnvelope(
   items: readonly ReadBatchItem[],
 ): CompiledQueryPayload {
+  const guardReuse = planReadEnvelopeGuardReuse(items);
   const params: unknown[] = [];
+  const sharedCtes: string[] = [];
+
+  if (guardReuse) {
+    for (const [readIdx, cteName] of guardReuse.sharedReadIndices.entries()) {
+      const readItem = items[readIdx];
+      if (readItem) {
+        sharedCtes.push(buildSharedReadCteDef(cteName, readItem, params));
+      }
+    }
+  }
+
   const projections = items.map((item, index) => {
+    const sharedCteName = guardReuse?.sharedReadIndices.get(index);
+    if (sharedCteName) {
+      const proj = buildCteRefReadProjection(sharedCteName, index, item.resultMode);
+      return `${proj} AS "r${String(index)}"`;
+    }
+
+    const guardRewrite = guardReuse?.guardRewrites.get(index);
+    if (guardRewrite) {
+      const reused = buildGuardReusedQuery(
+        guardRewrite.cteName,
+        guardRewrite.residualPredicates,
+        params,
+      );
+      const proj = buildReadSubqueryProjection(
+        reused.sql,
+        index,
+        item.resultMode,
+        item.columnCastModes,
+      );
+      return `${proj} AS "r${String(index)}"`;
+    }
+
     const cleanSql = stripTrailingSemicolon(item.payload.sql);
     const shiftedSql = offsetPgParameters(cleanSql, params.length);
     params.push(...item.payload.params);
@@ -86,8 +138,9 @@ export function compilePgReadEnvelope(
     return `${projection} AS "r${String(index)}"`;
   });
 
+  const withPrefix = sharedCtes.length > 0 ? `WITH ${sharedCtes.join(", ")} ` : "";
   return {
-    sql: `SELECT ${projections.join(", ")}`,
+    sql: `${withPrefix}SELECT ${projections.join(", ")}`,
     params,
   };
 }

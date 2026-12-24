@@ -1,3 +1,4 @@
+import { buildQueryFingerprint } from "./batch-read-deduplicator.ts";
 import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
 import {
   discoverFuseCoordinator,
@@ -11,7 +12,12 @@ import type { MutationStepDescriptor } from "./interfaces/mutation-step-descript
 import { KeyCoalescer } from "./key-coalescer.ts";
 import { normalizeQuerySource } from "./query-source.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
-import { createCteRowRef, createCteSymbolicResult } from "./symbolic-cte-proxy.ts";
+import {
+  assertNoPoisonedCteParameters,
+  createCteRowRef,
+  createCteSymbolicResult,
+  unwrapWrappedFuseError,
+} from "./symbolic-cte-proxy.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { FuseGuardAst } from "./types/fuse-guard-ast.ts";
 import type { FuseGuardEntry } from "./types/fuse-guard-entry.ts";
@@ -34,6 +40,8 @@ class ActiveFusePlanSession implements FuseInterceptor {
   private readonly memoValues = new Map<string, unknown>();
   private readonly captureCoalescer = new KeyCoalescer();
   private readonly replayCoalescer = new KeyCoalescer();
+  private readonly replayStepIds: string[] = [];
+  private readonly readStepByFingerprint = new Map<string, string>();
   private hydratedRows: Readonly<Record<string, readonly unknown[]>> = {};
   private readCounter = 0;
   private writeCounter = 0;
@@ -85,14 +93,42 @@ class ActiveFusePlanSession implements FuseInterceptor {
     rawSymbolicIntercept: boolean,
   ): Promise<TResult> {
     if (this.mode === "replay") {
-      const step = this.nextReplayStep();
-      const rawRows = this.hydratedRows[step.id] ?? [];
+      const stepId = this.nextReplayStepId();
+      const rawRows = this.hydratedRows[stepId] ?? [];
       return Promise.resolve(item.decodeRows(rawRows));
+    }
+
+    assertNoPoisonedCteParameters(item.payload.params, item.label);
+    const dedupEnabled =
+      this.coordinator.configuredOptimizer?.deduplicateExactReads ?? true;
+    const fp = dedupEnabled
+      ? buildQueryFingerprint(
+          item.payload.sql,
+          item.payload.params,
+          item.resultMode,
+          item.columnCastModes,
+        )
+      : null;
+    const existingStepId = fp !== null ? this.readStepByFingerprint.get(fp) : undefined;
+
+    if (existingStepId) {
+      this.lastCapturedStepId = existingStepId;
+      this.replayStepIds.push(existingStepId);
+      this.coordinator.recordExternalDeduplication(1);
+      if (rawSymbolicIntercept) {
+        return Promise.resolve(item.decodeRows([]));
+      }
+      const symbolicRows = createCteSymbolicResult(existingStepId) as readonly unknown[];
+      return Promise.resolve(item.decodeRows(symbolicRows));
     }
 
     const stepId = `_st_r${String(this.readCounter)}`;
     this.readCounter += 1;
     this.lastCapturedStepId = stepId;
+    this.replayStepIds.push(stepId);
+    if (fp !== null) {
+      this.readStepByFingerprint.set(fp, stepId);
+    }
     const effectiveMap = pendingColumnMap ?? item.fieldToColumnMap;
     const latestGuard = this.guards.at(-1);
 
@@ -167,8 +203,8 @@ class ActiveFusePlanSession implements FuseInterceptor {
       const decodedResults: Record<string, unknown> = {};
       for (const [name, descriptor] of Object.entries(planInput.steps)) {
         const spec = descriptor.toMutationStepSpec(name);
-        const step = this.nextReplayStep();
-        const rawRows = this.hydratedRows[step.id] ?? [];
+        const stepId = this.nextReplayStepId();
+        const rawRows = this.hydratedRows[stepId] ?? [];
         decodedResults[name] = spec.decodeRows(rawRows);
       }
       return Promise.resolve({
@@ -187,12 +223,15 @@ class ActiveFusePlanSession implements FuseInterceptor {
       }
     }
 
+    this.readStepByFingerprint.clear();
     const symbolicResults: Record<string, unknown> = {};
     for (const [name, descriptor] of Object.entries(planInput.steps)) {
       const spec = descriptor.toMutationStepSpec(name);
+      assertNoPoisonedCteParameters(spec.unguardedQuery.params, `mutate:${name}`);
       const stepId = `_st_w${String(this.writeCounter)}`;
       this.writeCounter += 1;
       this.lastCapturedStepId = stepId;
+      this.replayStepIds.push(stepId);
       const effectiveMap = pendingColumnMap ?? spec.fieldToColumnMap;
       const latestGuard = this.guards.at(-1);
 
@@ -224,19 +263,15 @@ class ActiveFusePlanSession implements FuseInterceptor {
     });
   }
 
-  public get coordinatorRef(): SingleTripCoordinator {
-    return this.coordinator;
-  }
-
-  private nextReplayStep(): FuseStepEntry {
-    const step = this.steps[this.replayCursor];
-    if (!step) {
+  private nextReplayStepId(): string {
+    const stepId = this.replayStepIds[this.replayCursor];
+    if (!stepId) {
       throw new Error(
         "Fused replay executed more database operations than were captured in the plan.",
       );
     }
     this.replayCursor += 1;
-    return step;
+    return stepId;
   }
 }
 
@@ -255,41 +290,32 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
     return plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
   }
 
-  const contextGuardEntries: FuseGuardEntry[] = pendingContextGuards.map(
-    (guard, idx) => ({
-      id: `_st_ctx_${String(idx)}_${guard.name}`,
-      rawQuery: guard.query,
-    }),
-  );
-  const contextGuardIdToName = new Map<string, string>(
-    pendingContextGuards.map((guard, idx) => [
-      `_st_ctx_${String(idx)}_${guard.name}`,
-      guard.name,
-    ]),
-  );
+  const contextGuardIdToName = new Map<string, string>();
+  const contextGuardEntries: FuseGuardEntry[] = pendingContextGuards.map((guard, idx) => {
+    const id = `_st_ctx_${String(idx)}_${guard.name}`;
+    contextGuardIdToName.set(id, guard.name);
+    return { id, rawQuery: guard.query };
+  });
 
   const lastCtxGuardId = contextGuardEntries.at(-1)?.id;
-  const patchedSteps: FuseStepEntry[] = lastCtxGuardId
-    ? fuseSession.steps.map((step) =>
-        step.gateOnGuardId ? step : { ...step, gateOnGuardId: lastCtxGuardId },
+  const steps = lastCtxGuardId
+    ? fuseSession.steps.map((s) =>
+        s.gateOnGuardId ? s : { ...s, gateOnGuardId: lastCtxGuardId },
       )
     : fuseSession.steps;
 
-  const fullGuards = [...contextGuardEntries, ...fuseSession.guards];
-  const fullSequence: FuseSequenceItem[] = [
-    ...contextGuardEntries.map((entry): FuseSequenceItem => ({
-      type: "guard",
-      id: entry.id,
-    })),
+  const guards = [...contextGuardEntries, ...fuseSession.guards];
+  const sequence: FuseSequenceItem[] = [
+    ...contextGuardEntries.map((e): FuseSequenceItem => ({ type: "guard", id: e.id })),
     ...fuseSession.sequence,
   ];
 
   const runUnified = () =>
     coordinator.executeUnifiedFusePlan({
       ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
-      steps: patchedSteps,
-      guards: fullGuards,
-      sequence: fullSequence,
+      steps,
+      guards,
+      sequence,
     });
 
   const response = plan.stageAllowance
@@ -342,6 +368,8 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
         args,
         plan,
       );
+    } catch (error: unknown) {
+      return unwrapWrappedFuseError(error);
     } finally {
       eagerCoordinator.setFuseInterceptor(undefined);
     }
@@ -390,6 +418,8 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
           args,
           plan,
         );
+      } catch (error: unknown) {
+        return unwrapWrappedFuseError(error);
       } finally {
         lazilyBoundCoordinator?.setFuseInterceptor(undefined);
       }

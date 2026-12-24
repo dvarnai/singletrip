@@ -189,6 +189,9 @@ function tryLowerBinaryExpression(
 
   const leftCode = binary.left.getText(sourceFile);
   const rightCode = binary.right.getText(sourceFile);
+  if (sqlOp === "<>") {
+    return `${guardIdent}.not(${guardIdent}.compare(${leftCode}, "=", ${rightCode}))`;
+  }
   return `${guardIdent}.compare(${leftCode}, "${sqlOp}", ${rightCode})`;
 }
 

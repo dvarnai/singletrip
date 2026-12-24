@@ -16,11 +16,7 @@ const READ_METHOD_PATTERN =
 const NON_SQL_BARRIER_PATTERN =
   /\b(?:fetch|setTimeout|argon2|bcrypt|scrypt|stripe)\b|crypto\.subtle\.|\/\*\s*@singletrip-barrier\s*\*\//u;
 
-function classifySingleAwaitExpr(
-  awaitExpr: ts.AwaitExpression,
-  sourceFile: ts.SourceFile,
-): AwaitOperationKind {
-  const fullText = awaitExpr.getText(sourceFile);
+function classifyExplicitAsyncTargetText(fullText: string): AwaitOperationKind | null {
   if (NON_SQL_BARRIER_PATTERN.test(fullText)) {
     return "barrier";
   }
@@ -45,10 +41,17 @@ function classifySingleAwaitExpr(
   ) {
     return "read";
   }
-  return "read";
+  return null;
 }
 
-export function classifyStatementAwaitKind(
+function classifySingleAwaitExpr(
+  awaitExpr: ts.AwaitExpression,
+  sourceFile: ts.SourceFile,
+): AwaitOperationKind {
+  return classifyExplicitAsyncTargetText(awaitExpr.getText(sourceFile)) ?? "read";
+}
+
+function scanExplicitAwaitsInNode(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
 ): AwaitOperationKind {
@@ -80,6 +83,25 @@ export function classifyStatementAwaitKind(
 
   visit(stmt);
   return detected;
+}
+
+export function classifyStatementAwaitKind(
+  stmt: ts.Statement,
+  sourceFile: ts.SourceFile,
+): AwaitOperationKind {
+  const explicitKind = scanExplicitAwaitsInNode(stmt, sourceFile);
+  if (explicitKind !== "none") {
+    return explicitKind;
+  }
+  if (ts.isReturnStatement(stmt) && stmt.expression) {
+    const implicitReturnKind = classifyExplicitAsyncTargetText(
+      stmt.expression.getText(sourceFile),
+    );
+    if (implicitReturnKind !== null) {
+      return implicitReturnKind;
+    }
+  }
+  return "none";
 }
 
 function collectBindingIdentifiers(name: ts.BindingName, target: Set<string>): void {
@@ -122,6 +144,19 @@ export function statementUnconditionallyAborts(stmt: ts.Statement): boolean {
     return last ? statementUnconditionallyAborts(last) : false;
   }
   return false;
+}
+
+function isNonLinearControlFlowStatement(stmt: ts.Statement): boolean {
+  return (
+    ts.isIfStatement(stmt) ||
+    ts.isForStatement(stmt) ||
+    ts.isForOfStatement(stmt) ||
+    ts.isForInStatement(stmt) ||
+    ts.isWhileStatement(stmt) ||
+    ts.isDoStatement(stmt) ||
+    ts.isSwitchStatement(stmt) ||
+    ts.isTryStatement(stmt)
+  );
 }
 
 function lineOf(node: ts.Node, sourceFile: ts.SourceFile): number {
@@ -217,6 +252,13 @@ export function partitionFusedStatements(
     }
     const kind = kinds[idx] ?? "none";
     const loc = `${fileName}:${String(lineOf(stmt, sourceFile))}`;
+
+    if ((kind === "read" || kind === "write") && isNonLinearControlFlowStatement(stmt)) {
+      throw new UnfusableBarrierError(
+        loc,
+        "Cannot fuse dynamic control-flow block (if/else, loop, switch, or try/catch) containing a database 'await' into a static CTE stage. Hoist queries into unconditional steps/bulk predicates or remove @fused from dynamic multi-trip workflows.",
+      );
+    }
 
     if (kind === "barrier") {
       if (hasAnyLaterWrite(idx) && maxStages <= 1) {

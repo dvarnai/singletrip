@@ -111,10 +111,7 @@ const outcome = await pgSession.mutate({
         RETURNING "id", "credits"
       `,
       guarded: (guardSql) =>
-        pgSql.raw(
-          `UPDATE "organizations" SET "credits" = "credits" - 1 WHERE "id" = $1 AND ${guardSql} RETURNING "id", "credits"`,
-          [orgId],
-        ),
+        pgSql`UPDATE "organizations" SET "credits" = "credits" - 1 WHERE "id" = ${orgId} AND ${pgSql.raw(guardSql)} RETURNING "id", "credits"`,
     }),
   },
 });

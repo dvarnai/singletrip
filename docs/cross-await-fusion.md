@@ -175,6 +175,119 @@ If a `@fused` method runs _without_ compile-time transformation (for example in 
    - Any lazy middleware guards registered via `session.addContextGuard(...)` are automatically prepended ahead of the fused plan (`GuardRejectedError` on failure).
    - Because read CTE rows return in the same 1-RTT JSON envelope even when a guard fails (`0` writes committed), replaying your original `if` blocks throws your exact custom `Error` instance with interpolated column values (such as `` `Role ${member.role} denied` ``).
 
+### Generated 1-RTT SQL Example (`DealCheckoutService.purchaseDeal`)
+
+For the 4-`await` `DealCheckoutService.purchaseDeal` method in Section 1A, `compilePgFusePlan` lowers all dependent reads, `if (...) throw` JavaScript guards, symbolic foreign-key references (`member.orgId`, `org.id`, `member.id`), and atomic writes into **one parameterized PostgreSQL CTE statement**:
+
+```sql
+/* singletrip:fuse DealCheckoutService.purchaseDeal */
+WITH
+  -- 1. First await: memberRepo.findById(actorId)
+  "_st_r0" AS (
+    SELECT "id", "org_id", "email", "role"
+    FROM "members"
+    WHERE "members"."id" = $1
+    LIMIT 1
+  ),
+
+  -- 2. Lowered from `if (!member) throw new UnauthorizedError()`
+  "_st_g0" AS (
+    SELECT (EXISTS(SELECT 1 FROM "_st_r0")) AS "ok"
+  ),
+
+  -- 3. Lowered from `if (member.role !== "admin") throw new ForbiddenError(...)`
+  "_st_g1" AS (
+    SELECT CASE
+      WHEN "_st_g0"."ok"
+      THEN (EXISTS(SELECT 1 FROM "_st_r0" WHERE "_st_r0"."role" = $2))
+      ELSE false
+    END AS "ok"
+    FROM "_st_g0"
+  ),
+
+  -- 4. Second await: dependent lookup substituting symbolic `member.orgId` token!
+  "_st_r1" AS (
+    SELECT "id", "name", "active", "credits", "revenue_cents"
+    FROM "organizations"
+    WHERE "organizations"."id" = (SELECT "_st_r0"."org_id" FROM "_st_r0" LIMIT 1)
+    LIMIT 1
+  ),
+
+  -- 5. De Morgan negation of `if (!org || !org.active || org.credits < cost)`
+  "_st_g2" AS (
+    SELECT CASE
+      WHEN "_st_g1"."ok"
+      THEN (
+        EXISTS(SELECT 1 FROM "_st_r1")
+        AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."active" IS TRUE)
+        AND EXISTS(SELECT 1 FROM "_st_r1" WHERE "_st_r1"."credits" >= $3)
+      )
+      ELSE false
+    END AS "ok"
+    FROM "_st_g1"
+  ),
+
+  "_st_guard_summary" AS (
+    SELECT (SELECT "ok" FROM "_st_g2") AS "all_passed"
+  ),
+
+  -- 6. Third await: INSERT gated on _st_guard_summary.all_passed (One-Time Filter)
+  --    Notice `VALUES (...)` is rewritten to `SELECT ... WHERE (SELECT "all_passed" ...)`
+  "_st_w2" AS (
+    INSERT INTO "deals" ("id", "org_id", "owner_id", "title", "amount_cents")
+    SELECT
+      $4,
+      (SELECT "_st_r1"."id" FROM "_st_r1" LIMIT 1),
+      (SELECT "_st_r0"."id" FROM "_st_r0" LIMIT 1),
+      $5,
+      $6
+    WHERE (SELECT "all_passed" FROM "_st_guard_summary")
+    RETURNING "id", "org_id", "owner_id", "title", "amount_cents", "created_at"
+  ),
+
+  -- 7. Fourth await: UPDATE gated on _st_guard_summary.all_passed PLUS automatic
+  --    TOCTOU target-table predicate pushdown ("active" IS TRUE AND "credits" >= $8)!
+  "_st_w3" AS (
+    UPDATE "organizations"
+    SET "credits" = "organizations"."credits" - $7
+    WHERE ("organizations"."id" = (SELECT "_st_r1"."id" FROM "_st_r1" LIMIT 1))
+      AND (
+        (SELECT "all_passed" FROM "_st_guard_summary")
+        AND (true AND "organizations"."active" IS TRUE AND "organizations"."credits" >= $8)
+      )
+    RETURNING "id", "name", "active", "credits", "revenue_cents"
+  )
+SELECT
+  (SELECT "all_passed" FROM "_st_guard_summary") AS "ok",
+  json_build_array(
+    (SELECT "ok" FROM "_st_g0"),
+    (SELECT "ok" FROM "_st_g1"),
+    (SELECT "ok" FROM "_st_g2")
+  ) AS "guards",
+  COALESCE(to_json(ARRAY(... FROM "_st_r0" AS "_st_row0")), '[]'::json) AS "s0",
+  COALESCE(to_json(ARRAY(... FROM "_st_r1" AS "_st_row1")), '[]'::json) AS "s1",
+  COALESCE(to_json(ARRAY(... FROM "_st_w2" AS "_st_row2")), '[]'::json) AS "s2",
+  COALESCE(to_json(ARRAY(... FROM "_st_w3" AS "_st_row3")), '[]'::json) AS "s3"
+-- Bind params: [actorId, "admin", cost, dealId, title, cost * 10000, cost, cost]
+```
+
+#### Set-Token `.map()` Lowering Example
+
+When a downstream query filters by an array projected from an upstream read (`const ownerIds = dealRows.map((d) => d.ownerId)` passed to `inArray(members.id, ownerIds)` or `memberRepo.findMany(ownerIds)`), `compilePgFusePlan` substitutes a set subquery directly:
+
+```sql
+WITH
+  "_st_r0" AS (
+    SELECT "id", "owner_id", "title" FROM "deals" WHERE "deals"."org_id" = $1
+  ),
+  "_st_r1" AS (
+    SELECT "id", "email", "role"
+    FROM "members"
+    WHERE "members"."id" IN (SELECT "_st_r0"."owner_id" FROM "_st_r0")
+  )
+SELECT true AS "ok", '[]'::json AS "guards", ...
+```
+
 ---
 
 ## 4. Safety Rails & Multi-Stage Splitting (`@fused({ maxStages: 2 })`)

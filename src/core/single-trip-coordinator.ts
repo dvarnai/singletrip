@@ -1,8 +1,10 @@
 import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
+import { executeOptimizedReadBatchFlush } from "./batch-read-deduplicator.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
+import type { SchemaMetadataProvider } from "./interfaces/schema-metadata-provider.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
 import { normalizeQuerySource } from "./query-source.ts";
 import { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
@@ -18,6 +20,7 @@ import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
 import type { SessionOptions } from "./types/session-options.ts";
+import type { TableOptimizerMetadata } from "./types/table-optimizer-metadata.ts";
 import type { UnifiedFusePlanSpec } from "./types/unified-fuse-plan-spec.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
@@ -33,6 +36,8 @@ export class SingleTripCoordinator {
   private quietTicksRemaining = 0;
   private activeClientLeases = 0;
   private readonly columnNameResolver: ((jsProperty: string) => string) | undefined;
+  private readonly optimizerOptions: SessionOptions["optimizer"];
+  private schemaMetadata: Record<string, TableOptimizerMetadata>;
   private fuseInterceptor: FuseInterceptor | undefined;
   private pendingFuseColumnMap: Readonly<Record<string, string>> | undefined;
   private pendingFuseRawSymbolic = false;
@@ -41,6 +46,35 @@ export class SingleTripCoordinator {
     this.connector = connector;
     this.budget = new RoundTripBudgetTracker(options?.maxRoundTrips ?? 1);
     this.columnNameResolver = options?.columnNameResolver;
+    this.optimizerOptions = options?.optimizer;
+    this.schemaMetadata = {};
+    if (options?.schemaMetadata) {
+      this.registerSchemaMetadata(options.schemaMetadata);
+    }
+  }
+
+  public registerSchemaMetadata(
+    source: Readonly<Record<string, TableOptimizerMetadata>> | SchemaMetadataProvider,
+  ): void {
+    const resolved =
+      typeof (source as SchemaMetadataProvider).extractSchemaMetadata === "function"
+        ? (source as SchemaMetadataProvider).extractSchemaMetadata()
+        : (source as Readonly<Record<string, TableOptimizerMetadata>>);
+    this.schemaMetadata = { ...this.schemaMetadata, ...resolved };
+  }
+
+  public get registeredSchemaMetadata(): Readonly<
+    Record<string, TableOptimizerMetadata>
+  > {
+    return this.schemaMetadata;
+  }
+
+  public get configuredOptimizer(): SessionOptions["optimizer"] {
+    return this.optimizerOptions;
+  }
+
+  public recordExternalDeduplication(count: number): void {
+    this.budget.recordDeduplicatedLogicalOnly(count);
   }
 
   public get activeFuseInterceptor(): FuseInterceptor | undefined {
@@ -270,10 +304,18 @@ export class SingleTripCoordinator {
         : "read-single";
     this.budget.consume(kind, plan.guards.length + plan.steps.length, labels);
 
-    const effectivePlan: UnifiedFusePlanSpec =
-      this.columnNameResolver && !plan.columnNameResolver
-        ? { ...plan, columnNameResolver: this.columnNameResolver }
-        : plan;
+    const effectivePlan: UnifiedFusePlanSpec = {
+      ...plan,
+      ...(this.columnNameResolver && !plan.columnNameResolver
+        ? { columnNameResolver: this.columnNameResolver }
+        : {}),
+      ...(this.optimizerOptions && !plan.optimizer
+        ? { optimizer: this.optimizerOptions }
+        : {}),
+      ...(Object.keys(this.schemaMetadata).length > 0 && !plan.schemaMetadata
+        ? { schemaMetadata: this.schemaMetadata }
+        : {}),
+    };
 
     return this.connector.executeUnifiedPlan(effectivePlan);
   }
@@ -376,30 +418,12 @@ export class SingleTripCoordinator {
       return;
     }
     const batch = this.pendingReads.splice(0, this.pendingReads.length);
-    void this.executeFlushedReads(batch);
-  }
-
-  private async executeFlushedReads(batch: readonly PendingReadEntry[]): Promise<void> {
-    const labels = batch.map((entry) => entry.item.label);
-    const kind = batch.length > 1 ? "read-fused" : "read-single";
-    try {
-      if (batch.length > 1 && !this.connector.capabilities.supportsReadFusion) {
-        throw new UnsupportedCapabilityError(
-          this.connector.dialectName,
-          "supportsReadFusion",
-        );
-      }
-      this.budget.consume(kind, batch.length, labels);
-      const results = await this.connector.executeReadBatch(
-        batch.map((entry) => entry.item),
-      );
-      for (const [index, entry] of batch.entries()) {
-        entry.resolve(results[index]);
-      }
-    } catch (error: unknown) {
-      for (const entry of batch) {
-        entry.reject(error);
-      }
-    }
+    void executeOptimizedReadBatchFlush(
+      batch,
+      this.connector,
+      this.budget,
+      this.schemaMetadata,
+      this.optimizerOptions,
+    );
   }
 }
