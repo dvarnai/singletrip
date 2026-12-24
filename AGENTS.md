@@ -12,11 +12,12 @@ failing quality gates.
   and the owning guide under `docs/` in the same change.
 - `scripts/quality/check-architecture.mjs` enforces that `AGENTS.md`, `README.md`, and
   all core `docs/*.md` files exist, contain no broken local file links, and document
-  every public runtime export across all 8 entrypoints (`src/index.ts`,
+  every public runtime export across all 9 entrypoints (`src/index.ts`,
   `src/connectors/pg/index.ts`, `src/orm/drizzle/index.ts`,
   `src/platforms/cloudflare/index.ts`, `src/http/hono/index.ts`,
-  `src/http/itty/index.ts`, `src/http/express/index.ts`, and
-  `src/compiler/index.ts`). An undocumented export or stale guide is unfinished work.
+  `src/http/itty/index.ts`, `src/http/express/index.ts`,
+  `src/compiler/index.ts`, and `src/compiler/register.ts`). An undocumented export or
+  stale guide is unfinished work.
 
 ## Required architectural boundaries
 

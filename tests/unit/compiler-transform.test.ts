@@ -120,7 +120,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       fileName: "auth.service.ts",
     });
     expect(stagedRes.transformed).toBe(true);
-    expect(stagedRes.code).toContain("withAdditionalBudget");
+    expect(stagedRes.code).toContain("stageAllowance");
     expect(stagedRes.code).toContain("fused:stage-2");
   });
 

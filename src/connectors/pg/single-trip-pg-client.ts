@@ -1,3 +1,4 @@
+import { attachCoordinatorSymbol } from "../../core/coordinator-symbol.ts";
 import { InteractiveTransactionForbiddenError } from "../../core/errors/interactive-transaction-forbidden-error.ts";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
@@ -51,6 +52,7 @@ export class SingleTripPgClient {
 
   public constructor(coordinator: SingleTripCoordinator) {
     this.coordinator = coordinator;
+    attachCoordinatorSymbol(this, coordinator);
   }
 
   public query<TRow = Record<string, unknown>>(
@@ -109,6 +111,7 @@ export class SingleTripPgClient {
       end: () => Promise.resolve(),
       on: () => poolFacade,
     };
+    attachCoordinatorSymbol(poolFacade, this.coordinator);
     return poolFacade;
   }
 

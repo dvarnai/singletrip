@@ -1,3 +1,4 @@
+import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
@@ -43,15 +44,15 @@ export class SingleTripCoordinator {
   }
 
   public get activeFuseInterceptor(): FuseInterceptor | undefined {
-    return this.fuseInterceptor;
+    return this.resolveFuseInterceptor();
   }
 
   public get isInsideFusePlan(): boolean {
-    return this.fuseInterceptor !== undefined;
+    return this.resolveFuseInterceptor() !== undefined;
   }
 
   public get isInsideFuseCapture(): boolean {
-    return this.fuseInterceptor?.mode === "capture";
+    return this.resolveFuseInterceptor()?.mode === "capture";
   }
 
   public setFuseInterceptor(interceptor: FuseInterceptor | undefined): void {
@@ -111,12 +112,13 @@ export class SingleTripCoordinator {
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
-    if (this.fuseInterceptor) {
+    const activeFuse = this.resolveFuseInterceptor();
+    if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
       const rawSymbolic = this.pendingFuseRawSymbolic;
       this.pendingFuseColumnMap = undefined;
       this.pendingFuseRawSymbolic = false;
-      return this.fuseInterceptor.onEnqueueRead(item, colMap, rawSymbolic);
+      return activeFuse.onEnqueueRead(item, colMap, rawSymbolic);
     }
     return new Promise<TResult>((resolve, reject) => {
       this.pendingReads.push({
@@ -134,8 +136,9 @@ export class SingleTripCoordinator {
     key: TKey,
     loader: CoalescedBatchLoader<TKey, TValue>,
   ): Promise<TValue | null> {
-    if (this.fuseInterceptor) {
-      return this.fuseInterceptor.onCoalesce(bucketKey, key, loader);
+    const activeFuse = this.resolveFuseInterceptor();
+    if (activeFuse) {
+      return activeFuse.onCoalesce(bucketKey, key, loader);
     }
     return this.coalescer.enqueue(bucketKey, key, loader, () => {
       this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
@@ -200,12 +203,13 @@ export class SingleTripCoordinator {
   >(
     planInput: MutationPlanInput<TGuards, TSteps>,
   ): Promise<MutationOutcome<string, InferredStepResults<TSteps>>> {
-    if (this.fuseInterceptor) {
+    const activeFuse = this.resolveFuseInterceptor();
+    if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
       const rawSymbolic = this.pendingFuseRawSymbolic;
       this.pendingFuseColumnMap = undefined;
       this.pendingFuseRawSymbolic = false;
-      return this.fuseInterceptor.onMutate(planInput, colMap, rawSymbolic);
+      return activeFuse.onMutate(planInput, colMap, rawSymbolic);
     }
     if (!this.connector.capabilities.supportsAtomicMutationPlan) {
       throw new UnsupportedCapabilityError(
@@ -287,6 +291,13 @@ export class SingleTripCoordinator {
       this.connector.dialectName,
       this.coalescer.totalCoalescedLookups,
     );
+  }
+
+  private resolveFuseInterceptor(): FuseInterceptor | undefined {
+    if (this.fuseInterceptor) {
+      return this.fuseInterceptor;
+    }
+    return getAmbientFuseSlot()?.bindCoordinator(this);
   }
 
   private async evaluateGuardsAndReads<TData>(

@@ -5,10 +5,7 @@ import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { adaptNodePgPool, createPgSession } from "../../src/connectors/pg/index.ts";
-import type {
-  PgDriverClient,
-  PgSingleTripSession,
-} from "../../src/connectors/pg/index.ts";
+import type { PgDriverClient } from "../../src/connectors/pg/index.ts";
 import { GuardRejectedError, fused, generateUuidV7 } from "../../src/index.ts";
 import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
 import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
@@ -175,8 +172,76 @@ class DealCheckoutService {
   }
 }
 
+@fused
+class IocCustomPropertyService {
+  private readonly injectedDbSession: CrmDrizzleSession;
+
+  public constructor(injectedDbSession: CrmDrizzleSession) {
+    this.injectedDbSession = injectedDbSession;
+  }
+
+  public async debitViaCustomProperty(actorId: string, cost: number) {
+    const repo = new MemberRepository(this.injectedDbSession);
+    const member = await repo.findById(actorId);
+    if (member?.role !== "admin") {
+      throw new CustomDomainError(403, "Admin required");
+    }
+
+    const [updated] = await this.injectedDbSession.db
+      .update(organizations)
+      .set({ credits: sql`${organizations.credits} - ${cost}` })
+      .where(eq(organizations.id, member.orgId))
+      .returning();
+
+    return { member, updated };
+  }
+}
+
+@fused
+class IocRepoAndDbOnlyService {
+  private readonly memberRepo: MemberRepository;
+  private readonly db: CrmDrizzleSession["db"];
+
+  public constructor(memberRepo: MemberRepository, db: CrmDrizzleSession["db"]) {
+    this.memberRepo = memberRepo;
+    this.db = db;
+  }
+
+  public async loadOrgViaRepoAndDbOnly(actorId: string) {
+    const member = await this.memberRepo.findById(actorId);
+    if (!member) {
+      throw new CustomDomainError(404, "Missing member");
+    }
+    const org = await this.db.query.organizations.findFirst({
+      where: eq(organizations.id, member.orgId),
+    });
+    return { member, org };
+  }
+}
+
+class IocPrivateFieldService {
+  readonly #privateSession: CrmDrizzleSession;
+
+  public constructor(session: CrmDrizzleSession) {
+    this.#privateSession = session;
+  }
+
+  @fused
+  public async loadViaEcmaPrivateField(dealId: string) {
+    const deal = await this.#privateSession.db.query.deals.findFirst({
+      where: eq(deals.id, dealId),
+    });
+    if (!deal) {
+      throw new CustomDomainError(404, "Deal not found");
+    }
+    const org = await this.#privateSession.db.query.organizations.findFirst({
+      where: eq(organizations.id, deal.orgId),
+    });
+    return { deal, org };
+  }
+}
+
 async function kyselyDebitWithDirective(
-  _pgSession: PgSingleTripSession,
   kysely: Kysely<KyselyDb>,
   dealId: string,
   cost: number,
@@ -401,7 +466,7 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
       dialect: new PostgresDialect({ pool: pgSession.db.asPgPool() }),
     });
 
-    const okOutcome = await kyselyDebitWithDirective(pgSession, kysely, DEAL_ONE_ID, 2);
+    const okOutcome = await kyselyDebitWithDirective(kysely, DEAL_ONE_ID, 2);
     expect(spyClient.executedSql).toHaveLength(1);
     expect(okOutcome).toEqual({
       ok: true,
@@ -415,12 +480,7 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
     const kysely2 = new Kysely<KyselyDb>({
       dialect: new PostgresDialect({ pool: pgSession2.db.asPgPool() }),
     });
-    const rejectedOutcome = await kyselyDebitWithDirective(
-      pgSession2,
-      kysely2,
-      DEAL_ONE_ID,
-      10,
-    );
+    const rejectedOutcome = await kyselyDebitWithDirective(kysely2, DEAL_ONE_ID, 10);
     expect(spyClient.executedSql).toHaveLength(1);
     expect(rejectedOutcome).toEqual({
       ok: false,
@@ -450,5 +510,37 @@ describe("Cross-await Query Fusion: @fused & 'use singletrip' (Docker PostgreSQL
     expect(session.metrics().history[1]?.allowanceReason).toBe("fused:stage-2");
     expect(out.member.email).toBe("admin@alpha.test");
     expect(out.audit?.action).toBe("verified:32");
+  });
+
+  it("supports IoC-injected sessions: custom property names, repository/db-only injection, and #private fields with zero session method parameters", async () => {
+    // 1. Custom IoC property name (`this.injectedDbSession`)
+    const session1 = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const customPropSvc = new IocCustomPropertyService(session1);
+    const debitOut = await customPropSvc.debitViaCustomProperty(MEMBER_ADMIN_ID, 2);
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session1.metrics().roundTripsUsed).toBe(1);
+    expect(debitOut.updated?.credits).toBe(3);
+
+    // 2. Repository + Drizzle `db` only (no SingleTripSession field on the service at all!)
+    spyClient.reset();
+    const session2 = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const repoAndDbSvc = new IocRepoAndDbOnlyService(
+      new MemberRepository(session2),
+      session2.db,
+    );
+    const repoOut = await repoAndDbSvc.loadOrgViaRepoAndDbOnly(MEMBER_ADMIN_ID);
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session2.metrics().roundTripsUsed).toBe(1);
+    expect(repoOut.org?.name).toBe("Alpha Corp");
+
+    // 3. ECMAScript `#privateSession` field (bound lazily via AsyncLocalStorage)
+    spyClient.reset();
+    const session3 = createDrizzlePgSession({ client: spyClient, schema: crmSchema });
+    const privateFieldSvc = new IocPrivateFieldService(session3);
+    const privOut = await privateFieldSvc.loadViaEcmaPrivateField(DEAL_ONE_ID);
+    expect(spyClient.executedSql).toHaveLength(1);
+    expect(session3.metrics().roundTripsUsed).toBe(1);
+    expect(privOut.deal.title).toBe("Seed Deal");
+    expect(privOut.org?.credits).toBe(3);
   });
 });

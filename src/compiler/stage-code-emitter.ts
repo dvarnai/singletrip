@@ -271,26 +271,27 @@ export function emitMultiStageBody(options: {
     }
 
     const exportFields = exportedVars.length > 0 ? `, ${exportedVars.join(", ")}` : "";
-    const stagePlanCode = isLastPartition
+    const allowanceLine =
+      part.stageIndex > 0
+        ? `  stageAllowance: { additionalTrips: 1, reason: ${JSON.stringify(`fused:stage-${String(part.stageIndex + 1)}`)} },\n`
+        : "";
+    const invokedExpr = isLastPartition
       ? `__stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {\n` +
         `  marker: "__singletrip_compiled__",\n` +
         `  targetName: ${JSON.stringify(`${options.targetName}#stage${String(part.stageIndex + 1)}`)},\n` +
         `  sourceLocation: ${JSON.stringify(options.sourceLocation)},\n` +
+        allowanceLine +
         `  hasWrites: ${String(part.hasWrites)},\n` +
         `  execute: async (_this, _args, __st) => {\n${bodyText}\n  },\n})`
       : `__stExecFuse(${options.thisExpr}, ${options.paramsArrayExpr}, {\n` +
         `  marker: "__singletrip_compiled__",\n` +
         `  targetName: ${JSON.stringify(`${options.targetName}#stage${String(part.stageIndex + 1)}`)},\n` +
         `  sourceLocation: ${JSON.stringify(options.sourceLocation)},\n` +
+        allowanceLine +
         `  hasWrites: ${String(part.hasWrites)},\n` +
         `  execute: async (_this, _args, __st) => {\n${bodyText}\n` +
         `    if (__st.isCapturing) { return ${dummyReturn}; }\n` +
         `    return { __stEarly: ${earlyFalseLiteral}${exportFields} };\n  },\n})`;
-
-    const invokedExpr =
-      part.stageIndex === 0
-        ? stagePlanCode
-        : `__stDiscoverCoord(${options.thisExpr}, ${options.paramsArrayExpr}).withAdditionalBudget(1, ${JSON.stringify(`fused:stage-${String(part.stageIndex + 1)}`)}, () => ${stagePlanCode})`;
 
     if (isLastPartition) {
       chunks.push(`return await ${invokedExpr};`);

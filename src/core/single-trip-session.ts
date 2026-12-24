@@ -1,3 +1,4 @@
+import { attachCoordinatorSymbol } from "./coordinator-symbol.ts";
 import { unwrapGuardedOutcome } from "./guard-outcomes.ts";
 import type { CoalescingSessionLike } from "./interfaces/coalescing-session-like.ts";
 import type { GuardCapableSession } from "./interfaces/guard-capable-session.ts";
@@ -27,6 +28,10 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     this.db = options.db;
     this.step = options.step;
     this.coordinator = options.coordinator;
+    attachCoordinatorSymbol(this, options.coordinator);
+    if (typeof options.db === "object" && options.db !== null) {
+      attachCoordinatorSymbol(options.db, options.coordinator);
+    }
   }
 
   public addContextGuard(name: string, guard: QuerySource): void {

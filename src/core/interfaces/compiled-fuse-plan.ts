@@ -5,6 +5,10 @@ export interface CompiledFusePlan<TArgs extends readonly unknown[], TResult> {
   readonly targetName: string;
   readonly sourceLocation?: string;
   readonly maxStages?: number;
+  readonly stageAllowance?: {
+    readonly additionalTrips: number;
+    readonly reason: string;
+  };
   readonly hasWrites: boolean;
   execute(thisArg: unknown, args: TArgs, helper: FuseRuntimeHelper): Promise<TResult>;
 }

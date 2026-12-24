@@ -21,7 +21,8 @@
     "./hono": "./src/http/hono/index.ts",
     "./itty": "./src/http/itty/index.ts",
     "./express": "./src/http/express/index.ts",
-    "./compiler": "./src/compiler/index.ts"
+    "./compiler": "./src/compiler/index.ts",
+    "./register": "./src/compiler/register.ts"
   },
   "engines": {
     "node": ">=22"

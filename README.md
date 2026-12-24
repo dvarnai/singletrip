@@ -106,9 +106,9 @@ app.post("/api/deals", async (c) => {
 });
 ```
 
-### Style C: Sequential `async/await` Fusion (`@fused` & `"use singletrip"` + `singletrip/compiler`)
+### Style C: Sequential `async/await` Fusion (`@fused`, `"use singletrip"`, `singletrip/compiler`, & `singletrip/register`)
 
-Enable `singleTripVitePlugin()` or `singleTripEsbuildPlugin()` from `singletrip/compiler` and write normal sequential `READ -> JS CHECK -> DEPENDENT READ -> WRITE` TypeScript—compiled automatically into **1 atomic Guarded CTE round trip**:
+Enable `singleTripVitePlugin()` / `singleTripEsbuildPlugin()` from `singletrip/compiler`—or run plain Node.js with `node --import singletrip/register server.ts` (zero bundler required)—and write normal sequential `READ -> JS CHECK -> DEPENDENT READ -> WRITE` TypeScript with IoC-injected or parameter sessions, compiled automatically into **1 atomic Guarded CTE round trip**:
 
 ```ts
 import { eq, sql } from "drizzle-orm";
@@ -148,7 +148,7 @@ export class BillingService {
 
 - `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
 - `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
-- `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
+- `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `tryDiscoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, IoC/parameter session discovery, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
 - `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
 - `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`.
 
@@ -175,10 +175,10 @@ export class BillingService {
 - `singletrip/itty`: `createIttySingleTrip`, `singleTripIttyErrorHandler`.
 - `singletrip/express`: `createExpressSingleTrip`, `singleTripExpressErrorHandler`.
 
-### `singletrip/compiler` (Build-Time Cross-`await` AST Compiler & Bundler Plugins)
+### `singletrip/compiler` & `singletrip/register` (Cross-`await` AST Compiler, Bundler Plugins, & Node Loader Hook)
 
-- `transformSingleTripFused` — Syntactic TypeScript AST transform lowering `@fused` classes/methods and `"use singletrip"` functions/files into 1-RTT CTE plans.
-- `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin` — Zero-dependency bundler plugins for Vite/Vitest, esbuild/Cloudflare `wrangler`, and Rollup.
+- `singletrip/compiler`: `transformSingleTripFused`, `singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`, `registerSingleTripHooks`.
+- `singletrip/register`: Zero-bundler Node.js ESM `--import` hook (`node --import singletrip/register server.ts`, also re-exporting `registerSingleTripHooks`) that compiles `@fused` Stage-3 classes and `"use singletrip"` `.ts`/`.js` modules on import via `module.registerHooks`.
 
 ---
 

@@ -62,7 +62,13 @@ export class DealCheckoutService {
 }
 ```
 
-- **Automatic `session` Discovery (`discoverFuseCoordinator`):** Resolves the active `SingleTripSession` automatically from method arguments (including destructured `{ session }` parameters) or `this.session`.
+- **Automatic IoC, Property, & Lazy `session` Discovery (`discoverFuseCoordinator` / `tryDiscoverFuseCoordinator`):**
+  Resolves the active `SingleTripCoordinator` automatically with **zero `session` method parameters required**:
+  1. **Any IoC-injected property on `this`** (regardless of field name—e.g., `private readonly dbContext: AppSession`, `private readonly session: AppSession`, etc.).
+  2. **IoC-injected `db` or `pg` client/pool** (`private readonly db: DrizzleDb` or `private readonly pg: SingleTripPgClient`—even when `SingleTripSession` itself is never injected into the service!).
+  3. **Transitive IoC-injected repositories or collaborating services** (`private readonly memberRepo: MemberRepository`—discovered up to 3 object-graph levels deep on `this`).
+  4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
+  5. **Direct or destructured method arguments** (`session` or `{ session }`).
 - **Re-Entrant Service Composition:** If an outer `@fused` method `await`s an inner `@fused` helper/service method on the same `session`, the inner method joins the outer CTE plan rather than flushing early—executing the entire call graph in **1 wire round trip**.
 - **Deterministic Memoization:** Calls to `generateUuidV7()`, `randomUUID()`, `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
 
@@ -139,6 +145,18 @@ await build({
 ### Rollup & Programmatic Transform (`singleTripRollupPlugin` & `transformSingleTripFused`)
 
 `singletrip/compiler` also exports `singleTripRollupPlugin(options)` for Rollup pipelines and `transformSingleTripFused(code, options)` for custom build scripts.
+
+### Plain Node.js Without a Bundler (`singletrip/register`)
+
+For Node.js servers, CLIs, or scripts that do **not** use Vite, esbuild, or Rollup (Node.js >= 22.15), load `singletrip/register` via `--import` (or call `registerSingleTripHooks()` programmatically):
+
+```bash
+node --import singletrip/register src/server.ts
+# Also works alongside tsx or compiled .js files:
+tsx --import singletrip/register src/server.ts
+```
+
+`singletrip/register` uses Node's built-in synchronous `module.registerHooks` API to transform `@fused` Stage-3 classes and `"use singletrip"` modules on import—including transpiling TypeScript Stage-3 decorators automatically so stock `node` runs `.ts` files directly with zero build step.
 
 If a `@fused` method runs _without_ compile-time transformation (for example in an ad-hoc `tsx` CLI script), it throws `UntransformedFuseError` by default so missing bundler configuration is caught immediately; pass `@fused({ untransformed: "staged", maxStages: 3 })` to opt into automatic staged budget fallback outside the bundler.
 

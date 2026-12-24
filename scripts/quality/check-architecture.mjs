@@ -25,6 +25,7 @@ const PUBLIC_ENTRYPOINTS = [
   "src/http/itty/index.ts",
   "src/http/express/index.ts",
   "src/compiler/index.ts",
+  "src/compiler/register.ts",
 ];
 
 function isTypeOwner(file) {

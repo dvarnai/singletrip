@@ -282,7 +282,7 @@ export function transformSingleTripFused(
     return { code, transformed: false, diagnostics: [] };
   }
 
-  const importHeader = `import { discoverFuseCoordinator as __stDiscoverCoord, executeCompiledFusePlan as __stExecFuse, fuseGuard as __stGuard } from ${JSON.stringify(runtimeImport)};\n`;
+  const importHeader = `import { executeCompiledFusePlan as __stExecFuse, fuseGuard as __stGuard } from ${JSON.stringify(runtimeImport)};\n`;
   const firstStmt = sourceFile.statements[0];
   const insertOffset =
     fileDirectiveMaxStages !== null && firstStmt ? firstStmt.getEnd() + 1 : 0;

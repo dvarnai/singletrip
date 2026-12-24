@@ -1,11 +1,16 @@
 import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
+import {
+  discoverFuseCoordinator,
+  runWithAmbientFuseSlot,
+  tryDiscoverFuseCoordinator,
+} from "./fuse-coordinator-discovery.ts";
 import type { CompiledFusePlan } from "./interfaces/compiled-fuse-plan.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { FuseRuntimeHelper } from "./interfaces/fuse-runtime-helper.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
 import { normalizeQuerySource } from "./query-source.ts";
-import { SingleTripCoordinator } from "./single-trip-coordinator.ts";
+import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
 import { createCteRowRef, createCteSymbolicResult } from "./symbolic-cte-proxy.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { FuseGuardAst } from "./types/fuse-guard-ast.ts";
@@ -235,46 +240,80 @@ class ActiveFusePlanSession implements FuseInterceptor {
   }
 }
 
-function extractCoordinatorFromValue(candidate: unknown): SingleTripCoordinator | null {
-  if (candidate instanceof SingleTripCoordinator) {
-    return candidate;
-  }
-  if (typeof candidate !== "object" || candidate === null) {
-    return null;
-  }
-  const maybeSession = candidate as { readonly coordinator?: unknown };
-  if (maybeSession.coordinator instanceof SingleTripCoordinator) {
-    return maybeSession.coordinator;
-  }
-  return null;
-}
+export { discoverFuseCoordinator, tryDiscoverFuseCoordinator };
 
-export function discoverFuseCoordinator(
+async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResult>(
+  coordinator: SingleTripCoordinator,
+  fuseSession: ActiveFusePlanSession,
   thisArg: unknown,
-  args: readonly unknown[],
-): SingleTripCoordinator {
-  for (const arg of args) {
-    const direct = extractCoordinatorFromValue(arg);
-    if (direct) {
-      return direct;
-    }
+  args: TArgs,
+  plan: CompiledFusePlan<TArgs, TResult>,
+): Promise<TResult> {
+  const pendingContextGuards = coordinator.collectPendingContextGuards();
+  if (fuseSession.steps.length === 0 && pendingContextGuards.length === 0) {
+    fuseSession.setReplayRows({});
+    return plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
   }
-  const fromThisDirect = extractCoordinatorFromValue(thisArg);
-  if (fromThisDirect) {
-    return fromThisDirect;
-  }
-  if (typeof thisArg === "object" && thisArg !== null && "session" in thisArg) {
-    const nested = extractCoordinatorFromValue(
-      (thisArg as { readonly session?: unknown }).session,
-    );
-    if (nested) {
-      return nested;
-    }
-  }
-  throw new Error(
-    "Could not locate a SingleTripSession on @fused / 'use singletrip' target. " +
-      "Pass session as an argument or store it on this.session.",
+
+  const contextGuardEntries: FuseGuardEntry[] = pendingContextGuards.map(
+    (guard, idx) => ({
+      id: `_st_ctx_${String(idx)}_${guard.name}`,
+      rawQuery: guard.query,
+    }),
   );
+  const contextGuardIdToName = new Map<string, string>(
+    pendingContextGuards.map((guard, idx) => [
+      `_st_ctx_${String(idx)}_${guard.name}`,
+      guard.name,
+    ]),
+  );
+
+  const lastCtxGuardId = contextGuardEntries.at(-1)?.id;
+  const patchedSteps: FuseStepEntry[] = lastCtxGuardId
+    ? fuseSession.steps.map((step) =>
+        step.gateOnGuardId ? step : { ...step, gateOnGuardId: lastCtxGuardId },
+      )
+    : fuseSession.steps;
+
+  const fullGuards = [...contextGuardEntries, ...fuseSession.guards];
+  const fullSequence: FuseSequenceItem[] = [
+    ...contextGuardEntries.map((entry): FuseSequenceItem => ({
+      type: "guard",
+      id: entry.id,
+    })),
+    ...fuseSession.sequence,
+  ];
+
+  const runUnified = () =>
+    coordinator.executeUnifiedFusePlan({
+      ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
+      steps: patchedSteps,
+      guards: fullGuards,
+      sequence: fullSequence,
+    });
+
+  const response = plan.stageAllowance
+    ? await coordinator.withAdditionalBudget(
+        plan.stageAllowance.additionalTrips,
+        plan.stageAllowance.reason,
+        runUnified,
+      )
+    : await runUnified();
+
+  const failedContextNames = response.failedGuards
+    .map((id) => contextGuardIdToName.get(id))
+    .filter((name): name is string => name !== undefined);
+
+  if (failedContextNames.length > 0) {
+    throw new GuardRejectedError(failedContextNames);
+  }
+
+  if (pendingContextGuards.length > 0 && response.ok) {
+    coordinator.markContextGuardsVerified();
+  }
+
+  fuseSession.setReplayRows(response.stepRows);
+  return plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
 }
 
 export async function executeCompiledFusePlan<TArgs extends readonly unknown[], TResult>(
@@ -282,78 +321,78 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
   args: TArgs,
   plan: CompiledFusePlan<TArgs, TResult>,
 ): Promise<TResult> {
-  const coordinator = discoverFuseCoordinator(thisArg, args);
-  const existingSession = coordinator.activeFuseInterceptor as
-    ActiveFusePlanSession | undefined;
+  const eagerCoordinator = tryDiscoverFuseCoordinator(thisArg, args);
 
-  if (existingSession) {
-    const nestedScope = `${plan.targetName}:${String(existingSession.steps.length)}`;
-    return plan.execute(thisArg, args, existingSession.createHelper(nestedScope));
+  if (eagerCoordinator) {
+    const existingSession = eagerCoordinator.activeFuseInterceptor as
+      ActiveFusePlanSession | undefined;
+    if (existingSession) {
+      const nestedScope = `${plan.targetName}:${String(existingSession.steps.length)}`;
+      return plan.execute(thisArg, args, existingSession.createHelper(nestedScope));
+    }
+
+    const fuseSession = new ActiveFusePlanSession(eagerCoordinator);
+    eagerCoordinator.setFuseInterceptor(fuseSession);
+    try {
+      await plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
+      return await flushAndReplayFuseSession(
+        eagerCoordinator,
+        fuseSession,
+        thisArg,
+        args,
+        plan,
+      );
+    } finally {
+      eagerCoordinator.setFuseInterceptor(undefined);
+    }
   }
 
-  const fuseSession = new ActiveFusePlanSession(coordinator);
-  coordinator.setFuseInterceptor(fuseSession);
+  let lazilyBoundCoordinator: SingleTripCoordinator | undefined;
+  let lazilyBoundSession: ActiveFusePlanSession | undefined;
 
-  try {
-    await plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
+  return runWithAmbientFuseSlot(
+    {
+      bindCoordinator: (rawCoord: unknown) => {
+        const coord = rawCoord as SingleTripCoordinator;
+        if (!lazilyBoundCoordinator) {
+          lazilyBoundCoordinator = coord;
+          lazilyBoundSession = new ActiveFusePlanSession(coord);
+          coord.setFuseInterceptor(lazilyBoundSession);
+        }
+        return lazilyBoundSession;
+      },
+    },
+    async () => {
+      try {
+        const ambientHelper: FuseRuntimeHelper = {
+          get isCapturing(): boolean {
+            return lazilyBoundSession ? lazilyBoundSession.mode === "capture" : true;
+          },
+          registerGuard: (hintName, buildAst) => {
+            lazilyBoundSession
+              ?.createHelper(plan.targetName)
+              .registerGuard(hintName, buildAst);
+          },
+          memo: (slotKey, compute) =>
+            lazilyBoundSession
+              ? lazilyBoundSession.createHelper(plan.targetName).memo(slotKey, compute)
+              : compute(),
+        };
 
-    const pendingContextGuards = coordinator.collectPendingContextGuards();
-    if (fuseSession.steps.length === 0 && pendingContextGuards.length === 0) {
-      fuseSession.setReplayRows({});
-      return await plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
-    }
-
-    const contextGuardEntries: FuseGuardEntry[] = pendingContextGuards.map(
-      (guard, idx) => ({
-        id: `_st_ctx_${String(idx)}_${guard.name}`,
-        rawQuery: guard.query,
-      }),
-    );
-    const contextGuardIdToName = new Map<string, string>(
-      pendingContextGuards.map((guard, idx) => [
-        `_st_ctx_${String(idx)}_${guard.name}`,
-        guard.name,
-      ]),
-    );
-
-    const lastCtxGuardId = contextGuardEntries.at(-1)?.id;
-    const patchedSteps: FuseStepEntry[] = lastCtxGuardId
-      ? fuseSession.steps.map((step) =>
-          step.gateOnGuardId ? step : { ...step, gateOnGuardId: lastCtxGuardId },
-        )
-      : fuseSession.steps;
-
-    const fullGuards = [...contextGuardEntries, ...fuseSession.guards];
-    const fullSequence: FuseSequenceItem[] = [
-      ...contextGuardEntries.map((entry): FuseSequenceItem => ({
-        type: "guard",
-        id: entry.id,
-      })),
-      ...fuseSession.sequence,
-    ];
-
-    const response = await coordinator.executeUnifiedFusePlan({
-      ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
-      steps: patchedSteps,
-      guards: fullGuards,
-      sequence: fullSequence,
-    });
-
-    const failedContextNames = response.failedGuards
-      .map((id) => contextGuardIdToName.get(id))
-      .filter((name): name is string => name !== undefined);
-
-    if (failedContextNames.length > 0) {
-      throw new GuardRejectedError(failedContextNames);
-    }
-
-    if (pendingContextGuards.length > 0 && response.ok) {
-      coordinator.markContextGuardsVerified();
-    }
-
-    fuseSession.setReplayRows(response.stepRows);
-    return await plan.execute(thisArg, args, fuseSession.createHelper(plan.targetName));
-  } finally {
-    coordinator.setFuseInterceptor(undefined);
-  }
+        const captureReturn = await plan.execute(thisArg, args, ambientHelper);
+        if (!lazilyBoundCoordinator || !lazilyBoundSession) {
+          return captureReturn;
+        }
+        return await flushAndReplayFuseSession(
+          lazilyBoundCoordinator,
+          lazilyBoundSession,
+          thisArg,
+          args,
+          plan,
+        );
+      } finally {
+        lazilyBoundCoordinator?.setFuseInterceptor(undefined);
+      }
+    },
+  );
 }

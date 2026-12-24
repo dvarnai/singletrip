@@ -9,6 +9,7 @@ export { fuseGuard } from "./core/fuse-guard-builders.ts";
 export {
   discoverFuseCoordinator,
   executeCompiledFusePlan,
+  tryDiscoverFuseCoordinator,
 } from "./core/fuse-plan-runner.ts";
 export { fused } from "./core/fused.ts";
 export {
