@@ -6,7 +6,7 @@ import { extractCteStepId } from "../../core/symbolic-cte-proxy.ts";
 import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
 import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
-import { classifyPgStatement, summarizePgLabel } from "./pg-sql-classifier.ts";
+import { describePgStatement } from "./pg-sql-classifier.ts";
 import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
 import type { PgQueryConfig } from "./types/pg-query-config.ts";
 import type { PgQueryResult } from "./types/pg-query-result.ts";
@@ -141,13 +141,12 @@ export class SingleTripPgClient {
   }
 
   private async executeConfig<TRow>(config: PgQueryConfig): Promise<PgQueryResult<TRow>> {
-    const statementKind = classifyPgStatement(config.text);
+    const { kind: statementKind, label } = describePgStatement(config.text);
     if (statementKind === "transaction-control") {
       throw new InteractiveTransactionForbiddenError();
     }
 
     const params = config.values ?? [];
-    const label = summarizePgLabel(config.text);
     const resultMode = config.rowMode === "array" ? "array" : "object";
     const verb = normalizePgCommand(label.split(":")[0]?.toUpperCase() ?? "SELECT");
 

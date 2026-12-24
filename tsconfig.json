@@ -4,6 +4,11 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "paths": {
+      "singletrip": ["./src/index.ts"],
+      "singletrip/pg": ["./src/connectors/pg/index.ts"],
+      "singletrip/drizzle": ["./src/orm/drizzle/index.ts"]
+    },
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,

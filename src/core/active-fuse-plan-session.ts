@@ -61,6 +61,10 @@ export class ActiveFusePlanSession implements FuseInterceptor {
     return this.boundCoordinator;
   }
 
+  public get active(): boolean {
+    return !this.released;
+  }
+
   public bindCoordinator(candidate: unknown): this | undefined {
     if (this.released || (this.boundCoordinator && candidate !== this.boundCoordinator)) {
       return undefined;

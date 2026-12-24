@@ -16,6 +16,7 @@ export { UnsupportedCapabilityError } from "./core/errors/unsupported-capability
 export { UntransformedFuseError } from "./core/errors/untransformed-fuse-error.ts";
 export { fuseGuard } from "./core/fuse-guard-builders.ts";
 export {
+  assertStandaloneFusePlan,
   discoverFuseCoordinator,
   executeCompiledFusePlan,
   tryDiscoverFuseCoordinator,

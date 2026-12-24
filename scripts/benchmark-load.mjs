@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import pg from "pg";
 import { adaptNodePgPool } from "singletrip/pg";
-import { readContainerCpuMs, readOptions, runLoad } from "./benchmarks/load.mjs";
+import {
+  checkPostBudget,
+  PostDispatchBudgetExceeded,
+  readContainerCpuMs,
+  readOptions,
+  runLoad,
+} from "./benchmarks/load.mjs";
 import { readCount, strategies } from "./benchmarks/read-strategies.mjs";
 
 // Generate the same deterministic fixture on every connection. No application
@@ -50,6 +56,7 @@ async function compare(pool, container, options, poolSize) {
         ...metrics,
       }),
     );
+    checkPostBudget(metrics, options.maxPostMs);
   }
 }
 
@@ -98,12 +105,14 @@ try {
 if (options) {
   try {
     await benchmark(options);
-  } catch {
+  } catch (error) {
     // A driver or URL parser error can contain remote connection details.
     console.error(
-      options.target === "remote"
-        ? "Remote benchmark failed. Check connectivity, pool limits and result equivalence."
-        : "Local benchmark failed. Check Docker access, pool limits and result equivalence.",
+      error instanceof PostDispatchBudgetExceeded
+        ? error.message
+        : options.target === "remote"
+          ? "Remote benchmark failed. Check connectivity, pool limits and result equivalence."
+          : "Local benchmark failed. Check Docker access, pool limits and result equivalence.",
     );
     process.exitCode = 1;
   }

@@ -2,6 +2,7 @@ import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
 import {
   databaseOperation,
+  isKyselyUpdate,
   isPromiseAll,
   isDirectOperation,
   isLiteralBatch,
@@ -12,11 +13,10 @@ import {
   isBarrierStatement,
   isReplayable,
 } from "./replay-annotations.ts";
+import { declaration, importedFrom, isGlobal } from "./local-bindings.ts";
 import {
-  importedFrom,
   isCollectionProjection,
   isCurrentDate,
-  isGlobal,
   isMemoizedCall,
 } from "./replay-bindings.ts";
 
@@ -73,8 +73,8 @@ function isExpressionBuilder(node: ts.CallExpression): boolean {
   if (!fn || !ts.isArrowFunction(fn)) {
     return false;
   }
-  const arg = fn.parameters[0]?.name;
-  if (!arg || !ts.isIdentifier(arg) || arg.text !== target.text) {
+  const arg = fn.parameters[0];
+  if (!arg || !ts.isIdentifier(arg.name) || declaration(target) !== arg) {
     return false;
   }
   const parent = fn.parent;
@@ -82,7 +82,8 @@ function isExpressionBuilder(node: ts.CallExpression): boolean {
     ts.isCallExpression(parent) &&
     ts.isPropertyAccessExpression(parent.expression) &&
     parent.expression.name.text === "set" &&
-    databaseOperation(parent) === "write"
+    databaseOperation(parent) === "write" &&
+    isKyselyUpdate(parent)
   );
 }
 
@@ -223,7 +224,7 @@ function checkInvocation(
       source,
       'Call to "' +
         callName(target) +
-        '" may run twice during capture and replay. Mark this call /* @singletrip-replayable */ only if safe to repeat. ' +
+        '" may run twice during capture and replay. For queries use a typed session proxy. Mark this call /* @singletrip-replayable */ only if safe to repeat. ' +
         "Move effects outside fusion or put them in a separate /* @singletrip-barrier */ statement.",
     );
   }

@@ -1,0 +1,255 @@
+import { describe, expect, it, vi } from "vitest";
+import { transformSingleTripFused } from "../../src/compiler/index.ts";
+import {
+  executeCompiledFusePlan,
+  fused,
+  SingleTripCoordinator,
+  UnfusableBarrierError,
+} from "../../src/index.ts";
+import type { UnifiedFusePlanSpec } from "../../src/index.ts";
+
+function request() {
+  const dispatch = vi.fn((plan: UnifiedFusePlanSpec) =>
+    Promise.resolve({
+      ok: true,
+      failedGuards: [],
+      stepRows: Object.fromEntries(plan.steps.map((step) => [step.id, []])),
+    }),
+  );
+  const coordinator = new SingleTripCoordinator({
+    dialectName: "test",
+    capabilities: {
+      supportsReadFusion: true,
+      supportsAtomicMutationPlan: false,
+      supportsReturning: false,
+      supportsUnifiedFusePlan: true,
+    },
+    executeUnifiedPlan: dispatch,
+    executeReadBatch() {
+      throw new Error("Expected a compiled read");
+    },
+    executeMutationPlan() {
+      throw new Error("Unexpected mutation");
+    },
+  });
+  const effect = vi.fn(() => Promise.resolve("sent"));
+  const service = new Workflow(coordinator, effect);
+  return { coordinator, dispatch, effect, service };
+}
+
+function read(coordinator: SingleTripCoordinator) {
+  return coordinator.enqueueRead({
+    label: "lookup",
+    payload: { sql: "SELECT 1 WHERE FALSE", params: [] },
+    decodeRows: (rows) => rows,
+  });
+}
+
+// Private fields force late binding through the ambient plan.
+class Workflow {
+  readonly #coordinator: SingleTripCoordinator;
+  readonly #notify: () => Promise<string>;
+
+  public constructor(coordinator: SingleTripCoordinator, notify: () => Promise<string>) {
+    this.#coordinator = coordinator;
+    this.#notify = notify;
+  }
+
+  @fused
+  public async barrierOnly() {
+    return await /* @singletrip-barrier */ this.#notify();
+  }
+
+  @fused
+  public async leading() {
+    await /* @singletrip-barrier */ this.#notify();
+    return await /* @singletrip-replayable */ read(this.#coordinator);
+  }
+
+  @fused({ maxStages: 2 })
+  public async between() {
+    await /* @singletrip-replayable */ read(this.#coordinator);
+    await /* @singletrip-barrier */ this.#notify();
+    return await /* @singletrip-replayable */ read(this.#coordinator);
+  }
+
+  @fused
+  public async trailing() {
+    const rows = await /* @singletrip-replayable */ read(this.#coordinator);
+    await /* @singletrip-barrier */ this.#notify();
+    return rows;
+  }
+
+  @fused
+  public async beforeBinding() {
+    return await /* @singletrip-replayable */ this.barrierOnly();
+  }
+}
+
+async function duringCapture(
+  coordinator: SingleTripCoordinator,
+  inner: () => Promise<unknown>,
+) {
+  "use singletrip";
+  await /* @singletrip-replayable */ read(coordinator);
+  return await /* @singletrip-replayable */ inner();
+}
+
+async function duringReplay(
+  coordinator: SingleTripCoordinator,
+  inner: () => Promise<unknown>,
+) {
+  "use singletrip";
+  const rows = await /* @singletrip-replayable */ read(coordinator);
+  if (rows.length === 0) {
+    return /* @singletrip-replayable */ inner();
+  }
+  return rows;
+}
+
+async function notifyThenRead(
+  coordinator: SingleTripCoordinator,
+  notify: () => Promise<string>,
+) {
+  "use singletrip";
+  await /* @singletrip-barrier */ notify();
+  return await /* @singletrip-replayable */ read(coordinator);
+}
+
+async function updateLocal(coordinator: SingleTripCoordinator) {
+  "use singletrip: maxStages=2";
+  let local = 0;
+  let { value: offset } = { value: 2 };
+  const first = await /* @singletrip-replayable */ read(coordinator);
+  /* @singletrip-barrier */ local++;
+  /* @singletrip-barrier */ offset += local;
+  const second = await /* @singletrip-replayable */ read(coordinator);
+  return { local, offset, first, second };
+}
+
+function gate() {
+  let release: () => void = () => undefined;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { release, pending };
+}
+
+describe("Compiled barriers must run outside any active plan", () => {
+  it("carries a barrier's changes to mutable bindings into the next stage", async () => {
+    const { coordinator, dispatch } = request();
+    await expect(updateLocal(coordinator)).resolves.toEqual({
+      local: 1,
+      offset: 3,
+      first: [],
+      second: [],
+    });
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(coordinator.metrics().roundTripsUsed).toBe(2);
+  });
+
+  it("preserves var and const declarations when exporting stage results", () => {
+    const { code } = transformSingleTripFused(`
+      async function load() {
+        "use singletrip";
+        var [count] = [0];
+        const rows = await /* @singletrip-replayable */ read();
+        /* @singletrip-barrier */ count++;
+        return { count, rows };
+      }
+    `);
+    expect(code).toContain("var { count } = __stStage0;");
+    expect(code).toContain("const { rows } = __stStage0;");
+  });
+
+  for (const [phase, outer, trips] of [
+    ["capture", duringCapture, 0],
+    ["replay", duringReplay, 1],
+  ] as const) {
+    it.each(["barrierOnly", "leading", "between", "trailing"] as const)(
+      `blocks %s during ${phase} before any nested work`,
+      async (method) => {
+        const { coordinator, dispatch, effect, service } = request();
+        await expect(outer(coordinator, () => service[method]())).rejects.toThrow(
+          /nested-fuse-barriers\.test\.ts:\d+: .*outermost/u,
+        );
+        expect(effect).not.toHaveBeenCalled();
+        expect(dispatch).toHaveBeenCalledTimes(trips);
+        expect(coordinator.metrics().roundTripsUsed).toBe(trips);
+        expect(coordinator.isInsideFusePlan).toBe(false);
+      },
+    );
+
+    it(`blocks a nested method with a different coordinator during ${phase}`, async () => {
+      const first = request();
+      const other = request();
+      await expect(
+        outer(first.coordinator, () => notifyThenRead(other.coordinator, other.effect)),
+      ).rejects.toBeInstanceOf(UnfusableBarrierError);
+      expect(first.dispatch).toHaveBeenCalledTimes(trips);
+      expect(other.dispatch).not.toHaveBeenCalled();
+      expect(other.effect).not.toHaveBeenCalled();
+      expect(other.coordinator.isInsideFusePlan).toBe(false);
+    });
+  }
+
+  it("blocks barriers before the outer plan has bound a coordinator", async () => {
+    const { service, effect, dispatch } = request();
+    await expect(service.beforeBinding()).rejects.toBeInstanceOf(UnfusableBarrierError);
+    expect(effect).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["barrierOnly", 0],
+    ["leading", 1],
+    ["between", 2],
+    ["trailing", 1],
+  ] as const)("runs %s once at the top level", async (method, trips) => {
+    const { service, effect, dispatch, coordinator } = request();
+    const result = await service[method]();
+    expect(result).toEqual(trips === 0 ? "sent" : []);
+    expect(effect).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(trips);
+    expect(coordinator.metrics().roundTripsUsed).toBe(trips);
+  });
+
+  it("isolates overlapping calls and restores context when joining through a coordinator", async () => {
+    const first = request();
+    const other = request();
+    const pause = gate();
+    const active = executeCompiledFusePlan(undefined, [first.coordinator], {
+      targetName: "paused",
+      hasWrites: false,
+      execute: () => pause.pending,
+    });
+    try {
+      await expect(
+        notifyThenRead(first.coordinator, first.effect),
+      ).rejects.toBeInstanceOf(UnfusableBarrierError);
+      await expect(
+        duringCapture(first.coordinator, () => first.service.barrierOnly()),
+      ).rejects.toBeInstanceOf(UnfusableBarrierError);
+      await expect(notifyThenRead(other.coordinator, other.effect)).resolves.toEqual([]);
+      expect(other.effect).toHaveBeenCalledTimes(1);
+      expect(first.effect).not.toHaveBeenCalled();
+    } finally {
+      pause.release();
+      await active;
+    }
+  });
+
+  it("ignores an inherited async context after its plan has released", async () => {
+    const { service, effect } = request();
+    const pause = gate();
+    const result = await executeCompiledFusePlan(undefined, [], {
+      targetName: "beforeRelease",
+      hasWrites: false,
+      execute: () =>
+        Promise.resolve({ later: pause.pending.then(() => service.barrierOnly()) }),
+    });
+    pause.release();
+    await expect(result.later).resolves.toBe("sent");
+    expect(effect).toHaveBeenCalledTimes(1);
+  });
+});

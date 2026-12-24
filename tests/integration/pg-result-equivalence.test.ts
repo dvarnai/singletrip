@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createPgSession } from "../../src/connectors/pg/index.ts";
-import type { PgSingleTripSession } from "../../src/connectors/pg/index.ts";
+import type { PgSingleTripSession } from "singletrip/pg";
 import { usePostgres } from "../fixtures/postgres.ts";
 import { RecordingPgClient } from "../fixtures/recording-pg-client.ts";
 
@@ -156,6 +156,44 @@ describe("PostgreSQL result equivalence", () => {
     expect(zero.rows).toEqual([]);
     expect(client.queries).toHaveLength(1);
   });
+
+  it.each(["array", "object"] as const)(
+    "reads adjacent records with quoted delimiters and embedded newlines in %s mode",
+    async (mode) => {
+      const values = [
+        [
+          null,
+          "",
+          ")",
+          "a)(b",
+          ")(\n",
+          "\r\ncomma,space",
+          '"quoted"',
+          "\\\\",
+          "🙂雪",
+          "wide".repeat(4096),
+          special,
+        ],
+      ];
+      const query = {
+        text: 'SELECT n, v AS "two\nlines", v AS copy, null::text AS blank FROM unnest($1::text[]) WITH ORDINALITY AS data(v, n) ORDER BY n',
+        values,
+        ...(mode === "array" ? { rowMode: mode } : {}),
+      };
+      const reference = await requirePool().query(query);
+      const { client, db } = setup();
+      const [result, empty, zeroColumns] = await Promise.all([
+        db.query(query),
+        db.query("SELECT NULL AS value WHERE false"),
+        db.query("SELECT FROM generate_series(1,2)"),
+      ]);
+      expect(result.rows).toStrictEqual(reference.rows);
+      expect(empty.rows).toStrictEqual([]);
+      expect(zeroColumns.rows).toStrictEqual([{}, {}]);
+      expect(client.queries).toHaveLength(1);
+      expect(client.queries[0]?.text).toContain("string_agg(ROW(");
+    },
+  );
 
   it("preserves duplicate names and nulls by position in array mode", async () => {
     const config = {

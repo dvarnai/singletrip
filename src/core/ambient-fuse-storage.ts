@@ -23,5 +23,7 @@ export function runWithAmbientFuseSlot<TResult>(
 }
 
 export function getAmbientFuseSlot(): AmbientFuseSlot | undefined {
-  return AMBIENT_FUSE_STORAGE.getStore();
+  // Detached async work can inherit a slot and resume after the plan has ended.
+  const slot = AMBIENT_FUSE_STORAGE.getStore();
+  return slot?.active ? slot : undefined;
 }

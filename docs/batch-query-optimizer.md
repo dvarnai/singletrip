@@ -174,7 +174,7 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 ## Guardrails: Where `singletrip` Defers to PostgreSQL `pg_statistic`
 
 1. **No Intra-Query `JOIN` Reordering or Index Hints:** Static schema metadata lacks value histograms, Most-Common-Values skew, and table cardinality (`pg_statistic`). Single-query join order and index selection remain 100% owned by PostgreSQL's cost-based planner.
-2. **Bounded guard reuse.** Pass 2 shares only reads bounded to one row. The typed result envelope still materializes its inputs. Keep result sets small.
+2. **Bounded guard reuse.** Pass 2 shares only reads bounded to one row. The planner skips guard reuse entirely for batches without guards. The typed result envelope still materializes its inputs. Each batched proxy read returns one metadata header followed by adjacent PostgreSQL records. Parser selection stays local to each caller after result routing. Keep result sets small.
 
 ---
 

@@ -1,6 +1,7 @@
 import { ActiveFusePlanSession } from "./active-fuse-plan-session.ts";
 import { getAmbientFuseSlot } from "./ambient-fuse-storage.ts";
 import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
+import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import {
   discoverFuseCoordinator,
   runWithAmbientFuseSlot,
@@ -13,6 +14,25 @@ import type { FuseGuardEntry } from "./types/fuse-guard-entry.ts";
 import type { FuseSequenceItem } from "./types/fuse-sequence-item.ts";
 
 export { discoverFuseCoordinator, tryDiscoverFuseCoordinator };
+
+/** Generated before any statement in a function that requires a stage boundary. */
+export function assertStandaloneFusePlan(
+  thisArg: unknown,
+  args: readonly unknown[],
+  plan: { readonly marker: "__singletrip_compiled__"; readonly sourceLocation: string },
+): void {
+  // A nested service can hide its session or receive a different coordinator.
+  // Check the caller's context first, even before its first database operation.
+  if (
+    getAmbientFuseSlot() ||
+    tryDiscoverFuseCoordinator(thisArg, args)?.activeFuseInterceptor
+  ) {
+    throw new UnfusableBarrierError(
+      plan.sourceLocation,
+      "A barrier or multi-stage method cannot run during capture or replay. Move the stage boundary to the outermost workflow.",
+    );
+  }
+}
 
 async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResult>(
   coordinator: SingleTripCoordinator,
@@ -90,7 +110,11 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
     ? eagerCoordinator.activeFuseInterceptor
     : getAmbientFuseSlot();
   if (existingSession instanceof ActiveFusePlanSession) {
-    return plan.execute(thisArg, args, existingSession.createHelper(plan.targetName));
+    // A concurrent call can join through its coordinator outside the original
+    // async context. Its descendants must still see the active plan.
+    return runWithAmbientFuseSlot(existingSession, () =>
+      plan.execute(thisArg, args, existingSession.createHelper(plan.targetName)),
+    );
   }
 
   // Allocate the plan before capture, even if a private field or a route-local

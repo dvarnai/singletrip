@@ -12,9 +12,10 @@ import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-comp
 import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
 import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
 import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
-import { parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
+import { parsePgReadRecords, parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
 
 const RAW_TEXT_TYPE_IDS = new Set<number>([
+  pg.types.builtins.TEXT,
   pg.types.builtins.TIMESTAMPTZ,
   pg.types.builtins.TIMESTAMP,
   pg.types.builtins.DATE,
@@ -158,7 +159,11 @@ export class PostgresConnector implements DatabaseConnector {
     const envelopeRow = (response.rows[0] as readonly unknown[] | undefined) ?? [];
 
     return items.map((item, index) => {
-      const decodedRows = parseJsonRowsPayload(envelopeRow[index], item);
+      const cell = envelopeRow[index];
+      const decodedRows =
+        item.driverOptions?.types === pgTextTypes && typeof cell === "string"
+          ? parsePgReadRecords(cell, item.resultMode ?? "object")
+          : parseJsonRowsPayload(cell, item);
       return item.decodeRows(decodedRows);
     });
   }

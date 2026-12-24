@@ -2,9 +2,9 @@ import { eq, inArray, sql } from "drizzle-orm";
 import { Kysely, PostgresDialect } from "kysely";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createPgSession } from "../../src/connectors/pg/index.ts";
-import { GuardRejectedError, fused, generateUuidV7 } from "../../src/index.ts";
+import { GuardRejectedError, fused, generateUuidV7 } from "singletrip";
 import { createDrizzlePgSession } from "../../src/orm/drizzle/index.ts";
-import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
+import type { DrizzlePgSession } from "singletrip/drizzle";
 import { MemberRepository } from "../fixtures/crm-repositories.ts";
 import {
   CRM_DDL,
@@ -54,7 +54,7 @@ function isEnterpriseCreditTier(credits: number, minimumRequired: number): boole
 class AuthHelperService {
   public async requireAdminMember(session: CrmDrizzleSession, actorId: string) {
     const repo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await repo.findById(actorId);
+    const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (!member) {
       throw /* @singletrip-replayable */ new CustomDomainError(401, "Member not found");
     }
@@ -164,7 +164,7 @@ class DealCheckoutService {
     payloadText: string,
   ) {
     const repo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await repo.findById(actorId);
+    const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (!member) {
       throw /* @singletrip-replayable */ new CustomDomainError(401, "Unknown actor");
     }
@@ -201,7 +201,7 @@ class IocCustomPropertyService {
     const repo = /* @singletrip-replayable */ new MemberRepository(
       this.injectedDbSession,
     );
-    const member = await repo.findById(actorId);
+    const member = await /* @singletrip-replayable */ repo.findById(actorId);
     if (member?.role !== "admin") {
       throw /* @singletrip-replayable */ new CustomDomainError(403, "Admin required");
     }
@@ -227,7 +227,7 @@ class IocRepoAndDbOnlyService {
   }
 
   public async loadOrgViaRepoAndDbOnly(actorId: string) {
-    const member = await this.memberRepo.findById(actorId);
+    const member = await /* @singletrip-replayable */ this.memberRepo.findById(actorId);
     if (!member) {
       throw /* @singletrip-replayable */ new CustomDomainError(404, "Missing member");
     }

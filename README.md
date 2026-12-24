@@ -46,7 +46,7 @@ Start with the session, `Promise.all` and the budget. This works best for small,
 
 Run `npm run benchmark:reads` in a checkout with Docker. It checks row equality and reports dispatches, median and p95 elapsed time for sequential `pg`, parallel `pg`, singletrip and one hand-written query. In one local PostgreSQL 16 run, three one-row reads with a simulated 35 ms delay per dispatch took 140, 47, 47 and 46 ms respectively at the median. With 500 rows per read and no delay they took 2.13, 1.07, 4.58 and 1.32 ms. Timer delays are approximate. These figures describe a single local run and cannot predict WAN or Hyperdrive performance under load.
 
-Run `npm run benchmark:load` to measure concurrent requests, pool checkout time, throughput, protocol bytes and local container CPU. The default target is a disposable local PostgreSQL container. See [the benchmark guide](./docs/benchmarking.md) for a measured comparison with one and four connections and the optional remote procedure.
+Run `npm run benchmark:load` to measure concurrent requests, preparation and result processing time, pool checkout, throughput, protocol bytes and client and local container CPU. The optional `--max-post-ms` checks the median time after the last driver response. Batched reads use a compact PostgreSQL record stream with a shared metadata header per result. The default target is a disposable local PostgreSQL container. See [the benchmark guide](./docs/benchmarking.md) for a measured comparison with one and four connections and the optional remote procedure.
 
 ## Contracts and limits
 
@@ -159,6 +159,8 @@ app.post("/api/deals", async (c) => {
 Use `singleTripVitePlugin()`, `singleTripEsbuildPlugin()`, `singleTripRollupPlugin()` or `node --import singletrip/register`. This example uses a Kysely instance bound to the session pool, as in Style A. The integration suite runs this function against PostgreSQL and checks the number of driver calls.
 
 ```ts
+import type { Kysely } from "kysely";
+
 async function kyselyDebitWithDirective(
   kysely: Kysely<KyselyDb>,
   dealId: string,
@@ -199,7 +201,10 @@ async function kyselyDebitWithDirective(
 - Use `await /* @singletrip-replayable */ lookup(session, id)` only when a helper can safely run during both symbolic capture and hydrated replay. This includes calls into your own nested fused services.
 - Move effects outside fusion or put `/* @singletrip-barrier */` before a separate statement that must run once. A barrier between two database stages needs `maxStages: 2`. A trailing barrier needs no extra trip.
 
-The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It checks local bindings for shadowed names. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
+- Import `PgSingleTripSession` from `singletrip/pg`, `DrizzlePgSession` from `singletrip/drizzle` or `Kysely` from `kysely` for typed query parameters. The compiler checks their declarations. A variable named `db`, a raw pool or a custom repository no longer grants permission to replay. Pass Kysely a pool bound to this session.
+- Keep mutations local to a stage. Assignments to parameters, captured state, properties and array elements are rejected. Move effects into the outermost workflow. A compiled function with a barrier or multiple stages throws if invoked during capture or replay, even through a marked helper.
+
+The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
 
 ## Public Exports Summary
 
@@ -212,7 +217,7 @@ The compiler recognizes supported query syntax, direct imports of common SQL hel
 - `SingleTripSession` (`GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`) — Request-scoped façade (`db`, `step`, `coordinator`, `addContextGuard`, `verifyContextGuards`, `readWithGuards`, `mutate`, `unwrap`, `coalesce`, `withAdditionalBudget`, `metrics`).
 - `SingleTripCoordinator`, `KeyCoalescer`, `CoalescingRepository`, `normalizeQuerySource` — Microtask quiescence scheduler, DataLoader deduplicator, ORM-agnostic base repository, and universal query normalizer (`{ sql, params }` | `.toSQL()` | `.compile()`).
 - `deduplicatePendingReads`, `computeReadItemDedupKey`, `adaptCanonicalAstRows`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `serializeParamValue`, `hasVolatileSqlFunction` — AST-canonical + lexical batch read deduplication (Pass 1), row/column remapping, and volatile SQL detection.
-- `fused`, `executeCompiledFusePlan`, `discoverFuseCoordinator`, `tryDiscoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, IoC/parameter session discovery, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
+- `fused`, `executeCompiledFusePlan`, `assertStandaloneFusePlan`, `discoverFuseCoordinator`, `tryDiscoverFuseCoordinator`, `fuseGuard`, `createCteColumnToken`, `createCteRowRef`, `createCteSymbolicResult`, `isCteColumnToken`, `extractCteStepId` — Cross-`await` `@fused` decorator, IoC/parameter session discovery, re-entrant plan runner, guard AST builders, and symbolic CTE token proxies.
 - `generateUuidV7` — Monotonic RFC 9562 UUIDv7 generator.
 - `unwrapGuardedOutcome`, `defaultGuardFailureMapper`, `GuardRejectedError`, `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError`, `UnsupportedCapabilityError`, `UnfusableBarrierError`, `UntransformedFuseError`.
 

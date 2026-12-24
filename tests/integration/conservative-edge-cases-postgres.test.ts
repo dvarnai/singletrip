@@ -6,13 +6,13 @@ import {
   injectPgWriteGuardPredicate,
   pgSql,
 } from "../../src/connectors/pg/index.ts";
-import { UnfusableBarrierError, fused, generateUuidV7 } from "../../src/index.ts";
+import { UnfusableBarrierError, fused, generateUuidV7 } from "singletrip";
 import {
   DrizzleSchemaMetadataProvider,
   createDrizzlePgSession,
   withDrizzle,
 } from "../../src/orm/drizzle/index.ts";
-import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
+import type { DrizzlePgSession } from "singletrip/drizzle";
 import { MemberRepository } from "../fixtures/crm-repositories.ts";
 import {
   CRM_DDL,
@@ -85,7 +85,7 @@ class ConservativeEdgeFusedService {
     readonly highValueTitles: readonly string[];
   } | null> {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await memberRepo.findById(memberId);
+    const member = await /* @singletrip-replayable */ memberRepo.findById(memberId);
     if (!member) {
       return null;
     }
@@ -118,7 +118,7 @@ class ConservativeEdgeFusedService {
     title: string,
   ) {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await memberRepo.findById(actorId);
+    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
     if (!member || !["admin", "owner"].includes(member.role)) {
       throw new Error(`Role denied: ${member?.role ?? "missing"}`);
     }
@@ -147,7 +147,7 @@ class ConservativeEdgeFusedService {
 
   public async unsafeJsStringCoercionIntoSql(session: CrmSession, actorId: string) {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await memberRepo.findById(actorId);
+    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
     if (!member) {
       return [];
     }
@@ -157,7 +157,7 @@ class ConservativeEdgeFusedService {
 
   public async unsafeJsMethodCallIntoSql(session: CrmSession, actorId: string) {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await memberRepo.findById(actorId);
+    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
     if (!member) {
       return [];
     }

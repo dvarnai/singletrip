@@ -15,6 +15,9 @@ Decorate individual `async` service methods—or an entire service `class`—wit
 ```ts
 import { eq, sql } from "drizzle-orm";
 import { fused, generateUuidV7 } from "singletrip";
+import type { DrizzlePgSession } from "singletrip/drizzle";
+
+type AppSession = DrizzlePgSession<typeof crmSchema>;
 
 @fused
 export class DealCheckoutService {
@@ -25,7 +28,7 @@ export class DealCheckoutService {
     title: string,
   ) {
     const memberRepo = /* @singletrip-replayable */ new MemberRepository(session);
-    const member = await memberRepo.findById(actorId);
+    const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
     if (!member) {
       throw /* @singletrip-replayable */ new UnauthorizedError();
     }
@@ -73,14 +76,16 @@ export class DealCheckoutService {
   3. **Transitive IoC-injected repositories or collaborating services** (`private readonly memberRepo: MemberRepository`—discovered up to 3 object-graph levels deep on `this`).
   4. **ECMAScript `#private` fields, IoC getters, and route-body lookups (`const session = /* @singletrip-replayable */ st.getSession(c)`)**—bound lazily via `AsyncLocalStorage` on the first query when no session is visible on `this` or arguments upfront.
   5. **Direct or destructured method arguments** (`session` or `{ session }`).
-- **Nested services.** An inner transformed method on the same coordinator joins the outer plan. Mark each audited call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
-- **Deterministic Memoization:** Calls to `generateUuidV7()`, `randomUUID()`, `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
+- **Nested services.** An inner single-stage method on the same coordinator can join the outer plan if it has no barrier. Mark each audited call site, for example `await /* @singletrip-replayable */ this.members.load(session, id)`. The compiler cannot infer the effects of another service.
+- **Deterministic Memoization:** Calls to `generateUuidV7()` imported from `singletrip`, `randomUUID()` imported from `node:crypto` or `crypto`, global `crypto.randomUUID()`, `Date.now()`, and `new Date()` are automatically memoized so symbolic capture and hydrated replay observe identical IDs and timestamps.
 
 ### B. `"use singletrip"` Directive for Route Handlers & Standalone Functions
 
 Where TypeScript syntax does not allow `@decorators` (standalone `async function`s, arrow functions, or inline Hono / `itty-router` / Express handlers), place `"use singletrip";` first in a block body. A module-level directive also opts in its top-level async functions. Keep the HTTP response outside the transformed function. In this example `kyselyForRequest(c)` returns Kysely bound to the current session’s pool.
 
 ```ts
+import type { Kysely } from "kysely";
+
 async function debitForRoute(kysely: Kysely<Database>, dealId: string) {
   "use singletrip";
 
@@ -321,6 +326,8 @@ Choose based on what a call actually does.
 ### Explicit permission to replay
 
 ```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
 async function loadLabel(session: PgSingleTripSession, id: string) {
   "use singletrip";
   const label = await /* @singletrip-replayable */ formatId(id);
@@ -337,6 +344,9 @@ A marker on `wrap(send())` only covers `wrap`. The compiler still checks `send()
 
 ```ts
 import { eq } from "drizzle-orm";
+import type { DrizzlePgSession } from "singletrip/drizzle";
+
+type AppSession = DrizzlePgSession<typeof crmSchema>;
 
 async function renameDeal(session: AppSession, dealId: string) {
   "use singletrip: maxStages=2";
@@ -351,15 +361,43 @@ async function renameDeal(session: AppSession, dealId: string) {
 }
 ```
 
-The first stage hydrates the row. The barrier calls `makeTitle` once per method invocation. The second stage spends a named allowance (`fused:stage-2`). The stages are separate statements. Work in stage one can persist if a later step fails. A barrier after the last query can use the default one-trip budget. Do not mix a database operation into the barrier statement. Keep barriers in the outermost workflow. Calling a service from a replayable stage can invoke the entire service twice, including its barriers. A barrier does not guarantee delivery across retries.
+The first stage hydrates the row. The barrier calls `makeTitle` once per method invocation. The second stage spends a named allowance (`fused:stage-2`). The stages are separate statements. Work in stage one can persist if a later step fails. A barrier after the last query can use the default one-trip budget. Do not mix a database operation into the barrier statement. Keep barriers in the outermost workflow. Generated code calls `assertStandaloneFusePlan` before the first statement of a function with a barrier or multiple stages. During capture or replay this throws `UnfusableBarrierError` before running the nested workflow. This includes barrier-only functions and calls using a different coordinator. A replay-time rejection can occur after the outer SQL has executed. A barrier does not guarantee delivery across retries.
 
 Use the marker before the statement, immediately before `await`, or between `await` and the helper. Apply it explicitly to calls such as `fetch` and `crypto.subtle.digest`. If a privileged side effect comes first, verify context guards eagerly before performing it.
 
-### What the compiler can check
+### Receiver types and local state
 
-The transform checks syntax and resolves local declarations in the current file. It does not load your project, resolve dependencies or check the implementation of a helper.
+The compiler uses the TypeScript checker to trace declarations in the transformed file. It follows named imports, local type aliases, typed parameters and class fields, immutable aliases and destructured `db` bindings. It recognizes the following origins.
 
-- Use conventional names for real database clients. Recognized calls include `session.db` and `db` query builders, `kysely` chains, `pg` queries and repository lookups. A lookalike client, a custom implementation or a getter can have behavior the compiler cannot see.
+| Declaration                                                        | Supported use                                                   |
+| ------------------------------------------------------------------ | --------------------------------------------------------------- |
+| `PgSingleTripSession` or `SingleTripPgClient` from `singletrip/pg` | `request.db.query(...)` or `client.query(...)`                  |
+| `DrizzlePgSession` from `singletrip/drizzle`                       | `request.db.select()`, relational lookups and mutation builders |
+| `Kysely` from `kysely`                                             | Query builders on a Kysely instance wired to the session's pool |
+
+A local `const` initialized by a direct import of `createPgSession`, `createDrizzlePgSession` or `withDrizzle` can also establish the receiver type. Create the session outside fusion. The transform does not load a project or resolve arbitrary re-exports. Plain JavaScript parameters, union types, casts, unrelated packages and local lookalikes do not establish origin. Run the transform before stripping types and comments. Type annotations must accurately describe the actual runtime values. Never mark plain driver calls as replayable. Move those calls outside fusion or use the session proxy.
+
+Custom repository methods require a separate audit even if they are named `findById`. A marked helper can contain hidden effects. Keep logging, notifications and updates to shared state outside these helpers.
+
+Assignments, increments, decrements, destructuring and loop targets must write to mutable locals created in the same function and stage. Property and element writes and `delete` fail even through aliases. A call marker cannot authorize a mutation in an argument. Put an intentional effect in a top-level barrier statement or move it after the workflow.
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+async function countRows(request: PgSingleTripSession) {
+  "use singletrip";
+  const result = await request.db.query("SELECT id FROM projects");
+  let count = 0;
+  for (const row of result.rows) {
+    if (row.id) count++;
+  }
+  /* @singletrip-barrier */ metrics.record(count);
+  return count;
+}
+```
+
+### Other recognized calls
+
 - Standard conversions, selected `Math` methods, common error constructors and memoized identity and time calls are recognized. Shadowing a built-in with a parameter or a local variable removes that exemption.
 - Import SQL helpers directly by name. Within database calls the transform recognizes common predicates such as `eq` from `drizzle-orm`, the `sql` tag from `drizzle-orm` or `kysely`, and `pgSql` from `singletrip/pg`.
 - Inline `map` and `filter` projections are recognized on array literals and `const` bindings initialized with an array literal or an awaited database query. The compiler checks the callback body too. Other receivers and named callbacks require an explicit replay decision.

@@ -29,14 +29,15 @@ npm run benchmark:load -- --pool-sizes 1,4,8 --concurrency 8 --samples 500 --war
 
 [The load harness](https://github.com/dvarnai/singletrip/blob/main/scripts/benchmark-load.mjs) starts its own disposable PostgreSQL 16 container by default. It runs only read-only queries using `pg_catalog.generate_series` to produce adjacent integer ranges and 256-byte ASCII labels. No application tables, extensions, schema setup or persistent fixtures are involved. There is no artificial delay. This measures the cost of generating and transporting rows. The baseline uses a different query plan, so compare strategies within each harness.
 
-| Option          | Default | Meaning                                                                                |
-| --------------- | ------: | -------------------------------------------------------------------------------------- |
-| `--pool-sizes`  |   `1,4` | Comma-separated connection caps, each from 1 to 64. Each distinct cap gets a new pool. |
-| `--concurrency` |       8 | Concurrent request workers, from 1 to 128.                                             |
-| `--samples`     |      48 | Total timed requests per strategy and pool size, from the worker count to 100,000.     |
-| `--warmups`     |       8 | Untimed requests per strategy and pool size, from 0 to 10,000.                         |
-| `--rows`        |     100 | Rows per query, from 1 to 4,096. A request returns three times this many rows.         |
-| `--remote`      |     off | Use the PostgreSQL endpoint in `SINGLETRIP_BENCHMARK_URL`.                             |
+| Option          | Default | Meaning                                                                                                  |
+| --------------- | ------: | -------------------------------------------------------------------------------------------------------- |
+| `--pool-sizes`  |   `1,4` | Comma-separated connection caps, each from 1 to 64. Each distinct cap gets a new pool.                   |
+| `--concurrency` |       8 | Concurrent request workers, from 1 to 128.                                                               |
+| `--samples`     |      48 | Total timed requests per strategy and pool size, from the worker count to 100,000.                       |
+| `--warmups`     |       8 | Untimed requests per strategy and pool size, from 0 to 10,000.                                           |
+| `--rows`        |     100 | Rows per query, from 1 to 4,096. A request returns three times this many rows.                           |
+| `--max-post-ms` |     off | Fail if singletrip median processing time after the last driver response exceeds this many milliseconds. |
+| `--remote`      |     off | Use the PostgreSQL endpoint in `SINGLETRIP_BENCHMARK_URL`.                                               |
 
 ### Measuring a real network path
 
@@ -62,11 +63,15 @@ The harness opens the pool before timing. Each strategy first checks its complet
 | `poolWaitPerDispatch`                            | Median and p95 milliseconds from requesting a client to checkout. Includes queueing, scheduling and any reconnection. Parallel waits can overlap within a request.                                                                                                                      |
 | `resultJsonBytes`                                | UTF-8 bytes in the decoded reference result serialized as JSON. This is the logical application payload for one request.                                                                                                                                                                |
 | `receivedBytesPerRequest`, `sentBytesPerRequest` | Mean bytes per request observed from the `pg` connection stream counters while each client is checked out. These include PostgreSQL protocol traffic. TLS and network framing depend on the stream, and the counters exclude initial connection setup. Missing counters produce `null`. |
+| `beforeFirstDispatch`                            | Time from request start until the first pool checkout starts, including scheduling and SQL preparation.                                                                                                                                                                                 |
+| `driverPerDispatch`                              | Time from checkout to query completion, including database execution, transport and driver decoding.                                                                                                                                                                                    |
+| `afterLastDispatch`                              | Time from the last query completion to the returned application rows, including result routing and field parsing.                                                                                                                                                                       |
+| `clientCpuMs`                                    | Node process user and system CPU time across the timed block, including the benchmark harness.                                                                                                                                                                                          |
 | `containerCpuMs`                                 | CPU time used by the local PostgreSQL container during the timed block, from Linux cgroup counters when available. Includes background processes and the sampling overhead. Remote runs and unavailable counters report `null`.                                                         |
 
 Repeat runs, vary one factor at a time and use enough samples for a stable tail. Fixed strategy order, garbage collection and contention from other workloads can affect short runs. Closed-loop workers reduce the arrival rate when requests slow down. Use database-side monitoring for remote CPU and repeat with representative application queries before choosing a production pool cap. A lower dispatch count alone cannot establish a latency or throughput improvement.
 
-## Example local run
+## Example local run before the record stream optimization
 
 ```sh
 npm run benchmark:load -- --pool-sizes 1,4 --concurrency 8 --samples 96 --warmups 16 --rows 100
@@ -86,3 +91,25 @@ One run on Node 26.13.1 with Docker PostgreSQL 16 returned three sets of 100 row
 |        4 | manual pg     |  1.95 |  2.77 |       3733 |     1.23 |  73.5 |    82176 |       194 |
 
 The combined hand-written query was fastest at both pool caps. The fixture makes a single range scan straightforward. With four connections, parallel `pg` narrowly led singletrip on median latency and used less database CPU. Singletrip issued one call per request and returned the same rows. For this local workload, choose the combined range query when its assumptions hold. Consider batching when the reads belong to separate services and a single driver call matters. This short run measures local PostgreSQL only. No remote endpoint or Hyperdrive deployment was used.
+
+## Measuring the cost of returning rows
+
+Use one worker to isolate the work around a single dispatch. For example, these commands use the default local container.
+
+```bash
+npm run benchmark:load -- --pool-sizes 1 --concurrency 1 --samples 300 --warmups 40 --rows 1
+npm run benchmark:load -- --pool-sizes 1 --concurrency 1 --samples 180 --warmups 40 --rows 500 --max-post-ms 0.5
+```
+
+The timing threshold is optional. The example uses 0.5 ms to catch a return to the previous large-row processing cost on this host. Calibrate it on the machine that runs the comparison. The normal quality suite checks exact results, dispatch counts and redundant SQL scans without relying on machine speed.
+
+A paired comparison used the same compiler for `ab104fa` and the updated connector. The load harness used a shared PostgreSQL 16 container on Node 26.13.1 and alternated which build ran first over four pairs. Each block used the counts above. Each request returned three sets in one driver call. Both builds matched ordinary `pg`. Times below are medians of the four block statistics, in milliseconds. Phase percentiles are independent.
+
+| Rows per read | Build     | Request p50 | Request p95 | Preparation p50 | Driver p50 | After driver p50 | Requests/s |
+| ------------: | --------- | ----------: | ----------: | --------------: | ---------: | ---------------: | ---------: |
+|             1 | `ab104fa` |       0.780 |       0.878 |           0.055 |      0.699 |            0.018 |      1,256 |
+|             1 | Updated   |       0.800 |       0.914 |           0.051 |      0.721 |            0.020 |      1,217 |
+|           500 | `ab104fa` |       5.724 |       6.347 |           0.064 |      4.908 |            0.714 |        173 |
+|           500 | Updated   |       4.695 |       5.218 |           0.051 |      4.378 |            0.212 |        211 |
+
+At 500 rows, median request time fell about 18%. Median client CPU per 180-request block went from 297 to 172 ms and container CPU from 910 to 807 ms. The optimized read envelope carries PostgreSQL records directly after a JSON metadata header. This removes a layer of JSON quoting and reduces temporary allocations when decoding. It still materializes rows. With one row per read, preparation got slightly faster but median request time increased by 0.020 ms. These measurements cover a local read fixture. Remote latency and application-specific queries require separate measurement.

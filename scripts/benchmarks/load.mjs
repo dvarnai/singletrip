@@ -21,6 +21,7 @@ export function readOptions(args, env) {
         samples: { type: "string", default: "48" },
         warmups: { type: "string", default: "8" },
         rows: { type: "string", default: "100" },
+        "max-post-ms": { type: "string" },
         remote: { type: "boolean", default: false },
       },
     }));
@@ -32,6 +33,11 @@ export function readOptions(args, env) {
     .split(",")
     .map((size) => integer("pool-sizes", size, 1, 64));
   const concurrency = integer("concurrency", values.concurrency, 1, 128);
+  const maxPostMs =
+    values["max-post-ms"] === undefined ? null : Number(values["max-post-ms"]);
+  if (maxPostMs !== null && (!Number.isFinite(maxPostMs) || maxPostMs <= 0)) {
+    throw new Error("--max-post-ms must be a positive number of milliseconds.");
+  }
   if (values.remote) {
     const url = URL.parse(env.SINGLETRIP_BENCHMARK_URL);
     if (
@@ -46,6 +52,7 @@ export function readOptions(args, env) {
     }
   }
   return {
+    maxPostMs,
     target: values.remote ? "remote" : "docker",
     poolSizes: [...new Set(poolSizes)],
     concurrency,
@@ -85,14 +92,16 @@ async function dispatch(pool, config, measurements) {
   const queued = performance.now();
   const client = await pool.connect();
   try {
-    const wait = performance.now() - queued;
+    const acquired = performance.now();
     // Snapshot while the client is checked out exclusively for this dispatch.
     const stream = client.connection?.stream;
     const read = stream?.bytesRead;
     const written = stream?.bytesWritten;
     const result = await client.query(config);
     measurements.push({
-      wait,
+      queued,
+      wait: acquired - queued,
+      complete: performance.now(),
       received: byteDelta(read, stream?.bytesRead),
       sent: byteDelta(written, stream?.bytesWritten),
     });
@@ -124,6 +133,8 @@ function bytesPerRequest(measurements, key, samples) {
 
 export async function runLoad(pool, strategy, queries, samples, concurrency) {
   const timings = [];
+  const preparation = [];
+  const postprocess = [];
   const measurements = [];
   let remaining = samples;
   async function worker() {
@@ -133,23 +144,50 @@ export async function runLoad(pool, strategy, queries, samples, concurrency) {
       const client = { query: (config) => dispatch(pool, config, request) };
       const start = performance.now();
       const rows = await strategy.read(client, queries);
-      timings.push(performance.now() - start);
+      const finished = performance.now();
+      timings.push(finished - start);
       assert.equal(request.length, strategy.dispatches, strategy.name);
       assert.equal(rows.length, queries.length, strategy.name);
+      // Dispatches can overlap. Use the first enqueue and last completion
+      // instead of summing times for parallel queries.
+      preparation.push(Math.min(...request.map((m) => m.queued)) - start);
+      postprocess.push(finished - request.at(-1).complete);
       measurements.push(...request);
     }
   }
 
+  const cpu = process.cpuUsage();
   const started = performance.now();
   await Promise.all(Array.from({ length: Math.min(concurrency, samples) }, worker));
   const elapsed = performance.now() - started;
+  const used = process.cpuUsage(cpu);
   return {
     strategy: strategy.name,
     dispatchesPerRequest: measurements.length / samples,
     ...percentiles(timings),
+    clientCpuMs: rounded((used.user + used.system) / 1000),
+    beforeFirstDispatch: percentiles(preparation),
+    driverPerDispatch: percentiles(
+      measurements.map((m) => m.complete - m.queued - m.wait),
+    ),
+    afterLastDispatch: percentiles(postprocess),
     requestsPerSecond: rounded((samples * 1000) / elapsed),
     poolWaitPerDispatch: percentiles(measurements.map((m) => m.wait)),
     receivedBytesPerRequest: bytesPerRequest(measurements, "received", samples),
     sentBytesPerRequest: bytesPerRequest(measurements, "sent", samples),
   };
+}
+
+export class PostDispatchBudgetExceeded extends Error {}
+
+export function checkPostBudget(metrics, maxPostMs) {
+  if (
+    maxPostMs !== null &&
+    metrics.strategy === "singletrip" &&
+    metrics.afterLastDispatch.p50Ms > maxPostMs
+  ) {
+    throw new PostDispatchBudgetExceeded(
+      `Singletrip median post-dispatch time ${metrics.afterLastDispatch.p50Ms} ms exceeded --max-post-ms ${maxPostMs}.`,
+    );
+  }
 }

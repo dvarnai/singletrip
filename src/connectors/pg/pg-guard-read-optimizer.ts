@@ -111,13 +111,17 @@ function guardCanReuseRead(
   return residualPredicates;
 }
 
+function isGuard(item: ReadBatchItem): boolean {
+  return item.label.startsWith("guard:");
+}
+
 export function planReadEnvelopeGuardReuse(
   items: readonly ReadBatchItem[],
 ): GuardReusePlan | null {
   const { singletripOptimizerOptions, singletripSchemaMetadata } =
     items[0]?.driverOptions ?? {};
   const optimizerOpts = singletripOptimizerOptions as BatchOptimizerOptions | undefined;
-  if (optimizerOpts?.reusePkReadsForGuards === false) {
+  if (optimizerOpts?.reusePkReadsForGuards === false || !items.some(isGuard)) {
     return null;
   }
   const schemaMeta = singletripSchemaMetadata as
@@ -130,7 +134,7 @@ export function planReadEnvelopeGuardReuse(
   }[] = [];
 
   for (const [idx, item] of items.entries()) {
-    if (item.label.startsWith("guard:") || (item.columnCastModes?.length ?? 0) > 0) {
+    if (isGuard(item) || item.columnCastModes?.length) {
       continue;
     }
     const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
@@ -156,7 +160,7 @@ export function planReadEnvelopeGuardReuse(
   >();
 
   for (const [idx, item] of items.entries()) {
-    if (!item.label.startsWith("guard:")) {
+    if (!isGuard(item)) {
       continue;
     }
     const gAst = parseOptimizablePgSelect(item.payload.sql, item.payload.params);

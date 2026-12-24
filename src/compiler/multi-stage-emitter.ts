@@ -3,27 +3,40 @@ import { lowerStageStatements, pushMappedStmtLines } from "./stage-code-emitter.
 import type { SourceMappedChunk } from "./types/source-mapped-chunk.ts";
 import type { StagePartition } from "./types/stage-partition.ts";
 
-function collectDeclaredNames(statements: readonly ts.Statement[]): readonly string[] {
-  const names: string[] = [];
-  const collectBinding = (binding: ts.BindingName): void => {
+function collectStageBindings(statements: readonly ts.Statement[]) {
+  const groups = {
+    const: new Set<string>(),
+    let: new Set<string>(),
+    var: new Set<string>(),
+  };
+  const collectBinding = (binding: ts.BindingName, names: Set<string>): void => {
     if (ts.isIdentifier(binding)) {
-      names.push(binding.text);
+      names.add(binding.text);
       return;
     }
     for (const elem of binding.elements) {
       if (ts.isBindingElement(elem)) {
-        collectBinding(elem.name);
+        collectBinding(elem.name, names);
       }
     }
   };
   for (const stmt of statements) {
     if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        collectBinding(decl.name);
+      const { flags, declarations } = stmt.declarationList;
+      const names =
+        flags & ts.NodeFlags.Let
+          ? groups.let
+          : flags & ts.NodeFlags.BlockScoped
+            ? groups.const
+            : groups.var;
+      for (const decl of declarations) {
+        collectBinding(decl.name, names);
       }
     }
   }
-  return names;
+  return Object.entries(groups)
+    .filter(([, names]) => names.size > 0)
+    .map(([keyword, names]) => ({ keyword, fields: [...names].join(", ") }));
 }
 
 function emitStageHeaderLines(options: {
@@ -78,6 +91,12 @@ export function emitMultiStageBody(options: {
     }
   };
 
+  // Check at entry, even for leading barriers and methods with no query stage.
+  pushSynthetic(
+    `__stAssertStandalone(${options.thisExpr}, ${options.paramsArrayExpr}, { marker: "__singletrip_compiled__", sourceLocation: ${JSON.stringify(options.sourceLocation)} });`,
+    options.bodyOpenOrigLine,
+  );
+
   for (const [partIdx, part] of options.partitions.entries()) {
     if (part.kind === "barrier-segment") {
       for (const stmt of part.statements) {
@@ -97,7 +116,6 @@ export function emitMultiStageBody(options: {
     }
 
     const isLastPartition = partIdx === options.partitions.length - 1;
-    const exportedVars = isLastPartition ? [] : collectDeclaredNames(part.statements);
     const firstStmt = part.statements[0];
     const lastStmt = part.statements.at(-1);
     const stageStartOrig = firstStmt
@@ -142,7 +160,8 @@ export function emitMultiStageBody(options: {
     if (isLastPartition) {
       pushSynthetic("  },\n});", stageEndOrig);
     } else {
-      const exportFields = exportedVars.length > 0 ? `, ${exportedVars.join(", ")}` : "";
+      const bindings = collectStageBindings(part.statements);
+      const exportFields = bindings.map(({ fields }) => `, ${fields}`).join("");
       const stageVar = `__stStage${String(part.stageIndex)}`;
       pushSynthetic(`    if (__st.isCapturing) { return ${dummyReturn}; }`, stageEndOrig);
       pushSynthetic(
@@ -153,11 +172,8 @@ export function emitMultiStageBody(options: {
         `if (${stageVar}.__stEarly) { return ${stageVar}.__stVal; }`,
         stageEndOrig,
       );
-      if (exportedVars.length > 0) {
-        pushSynthetic(
-          `const { ${exportedVars.join(", ")} } = ${stageVar};`,
-          stageEndOrig,
-        );
+      for (const { keyword, fields } of bindings) {
+        pushSynthetic(`${keyword} { ${fields} } = ${stageVar};`, stageEndOrig);
       }
     }
   }

@@ -109,7 +109,7 @@ export function compilePgReadEnvelope(
     const typed = item.driverOptions?.types === pgTextTypes;
     if (sharedCteName) {
       const proj = typed
-        ? pgTextProjection(`SELECT * FROM "${sharedCteName}"`)
+        ? pgTextProjection(`SELECT * FROM "${sharedCteName}"`, "records")
         : buildCteRefReadProjection(sharedCteName, index, item.resultMode);
       return `${proj} AS "r${String(index)}"`;
     }
@@ -134,7 +134,7 @@ export function compilePgReadEnvelope(
     const shiftedSql = offsetPgParameters(cleanSql, params.length);
     params.push(...item.payload.params);
     const projection = typed
-      ? pgTextProjection(shiftedSql)
+      ? pgTextProjection(shiftedSql, "records")
       : buildReadSubqueryProjection(
           shiftedSql,
           index,

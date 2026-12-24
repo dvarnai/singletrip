@@ -97,6 +97,7 @@ function checkFusedExamples() {
       "class DealCheckoutService",
       "function debitForRoute(",
       "function loadLabel(",
+      "function countRows(",
       "function renameDeal(",
     ].map((marker) => example("docs/cross-await-fusion.md", marker)),
   ];
@@ -157,7 +158,7 @@ try {
   installPackage();
   checkConsumer();
   console.log(
-    "Verified nine packed entrypoints, application contracts and six typed examples and five fusion examples.",
+    "Verified nine packed entrypoints, application contracts with six typed examples and six fusion examples.",
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

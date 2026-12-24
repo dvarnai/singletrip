@@ -36,7 +36,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
       export class DealService {
         @fused
-        public async createDeal(session: unknown, actorId: string, cost: number) {
+        public async createDeal(session: import('singletrip/drizzle').DrizzlePgSession, actorId: string, cost: number) {
           const member = await /* @singletrip-replayable */ getMember(session, actorId);
           if (!member || member.role !== "admin") {
             throw new Error("forbidden");
@@ -58,7 +58,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
   it("rejects non-SQL async barriers, read-after-write hazards, and opaque JS guards before writes in 1-RTT mode", () => {
     const barrierBeforeWrite = `
-      export async function badBarrier(session: unknown, id: string) {
+      export async function badBarrier(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {
         "use singletrip";
         const user = await session.db.select().from(users);
         const external = await fetch("https://example.com/verify");
@@ -71,7 +71,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
     ).toThrow(UnfusableBarrierError);
 
     const readAfterWrite = `
-      export async function badSnapshot(session: unknown, id: string) {
+      export async function badSnapshot(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {
         "use singletrip";
         await session.db.insert(users).values({ id });
         const rows = await session.db.select().from(users);
@@ -83,7 +83,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
     ).toThrow(UnfusableBarrierError);
 
     const opaqueGuardBeforeWrite = `
-      export async function badOpaqueGuard(session: unknown, id: string) {
+      export async function badOpaqueGuard(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {
         "use singletrip";
         const org = await session.db.query.organizations.findFirst();
         if (!(/* @singletrip-replayable */ customPolicyEngine.canMutate(org))) {
@@ -99,7 +99,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
   it("allows opaque JS checks in pure-read functions and partitions multi-stage @fused({ maxStages: 2 }) methods", () => {
     const pureReadWithCustomJs = `
-      export async function readOnlyCheck(session: unknown, id: string) {
+      export async function readOnlyCheck(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {
         "use singletrip";
         const deal = await session.db.query.deals.findFirst();
         if (!(/* @singletrip-replayable */ customPolicyEngine.canView(deal))) {
@@ -119,7 +119,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       import { fused } from "singletrip";
       export class AuthService {
         @fused({ maxStages: 2 })
-        public async verifyAndAudit(session: unknown, token: Uint8Array) {
+        public async verifyAndAudit(session: import('singletrip/drizzle').DrizzlePgSession, token: Uint8Array) {
           const member = await session.db.query.members.findFirst();
           if (!member) throw new Error("missing");
           const digest = await /* @singletrip-barrier */ crypto.subtle.digest("SHA-256", token);
@@ -138,7 +138,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
   it("exposes working Vite, Rollup, and esbuild plugin adapters", async () => {
     const sample = `
-      export async function handler(session: unknown) {
+      export async function handler(session: import('singletrip/drizzle').DrizzlePgSession) {
         "use singletrip";
         const rows = await session.db.select().from(items);
         return rows;
@@ -191,7 +191,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
       "",
       "export class MappedService {",
       "  @fused",
-      "  public async checkAndLoad(session: unknown, id: string) {",
+      "  public async checkAndLoad(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {",
       "    const row = await session.db.select().from(items);",
       "    if (!row) {",
       '      throw new Error("EXACT_THROW_LINE_8");',
@@ -245,7 +245,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
   it("maps both stages and a barrier back through TypeScript to the original lines", () => {
     const fileName = "staged.service.ts";
     const original = [
-      "export async function rename(session: Session) {",
+      "export async function rename(session: import('singletrip/drizzle').DrizzlePgSession) {",
       '  "use singletrip: maxStages=2";',
       "  const item = await session.db.query.items.findFirst();",
       "  if (!item)",
@@ -302,7 +302,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
   it("rejects a marked async helper before a write without an explicit second stage", () => {
     for (const statement of markedHelpers) {
-      const source = `async function save(session: Session) {
+      const source = `async function save(session: import('singletrip/drizzle').DrizzlePgSession) {
         "use singletrip";
         const row = await session.db.query.items.findFirst();
         ${statement}
@@ -314,7 +314,7 @@ describe("singletrip/compiler TypeScript AST transform & bundler plugins", () =>
 
   it("omits replay diagnostics for SQL and marked helpers outside fused stages", () => {
     for (const statement of markedHelpers) {
-      const source = `async function save(session: Session) {
+      const source = `async function save(session: import('singletrip/drizzle').DrizzlePgSession) {
         "use singletrip: maxStages=2";
         const row = await session.db.query.items.findFirst();
         ${statement}

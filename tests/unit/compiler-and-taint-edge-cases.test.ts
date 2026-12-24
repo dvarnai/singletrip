@@ -214,7 +214,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
     it("rejects N+1 loops, branching if/else, switch, and try/catch blocks containing database awaits", () => {
       const dynamicCases = [
         `
-          export async function loopQuery(session: unknown, ids: string[]) {
+          export async function loopQuery(session: import('singletrip/drizzle').DrizzlePgSession, ids: string[]) {
             "use singletrip: maxStages=4";
             for (const id of ids) {
               await session.db.insert(logs).values({ id });
@@ -222,7 +222,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
           }
         `,
         `
-          export async function whileQuery(session: unknown) {
+          export async function whileQuery(session: import('singletrip/drizzle').DrizzlePgSession) {
             "use singletrip";
             while (true) {
               await session.db.select().from(logs);
@@ -231,7 +231,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
           }
         `,
         `
-          export async function branchingDbAwait(session: unknown, flag: boolean) {
+          export async function branchingDbAwait(session: import('singletrip/drizzle').DrizzlePgSession, flag: boolean) {
             "use singletrip";
             if (flag) {
               await session.db.update(orgs).set({ active: true });
@@ -241,7 +241,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
           }
         `,
         `
-          export async function switchDbAwait(session: unknown, kind: string) {
+          export async function switchDbAwait(session: import('singletrip/drizzle').DrizzlePgSession, kind: string) {
             "use singletrip";
             switch (kind) {
               case "a":
@@ -251,7 +251,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
           }
         `,
         `
-          export async function tryCatchDbAwait(session: unknown) {
+          export async function tryCatchDbAwait(session: import('singletrip/drizzle').DrizzlePgSession) {
             "use singletrip";
             try {
               await session.db.insert(orgs).values({ id: "1" });
@@ -271,7 +271,7 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
 
     it("inserts capture cutoff before arbitrary post-await JS loops/destructuring while preserving single-return symbolic helper composition", () => {
       const postAwaitComplexTail = `
-        export async function summarizeDeals(session: unknown, orgId: string) {
+        export async function summarizeDeals(session: import('singletrip/drizzle').DrizzlePgSession, orgId: string) {
           "use singletrip";
           const org = await session.db.query.organizations.findFirst();
           if (!org) return null;
@@ -295,9 +295,9 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
 
       // Single-return helper keeps `try { return member; }` so nested @fused callers receive symbolic CteRowRef!
       const singleReturnHelper = `
-        export async function loadAdmin(session: unknown, id: string) {
+        export async function loadAdmin(session: import('singletrip/drizzle').DrizzlePgSession, id: string) {
           "use singletrip";
-          const member = await memberRepo.findById(id);
+          const member = await /* @singletrip-replayable */ memberRepo.findById(id);
           if (!member || member.role !== "admin") throw new Error("denied");
           return member;
         }
@@ -311,9 +311,9 @@ describe("Symbolic CTE Taint Protection & AST Compiler Conservative Edge Cases",
 
       // Returning a DB write query directly WITHOUT `return await` still detects `hasWrites: true` and awaits inside capture!
       const implicitReturnWrite = `
-        export async function createWithoutReturnAwait(session: unknown, actorId: string) {
+        export async function createWithoutReturnAwait(session: import('singletrip/drizzle').DrizzlePgSession, actorId: string) {
           "use singletrip";
-          const member = await memberRepo.findById(actorId);
+          const member = await /* @singletrip-replayable */ memberRepo.findById(actorId);
           if (!member) throw new Error("unauthorized");
           return session.db.insert(deals).values({ ownerId: member.id }).returning();
         }

@@ -5,6 +5,7 @@ import {
   partitionFusedStatements,
 } from "./cfg-stage-partitioner.ts";
 import { emitMultiStageBody } from "./multi-stage-emitter.ts";
+import { validateReplayMutations } from "./replay-mutations.ts";
 import { assertReplaySafe } from "./replay-safety.ts";
 import { buildPatchedSourceMap } from "./source-map-v3.ts";
 import { applyTextPatches, lowerStageStatements } from "./stage-code-emitter.ts";
@@ -147,7 +148,11 @@ function compileTargetFunctionBody(options: {
   readonly fullCode: string;
   readonly fileName: string;
   readonly isTsFile: boolean;
-}): { readonly patch: TextEditPatch; readonly needsRuntimeImport: boolean } | null {
+}): {
+  readonly patch: TextEditPatch;
+  readonly needsRuntimeImport: boolean;
+  readonly standalone?: boolean;
+} {
   const rawStatements = options.skipFirstDirectiveStmt
     ? options.body.statements.slice(1)
     : [...options.body.statements];
@@ -156,6 +161,7 @@ function compileTargetFunctionBody(options: {
     (stmt) => classifyStatementAwaitKind(stmt, options.sourceFile) !== "none",
   );
   if (rawStatements.length === 0 || !hasAnyAwait) {
+    validateReplayMutations(rawStatements, options.sourceFile, options.fileName);
     const insertPos = options.body.getStart(options.sourceFile) + 1;
     return {
       patch: {
@@ -173,17 +179,10 @@ function compileTargetFunctionBody(options: {
     options.fileName,
     options.maxStages,
   );
-  const fusedStages = partitions.filter((part) => part.kind === "fused-stage");
-  if (fusedStages.length === 0) {
-    const insertPos = options.body.getStart(options.sourceFile) + 1;
-    return {
-      patch: {
-        start: insertPos,
-        end: insertPos,
-        replacement: ' void "__singletrip_compiled__";',
-      },
-      needsRuntimeImport: false,
-    };
+  for (const partition of partitions) {
+    if (partition.kind === "fused-stage") {
+      validateReplayMutations(partition.statements, options.sourceFile, options.fileName);
+    }
   }
 
   const line =
@@ -236,6 +235,7 @@ function compileTargetFunctionBody(options: {
       replacement: multiStage.code,
       lineMappings: multiStage.lineMappings,
     },
+    standalone: true,
     needsRuntimeImport: true,
   };
 }
@@ -249,9 +249,11 @@ function collectFusedTargetPatches(options: {
 }): {
   readonly patches: readonly TextEditPatch[];
   readonly needsRuntimeImport: boolean;
+  readonly standalone: boolean;
 } {
   const patches: TextEditPatch[] = [];
   let needsRuntimeImport = false;
+  let standalone = false;
   const processedBodies = new Set<ts.Block>();
 
   const tryCompileFunction = (
@@ -299,12 +301,9 @@ function collectFusedTargetPatches(options: {
       fileName: options.fileName,
       isTsFile: options.isTsFile,
     });
-    if (compiled) {
-      patches.push(compiled.patch);
-      if (compiled.needsRuntimeImport) {
-        needsRuntimeImport = true;
-      }
-    }
+    patches.push(compiled.patch);
+    needsRuntimeImport ||= compiled.needsRuntimeImport;
+    standalone ||= compiled.standalone === true;
   };
 
   const visit = (node: ts.Node): void => {
@@ -346,7 +345,7 @@ function collectFusedTargetPatches(options: {
   };
 
   visit(options.sourceFile);
-  return { patches, needsRuntimeImport };
+  return { patches, needsRuntimeImport, standalone };
 }
 
 export function transformSingleTripFused(
@@ -370,7 +369,7 @@ export function transformSingleTripFused(
   );
 
   const fileDirectiveMaxStages = parseDirectiveMaxStages(sourceFile.statements[0]);
-  const { patches, needsRuntimeImport } = collectFusedTargetPatches({
+  const { patches, needsRuntimeImport, standalone } = collectFusedTargetPatches({
     sourceFile,
     fullCode: code,
     fileName,
@@ -382,7 +381,10 @@ export function transformSingleTripFused(
     return { code, map: null, transformed: false, diagnostics: [] };
   }
 
-  const importHeader = `import { executeCompiledFusePlan as __stExecFuse, fuseGuard as __stGuard } from ${JSON.stringify(runtimeImport)};\n`;
+  const extraImport = standalone
+    ? ", assertStandaloneFusePlan as __stAssertStandalone"
+    : "";
+  const importHeader = `import { executeCompiledFusePlan as __stExecFuse, fuseGuard as __stGuard${extraImport} } from ${JSON.stringify(runtimeImport)};\n`;
   const firstStmt = sourceFile.statements[0];
   const insertOffset =
     fileDirectiveMaxStages !== null && firstStmt ? firstStmt.getEnd() + 1 : 0;

@@ -15,7 +15,7 @@ import { nodeSourceFlags } from "../fixtures/node-source-flags.ts";
 
 function route(statement: string) {
   return [
-    "export async function route(session) {",
+    "export async function route(session: import('singletrip/drizzle').DrizzlePgSession, pgSession: import('singletrip/pg').PgSingleTripSession) {",
     '  "use singletrip: maxStages=3";',
     "  const rows = await session.db.select().from(items);",
     "  " + statement,
@@ -44,11 +44,13 @@ describe("Calls in transformed code must have a replay contract", () => {
     "const Error = logger; throw new Error('test');",
     "const eq = notify; await session.db.select().where(eq(rows));",
     "await session.db.select().where(eq(rows));",
-    "await session.db.query(pgSql`SELECT 1`);",
+    "await pgSession.db.query(pgSql`SELECT 1`);",
     "const generateUuidV7 = notify; generateUuidV7();",
     "await pendingThenable;",
     "class Event extends sendReceipt() {}",
-    "rows.map(() => generateUuidV7());",
+    "rows.map(() => Date.now());",
+    "randomUUID();",
+    "generateUuidV7();",
     "if (rows.length > Date.now()) return null;",
     "await Promise.all(rows.map(row => session.db.insert(items).values(row)));",
     "await (flag ? session.db.update(items) : session.db.delete(items));",
@@ -62,13 +64,13 @@ describe("Calls in transformed code must have a replay contract", () => {
     'await service["send"](rows);',
     "await (sendReceipt as Sender)(rows);",
     "await (flag ? sendReceipt : logEvent)(rows);",
-    "await Promise.all([session.db.query('SELECT 1'), sendReceipt()]);",
-    "await session.db.query('SELECT 1', [sendReceipt()]);",
-    "await sendReceipt(session.db.query('SELECT 1'));",
+    "await Promise.all([pgSession.db.query('SELECT 1'), sendReceipt()]);",
+    "await pgSession.db.query('SELECT 1', [sendReceipt()]);",
+    "await sendReceipt(pgSession.db.query('SELECT 1'));",
     "await session.db.insert(items).values({id: nextExternalId()});",
     "await mailer.update(rows);",
     "await audit.query(rows);",
-    "await mailer.send('session.db.query(foo)');",
+    "await mailer.send('pgSession.db.query(foo)');",
     "await mailer.send(/* db.select() */ rows);",
     "await fetch('https://example.test/');",
     "void sendReceipt();",
@@ -81,8 +83,8 @@ describe("Calls in transformed code must have a replay contract", () => {
     "rows.map((row) => mailer.send(row));",
     "rows.map(sendReceipt);",
     "(() => sendReceipt())();",
-    "await session.db.query('SELECT 1').then(sendReceipt);",
-    "await Promise.all([session.db.query('SELECT 1'), /* @singletrip-replayable */ lookup(), logEvent()]);",
+    "await pgSession.db.query('SELECT 1').then(sendReceipt);",
+    "await Promise.all([pgSession.db.query('SELECT 1'), /* @singletrip-replayable */ lookup(), logEvent()]);",
     "await /* @singletrip-replayable */ wrap(sendReceipt());",
     "await /* @singletrip-replayable */ createSender().send();",
     "/* @singletrip-replayable */ const a = first(), b = second();",
@@ -91,7 +93,7 @@ describe("Calls in transformed code must have a replay contract", () => {
     'const note = "/* @singletrip-replayable */"; await sendReceipt();',
     "// /* @singletrip-replayable */\n  await sendReceipt();",
     "/* mention /* @singletrip-replayable */ await sendReceipt();",
-    "/* @singletrip-barrier */ await sendReceipt(session.db.query('SELECT 1'));",
+    "/* @singletrip-barrier */ await sendReceipt(pgSession.db.query('SELECT 1'));",
   ])("rejects %s even with additional stages", (statement) => {
     expect(() => compile(statement)).toThrow(UnfusableBarrierError);
   });
@@ -104,7 +106,7 @@ describe("Calls in transformed code must have a replay contract", () => {
       example.replace("drizzle-orm", "./side-effects"),
       example.replace("import { eq }", "import type { eq }"),
       example.replace("{ eq }", "{ notify as eq }"),
-      example.replace("route(session)", "route(session, eq)"),
+      example.replace("route(session:", "route(eq, session:"),
     ]) {
       expect(() => transformSingleTripFused(unsafe)).toThrow(UnfusableBarrierError);
     }
@@ -139,11 +141,11 @@ describe("Calls in transformed code must have a replay contract", () => {
     "const value = await /* @singletrip-replayable */ service.lookup(rows);",
     "const value = await (/* @singletrip-replayable */ service.lookup(rows));",
     "const value = /* @singletrip-replayable */ normalize(rows);",
-    "await Promise.all([session.db.query('SELECT 1'), /* @singletrip-replayable */ service.lookup(rows)]);",
+    "await Promise.all([pgSession.db.query('SELECT 1'), /* @singletrip-replayable */ service.lookup(rows)]);",
     "const value = /* @singletrip-replayable */ wrap(/* @singletrip-replayable */ normalize(rows));",
     "await /* @singletrip-replayable */ service?.lookup?.(rows);",
-    "await session.db.query('SELECT 1', [/* @singletrip-replayable */ normalize(rows)]);",
-    "await session.db.query('SELECT 1 /* fetch() */');",
+    "await pgSession.db.query('SELECT 1', [/* @singletrip-replayable */ normalize(rows)]);",
+    "await pgSession.db.query('SELECT 1 /* fetch() */');",
     "const first = rows.map(row => row.id);",
     "const now = Date.now();",
     "return /* @singletrip-replayable */ service.lookup(rows);",
@@ -156,7 +158,7 @@ describe("Calls in transformed code must have a replay contract", () => {
 
   it.each([
     "await session.db.update(items); return /* @singletrip-replayable */ lookup();",
-    'await session.db.query("/* comment */ UPDATE items SET count = 1"); await session.db.select().from(items);',
+    'await pgSession.db.query("/* comment */ UPDATE items SET count = 1"); await session.db.select().from(items);',
   ])("maintains snapshot checks for %s", (source) => {
     expect(() =>
       transformSingleTripFused(route(source).replace("maxStages=3", "maxStages=1")),
@@ -187,7 +189,7 @@ describe("Calls in transformed code must have a replay contract", () => {
       expect(() => transformSingleTripFused(text)).toThrow(UnfusableBarrierError);
     }
     const source =
-      "export async function normal(){ await notify(); }\n" +
+      'import { generateUuidV7 } from "singletrip";\nexport async function normal(){ await notify(); }\n' +
       route("const id = generateUuidV7();");
     expect(transformSingleTripFused(source).code).toContain(
       "normal(){ await notify(); }",

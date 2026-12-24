@@ -9,7 +9,7 @@ import {
 } from "../../src/connectors/pg/index.ts";
 import { fused } from "../../src/index.ts";
 import { createDrizzlePgSession, withDrizzle } from "../../src/orm/drizzle/index.ts";
-import type { DrizzlePgSession } from "../../src/orm/drizzle/index.ts";
+import type { DrizzlePgSession } from "singletrip/drizzle";
 import {
   CRM_DDL,
   crmSchema,

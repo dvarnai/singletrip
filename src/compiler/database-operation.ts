@@ -1,22 +1,6 @@
 import ts from "typescript";
+import { databaseReceiver } from "./database-receiver.ts";
 
-// Match the actual call chain. Text inside a SQL string, argument or comment
-// never classifies its enclosing call as a database operation.
-const READ_ROOTS = new Set([
-  "select",
-  "selectDistinct",
-  "selectFrom",
-  "findFirst",
-  "findMany",
-]);
-const WRITE_ROOTS = new Set([
-  "insert",
-  "update",
-  "delete",
-  "insertInto",
-  "updateTable",
-  "deleteFrom",
-]);
 const BUILDERS = new Set([
   "select",
   "selectAll",
@@ -58,13 +42,6 @@ export function unwrapExpression(expr: ts.Expression): ts.Expression {
   return expr;
 }
 
-function leaf(expr: ts.Expression): string {
-  if (ts.isIdentifier(expr)) {
-    return expr.text;
-  }
-  return ts.isPropertyAccessExpression(expr) ? expr.name.text : "";
-}
-
 function queryKind(arg: ts.Expression | undefined): "read" | "write" {
   if (arg && ts.isObjectLiteralExpression(arg)) {
     const field = arg.properties.find(
@@ -97,7 +74,7 @@ function isTableQuery(receiver: ts.Expression): boolean {
   return (
     ts.isPropertyAccessExpression(query) &&
     query.name.text === "query" &&
-    leaf(query.expression) === "db"
+    databaseReceiver(query.expression) === "drizzle"
   );
 }
 
@@ -111,36 +88,45 @@ export function databaseOperation(node: ts.CallExpression): "read" | "write" | n
   if (ts.isCallExpression(owner)) {
     return BUILDERS.has(name) ? databaseOperation(owner) : null;
   }
-  const receiver = leaf(owner);
-  if (name === "query" && /^(?:db|pg|client|pool|pgClient)$/u.test(receiver)) {
+  const receiver = databaseReceiver(target.expression);
+  if (name === "query" && receiver === "pg") {
     return queryKind(node.arguments[0]);
   }
-  if (/^(?:db|kysely)$/u.test(receiver)) {
-    if (WRITE_ROOTS.has(name)) {
+  if (receiver === "drizzle") {
+    if (name === "select" || name === "selectDistinct") {
+      return "read";
+    }
+    if (name === "insert" || name === "update" || name === "delete") {
       return "write";
     }
-    if (READ_ROOTS.has(name)) {
+  }
+  if (receiver === "kysely") {
+    if (name === "selectFrom") {
       return "read";
+    }
+    if (name === "insertInto" || name === "updateTable" || name === "deleteFrom") {
+      return "write";
     }
   }
   if ((name === "findFirst" || name === "findMany") && isTableQuery(owner)) {
     return "read";
   }
-  if (
-    /^(?:repo|repository|.*Repo|.*Repository)$/u.test(receiver) &&
-    (name === "findById" || name === "findByIds")
-  ) {
-    return "read";
-  }
-  if (/^(?:session|.*Session)$/u.test(receiver)) {
-    if (name === "mutate") {
-      return "write";
-    }
-    if (name === "readWithGuards" || name === "coalesce") {
-      return "read";
-    }
-  }
   return null;
+}
+
+export function isKyselyUpdate(call: ts.CallExpression): boolean {
+  let receiver: ts.Expression = call;
+  while (ts.isCallExpression(receiver)) {
+    const target = receiver.expression;
+    if (!ts.isPropertyAccessExpression(target)) {
+      return false;
+    }
+    if (target.name.text === "updateTable") {
+      return databaseReceiver(target.expression) === "kysely";
+    }
+    receiver = unwrapExpression(target.expression);
+  }
+  return false;
 }
 
 export function expressionOperation(expression: ts.Expression): "read" | "write" | null {

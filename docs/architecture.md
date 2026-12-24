@@ -20,7 +20,7 @@
 
 ---
 
-The compiler checks calls before partitioning a fused function. `replay-annotations.ts` resolves call-site markers, `replay-bindings.ts` checks the current file for local declarations and named imports, `database-operation.ts` recognizes supported query chains and `replay-safety.ts` rejects unclassified calls. A barrier runs outside capture and replay. See [cross-await fusion](./cross-await-fusion.md).
+The compiler checks calls before partitioning a fused function. `replay-annotations.ts` resolves call-site markers, `local-bindings.ts` shares a per-file TypeScript checker, and `database-receiver.ts` traces types and factory imports before `database-operation.ts` classifies query chains. `replay-safety.ts` rejects unclassified calls. After partitioning, `replay-mutations.ts` checks writes against each stage’s local declarations. `assertStandaloneFusePlan` checks the ambient context and coordinator before entering workflows with barriers or multiple stages. See [cross-await fusion](./cross-await-fusion.md).
 
 The package gate installs a tarball into an independent consumer. It checks application and router contracts before loading optional peers, then Drizzle contracts, compiler behavior and the published examples. Update those fixtures alongside changes to supported APIs.
 
@@ -50,6 +50,8 @@ Every ORM and SQL builder on `node-postgres` funnels through `client.query(...)`
 ## How PostgreSQL rows reach each caller
 
 A single physical read uses the normal driver query. Multiple reads share one SQL statement via `compilePgReadEnvelope`, `offsetPgParameters` and `stripTrailingSemicolon`. Each proxied result carries column names, PostgreSQL type identifiers (OIDs) and text values. The SQL materializes each read once, uses a null record's `record_send` header for field types, and transports each row as PostgreSQL composite text. This preserves precision, SQL nulls and empty strings without guessing a type from the length of a number.
+
+For batched proxied reads the connector sends one JSON metadata header, a newline and adjacent composite records in each text cell. `string_agg` avoids escaping every record as JSON. The decoder reads quoted fields and record boundaries directly. Embedded newlines, quotes, delimiters and backslashes remain part of the field. Guarded mutation and fused plan projections keep JSON cells and share the record parser. Queries without guards bypass guard reuse planning.
 
 After alias remapping and primary-key routing, each caller gets its own `getTypeParser(oid, "text")` result or the default `pg.types` parser. Default `int8` and `numeric` remain strings. Timestamps can become `Date` objects. Positional `rowMode: "array"` preserves repeated column names. Drizzle applies its own row mapping. Explicit low-level step projections with `columnCastModes` use their declared JSON or text casts.
 

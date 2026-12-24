@@ -7,6 +7,7 @@ const runtimeEntry = path
   .replaceAll("\\", "/");
 
 export default defineConfig({
+  resolve: { alias: [{ find: /^singletrip$/u, replacement: runtimeEntry }] },
   plugins: [
     singleTripVitePlugin({
       runtimeImportSpecifier: runtimeEntry,

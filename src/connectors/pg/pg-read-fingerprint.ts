@@ -28,7 +28,11 @@ function stripLiteralsAndCommentsForVolatilityCheck(sqlText: string): string {
 }
 
 export function hasVolatileSqlFunction(sqlText: string): boolean {
-  return VOLATILE_SQL_PATTERN.test(stripLiteralsAndCommentsForVolatilityCheck(sqlText));
+  // Every pattern requires a call, and stripping literals cannot introduce '('.
+  return (
+    sqlText.includes("(") &&
+    VOLATILE_SQL_PATTERN.test(stripLiteralsAndCommentsForVolatilityCheck(sqlText))
+  );
 }
 
 export function normalizeSqlForFingerprint(sqlText: string): string {

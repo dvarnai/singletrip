@@ -6,7 +6,7 @@ Thrown at compile time (`transformSingleTripFused`) or symbolic capture time (`e
 
 ### Calls without a replay contract
 
-A call that may run twice is a compilation error. Inspect its source line and arguments. Only mark an audited, repeatable helper with `/* @singletrip-replayable */` immediately before the call. For an effect, move it outside fusion or put `/* @singletrip-barrier */` on a separate statement. Stage count alone never authorizes replay.
+A call that may run twice is a compilation error. Inspect its source line and arguments. Only mark an audited, repeatable helper with `/* @singletrip-replayable */` immediately before the call. For an effect, move it outside fusion or put `/* @singletrip-barrier */` on a separate statement. Stage count alone never authorizes replay. Trace query parameters to their imported session types. A matching variable name alone is insufficient. Assign only to local variables in the same function and stage. Move writes to objects and captured bindings outside replay. If `assertStandaloneFusePlan` rejects a nested method, put its barrier or stage split in the outer workflow.
 
 ### Cause A: Tainted JavaScript Transformation Fed Into a Downstream SQL Parameter
 

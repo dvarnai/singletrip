@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  checkPostBudget,
   readContainerCpuMs,
   readOptions,
   runLoad,
@@ -34,6 +35,8 @@ describe("concurrent read benchmark", () => {
       ["--pool-sizes", "1,0"],
       ["--concurrency", "5", "--samples", "4"],
       ["--rows", "1.5"],
+      ["--max-post-ms", "0"],
+      ["--max-post-ms", "Infinity"],
       ["--warmups", "-2"],
     ]) {
       expect(() => readOptions(args, {})).toThrow();
@@ -75,6 +78,26 @@ describe("concurrent read benchmark", () => {
     expect(metrics.p95Ms).toBeGreaterThanOrEqual(metrics.p50Ms);
     expect(metrics.poolWaitPerDispatch.p95Ms).toBeGreaterThanOrEqual(0);
     expect(metrics.requestsPerSecond).toBeGreaterThan(0);
+    expect(metrics.clientCpuMs).toBeGreaterThanOrEqual(0);
+    for (const phase of [
+      metrics.beforeFirstDispatch,
+      metrics.driverPerDispatch,
+      metrics.afterLastDispatch,
+    ]) {
+      expect(phase.p50Ms).toBeGreaterThanOrEqual(0);
+      expect(phase.p95Ms).toBeGreaterThanOrEqual(phase.p50Ms);
+    }
+  });
+
+  it("applies an optional post-dispatch threshold to singletrip only", () => {
+    const metrics = { strategy: "singletrip", afterLastDispatch: { p50Ms: 1.2 } };
+    const { maxPostMs } = readOptions(["--max-post-ms", "1.2"], {});
+    expect(() => checkPostBudget(metrics, maxPostMs)).not.toThrow();
+    expect(() => checkPostBudget(metrics, null)).not.toThrow();
+    expect(() => checkPostBudget(metrics, 1)).toThrow("--max-post-ms");
+    expect(() =>
+      checkPostBudget({ ...metrics, strategy: "parallel pg" }, 1),
+    ).not.toThrow();
   });
 
   it("releases the checked-out client when a query rejects", async () => {
