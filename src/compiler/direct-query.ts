@@ -3,6 +3,8 @@ import { classifySqlIntent } from "../core/sql-intent.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
 import { databaseReceiver, isSession } from "./database-receiver.ts";
 import { queryBuilders } from "./query-contracts.ts";
+import { staticExecute, staticQueryText } from "./static-query.ts";
+import { hiddenQueryCallback, rawQueryArguments } from "./query-arguments.ts";
 
 const BUILDERS = new Set(queryBuilders.chains);
 
@@ -10,31 +12,12 @@ function isRelational(kind: string | null) {
   return kind === "relational" || kind === "relationalClient";
 }
 
-export function queryKind(arg: ts.Expression | undefined): "read" | "write" {
-  if (arg && ts.isObjectLiteralExpression(arg)) {
-    const field = arg.properties.find(
-      (prop) =>
-        ts.isPropertyAssignment(prop) &&
-        (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
-        prop.name.text === "text",
-    );
-    return queryKind(
-      field && ts.isPropertyAssignment(field) ? field.initializer : undefined,
-    );
+function queryKind(node: ts.CallExpression): "read" | "write" | null {
+  const arg = node.arguments[0];
+  if (!arg || !rawQueryArguments(node)) {
+    return null;
   }
-  const value = arg && ts.isTaggedTemplateExpression(arg) ? arg.template : arg;
-  // A tagged SQL template binds values. Plain template substitutions can
-  // replace arbitrary SQL, so only classify complete static text there.
-  const text =
-    value && ts.isStringLiteralLike(value)
-      ? value.text
-      : arg &&
-          ts.isTaggedTemplateExpression(arg) &&
-          value &&
-          ts.isTemplateExpression(value)
-        ? value.head.text +
-          value.templateSpans.map((span) => " $1 " + span.literal.text).join("")
-        : "";
+  const text = staticQueryText(arg) ?? "";
   return classifySqlIntent(text) === "read" ? "read" : "write";
 }
 
@@ -57,6 +40,9 @@ export function directQuery(node: ts.CallExpression): "read" | "write" | null {
   }
   const name = target.name.text;
   const owner = unwrapExpression(target.expression);
+  if (hiddenQueryCallback(node, name)) {
+    return null;
+  }
   if (ts.isCallExpression(owner)) {
     return BUILDERS.has(name) ? directQuery(owner) : null;
   }
@@ -65,7 +51,10 @@ export function directQuery(node: ts.CallExpression): "read" | "write" | null {
     return "write";
   }
   if (name === "query" && (receiver === "client" || receiver === "pool")) {
-    return queryKind(node.arguments[0]);
+    return queryKind(node);
+  }
+  if (name === "execute" && isRelational(receiver)) {
+    return staticExecute(node);
   }
   const profile =
     receiver === "builder"

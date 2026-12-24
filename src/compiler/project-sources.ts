@@ -1,4 +1,4 @@
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
@@ -43,6 +43,9 @@ function canonical(file: string): string {
 const ownConfig = canonical(
   fileURLToPath(new URL("../../tsconfig.json", import.meta.url)),
 );
+const ownRuntime = canonical(
+  fileURLToPath(new URL("../../src/index.ts", import.meta.url)),
+);
 
 function selfImport(options: ts.CompilerOptions, specifier: string, file: string) {
   const config = options.configFilePath;
@@ -53,6 +56,22 @@ function selfImport(options: ts.CompilerOptions, specifier: string, file: string
     mapped &&
     canonical(resolve(dirname(config), mapped)) === canonical(file)
   );
+}
+
+function redirects(options: ts.CompilerOptions, specifier: string) {
+  return Object.keys(options.paths ?? {}).some((pattern) => {
+    const wildcard = pattern.indexOf("*");
+    if (wildcard < 0) {
+      return pattern === specifier;
+    }
+    // A catch-all path can be a package fallback. A specific project alias
+    // that failed to resolve should be reported as missing.
+    return (
+      pattern !== "*" &&
+      specifier.startsWith(pattern.slice(0, wildcard)) &&
+      specifier.endsWith(pattern.slice(wildcard + 1))
+    );
+  });
 }
 
 // Per-transform caches share source identity across diamonds and cycles,
@@ -73,6 +92,9 @@ class Project {
 
   public lookup(source: ts.SourceFile, specifier: string) {
     const path = specifier.startsWith("file:") ? fileURLToPath(specifier) : specifier;
+    if (isAbsolute(path) && canonical(path) === ownRuntime) {
+      return "singletrip";
+    }
     const resolved = ts.resolveModuleName(
       path,
       sourcePath(source.fileName),
@@ -83,11 +105,16 @@ class Project {
     if (!resolved) {
       // An explicit redirect that could not be inspected (for instance into
       // node_modules) cannot confer the original package's contracts.
-      return /^\.{1,2}\//u.test(path) || this.options.paths?.[specifier]
+      return isAbsolute(path) ||
+        /^\.{1,2}\//u.test(path) ||
+        redirects(this.options, specifier)
         ? null
         : specifier;
     }
     const file = resolved.resolvedFileName;
+    if (canonical(file) === ownRuntime) {
+      return "singletrip";
+    }
     if (selfImport(this.options, specifier, file)) {
       return specifier;
     }

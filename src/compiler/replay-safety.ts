@@ -16,6 +16,8 @@ import {
 } from "./replay-annotations.ts";
 import { isReplayableClass, methodContract } from "./replay-classes.ts";
 import { isQueryExpression } from "./query-expressions.ts";
+import { wrapperRejection } from "./query-wrapper.ts";
+import { readsGetter } from "./visible-getter.ts";
 import { isGlobal } from "./local-bindings.ts";
 import {
   isCollectionProjection,
@@ -119,8 +121,12 @@ function checkCallPosition(
   }
   const memoized = ts.isCallExpression(node) ? isMemoizedCall(node) : isCurrentDate(node);
   if (memoized) {
+    // An implicit return in a concise arrow keeps the expression's original
+    // parent. Stop at that arrow, while still rejecting nested callbacks.
+    const boundary =
+      ts.isReturnStatement(stmt) && stmt.expression ? stmt.expression.parent : stmt;
     let parent = node.parent;
-    while (parent !== stmt) {
+    while (parent !== boundary) {
       if (ts.isFunctionLike(parent)) {
         reject(
           node,
@@ -158,12 +164,16 @@ function checkInvocation(
           isGlobal(target))
       : isQueryExpression(node, stmt);
   if (!recognized && !isReplayable(node, stmt, source)) {
+    const method = ts.isCallExpression(node) && methodContract(node).method;
+    const detail = method && wrapperRejection(method);
     reject(
       node,
       source,
       'Call to "' +
         callName(target) +
-        '" may run twice during capture and replay. For queries use a typed session proxy. Use @replayable on the method or /* @singletrip-replayable */ here only if safe to repeat. ' +
+        '" may run twice during capture and replay. ' +
+        (detail ? detail + " " : "For queries use a typed session proxy. ") +
+        "Use @replayable on the method or /* @singletrip-replayable */ here only if safe to repeat. " +
         "Move effects outside fusion, decorate a method with @barrier or use a separate /* @singletrip-barrier */ statement.",
     );
   }
@@ -204,6 +214,13 @@ function assertStatementSafe(stmt: ts.Statement, source: ts.SourceFile): void {
   const visit = (node: ts.Node): void => {
     if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) {
       return;
+    }
+    if (!barrier && readsGetter(node)) {
+      reject(
+        node,
+        source,
+        "A getter may run twice during capture and replay. Read it outside fusion and pass the value as an argument.",
+      );
     }
     if (
       ts.isCallExpression(node) &&

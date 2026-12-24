@@ -64,6 +64,8 @@ Each `FusionReportEntry` gives the `file`, one-based `line`, `targetName`, `stat
 | `skipped`  | An async function had no applicable opt-in, or an inherited opt-in left a synchronous helper or declared helper alone. The estimate is `null`. |
 | `rejected` | The line identifies the failing code. No valid plan exists for this target. The estimate is `null`.                                            |
 
+Read `reason` alongside the count. It points to the line of a read that needs a fresh snapshot, a guard that runs in JavaScript before or after a write, or an external barrier. A trailing barrier can appear in a one-trip plan. If a visible repository method fails inference, look for the file and line of the unsupported operation inside the helper as well as the call site.
+
 The estimate assumes all stages run. A guard may stop the workflow sooner. Opaque helper calls may capture no queries, and external services have their own latency. Verify dispatches using `session.metrics()`. The estimate neither changes the budget nor guarantees a trip count.
 
 `transformSingleTripFused` exposes the same `report` on success. Set `onReport(entry)` on the transform, a bundler plugin or `registerSingleTripHooks` to receive all entries before a rejection throws `UnfusableBarrierError`. A single rejection blocks output for the whole module. Include and exclude filters still control which files reach adapters. To check for missing plugin coverage, compare the standalone analysis with what the build reports.

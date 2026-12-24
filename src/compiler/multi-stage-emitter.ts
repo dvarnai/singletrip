@@ -84,7 +84,6 @@ export function emitMultiStageBody(options: {
   const lineMappings: (number | null)[] = [options.bodyOpenOrigLine];
   const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
   const earlyFalseLiteral = options.isTsFile ? "false as const" : "false";
-  const cumulativeDbVars = new Set<string>();
 
   const pushSynthetic = (text: string, mappedLine: number): void => {
     for (const line of text.split("\n")) {
@@ -135,11 +134,7 @@ export function emitMultiStageBody(options: {
       fullCode: options.fullCode,
       isTsFile: options.isTsFile,
       wrapEarlyReturnForMultiStage: !isLastPartition,
-      initialDbVars: cumulativeDbVars,
     });
-    for (const dbVar of part.dbVariables) {
-      cumulativeDbVars.add(dbVar);
-    }
 
     for (const hdr of emitStageHeaderLines({
       isLastPartition,

@@ -42,7 +42,8 @@ function matches(name: ts.DeclarationName | undefined, key: string) {
 }
 
 // Inspect data members only. An accessor, computed member, duplicate key or
-// method declaration cannot establish a concrete dependency.
+// method declaration (null) must block lookup in a base type. Only a genuinely
+// absent member (undefined) permits an inherited dependency.
 export function receiverField(
   owner: ts.ClassDeclaration | ts.InterfaceDeclaration | ts.TypeLiteralNode,
   key: string,
@@ -66,10 +67,10 @@ export function receiverField(
         ts.isComputedPropertyName(member.name) ||
         ts.isAutoAccessorPropertyDeclaration(member)
       ) {
-        return undefined;
+        return null;
       }
       fields.push(member);
     }
   }
-  return fields.length === 1 ? fields[0] : undefined;
+  return fields.length > 1 ? null : fields[0];
 }

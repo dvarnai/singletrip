@@ -232,7 +232,50 @@ describe("Fusion report", () => {
     ]);
     expect(observed[1]?.reason).toContain("@barrier");
     expect(observed[2]?.reason).toContain("@replayable");
+    expect(observed[4]?.reason).toMatch(/Line 7 .*external barrier/u);
+    expect(observed[5]?.reason).toMatch(/Line 8 .*external barrier/u);
+    expect(observed[6]?.reason).toMatch(/Line 9 .*fresh snapshot/u);
     expect(observed[7]?.reason).toContain("opt-in");
+  });
+
+  it("explains JavaScript boundaries and uncertain helper costs", () => {
+    const report = analyzeSingleTripFusion(
+      [
+        "@fused({ maxStages: 2 }) class Ops {",
+        "  async run(" + param + ") {",
+        "    const r = await " + read + ";",
+        "    if (r.rowCount < 2) return null;",
+        "    const result = await " + update + ";",
+        "    if (!result.rows.length) return null;",
+        "    return result;",
+        "  }",
+        "  async helper() { return /* @singletrip-replayable */ lookup(); }",
+        "}",
+      ].join("\n"),
+    );
+    expect(report[0]?.estimatedRoundTrips).toBe(2);
+    expect(report[0]?.reason).toMatch(
+      /Line 4 .*before the write.*Line 6 .*after the write/u,
+    );
+    expect(report[1]?.reason).toContain("may issue no SQL");
+  });
+
+  it("locates a rejected wrapper in addition to its caller", () => {
+    const report = analyzeSingleTripFusion(
+      [
+        "class Repo {",
+        "  lookup() { if (flag) return something(); return null; }",
+        "}",
+        "async function run(repo: Repo) {",
+        '  "use singletrip";',
+        "  return repo.lookup();",
+        "}",
+      ].join("\n"),
+      { fileName },
+    );
+    expect(report[0]).toMatchObject({ status: "rejected", line: 6 });
+    expect(report[0]?.reason).toContain("Cannot infer lookup at " + fileName + ":2");
+    expect(report[0]?.reason).toContain("unconditional final return");
   });
 
   it("reports all rejections and never returns a partially transformed module", () => {

@@ -1,5 +1,5 @@
 import ts from "typescript";
-import { databaseReceiver } from "./database-receiver.ts";
+import { databaseReceiver, instanceClass } from "./database-receiver.ts";
 import { importedOperator, sqlExpressions, sqlTags } from "./query-contracts.ts";
 import type { QueryWrapperValue } from "./types/query-wrapper-value.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
@@ -85,30 +85,43 @@ function mappedRows(expr: ts.Expression): ts.Expression | null {
  * accepted except a mapper whose body is checked against its own parameter. */
 export class QueryWrapperValues {
   private readonly locals = new Map<string, QueryWrapperValue>();
-  private readonly literals = new Map<string, ts.StringLiteralLike>();
+  private readonly tuples = new Map<string, readonly QueryWrapperValue[]>();
 
-  public literal(expression: ts.Expression): ts.StringLiteralLike | undefined {
+  public tuple(expression: ts.Expression): readonly QueryWrapperValue[] | undefined {
     const expr = unwrapExpression(expression);
-    if (ts.isStringLiteralLike(expr)) {
-      return expr;
-    }
-    return ts.isIdentifier(expr) ? this.literals.get(expr.text) : undefined;
+    return ts.isIdentifier(expr) ? this.tuples.get(expr.text) : undefined;
   }
 
-  public declareBinding(
+  public declareTuple(
     name: ts.BindingName,
-    value: QueryWrapperValue,
-    init?: ts.Expression,
+    items: readonly QueryWrapperValue[],
   ): boolean {
+    if (ts.isIdentifier(name)) {
+      this.tuples.set(name.text, items);
+      return this.declareBinding(name, "projection");
+    }
+    return (
+      ts.isArrayBindingPattern(name) &&
+      name.elements.length > 0 &&
+      name.elements.every((item, index) => {
+        const value = items[index];
+        return (
+          !!value &&
+          ts.isBindingElement(item) &&
+          !item.dotDotDotToken &&
+          !item.initializer &&
+          this.declareBinding(item.name, value)
+        );
+      })
+    );
+  }
+
+  public declareBinding(name: ts.BindingName, value: QueryWrapperValue): boolean {
     if (ts.isIdentifier(name)) {
       if (this.locals.has(name.text)) {
         return false;
       }
       this.locals.set(name.text, value);
-      const literal = init && this.literal(init);
-      if (literal) {
-        this.literals.set(name.text, literal);
-      }
       return true;
     }
     const item = name.elements[0];
@@ -211,17 +224,16 @@ export class QueryWrapperValues {
       return ts.isCallExpression(call) ? query(call) : null;
     }
     if (ts.isPropertyAccessExpression(expr)) {
-      if (expr.expression.kind === ts.SyntaxKind.ThisKeyword && databaseReceiver(expr)) {
+      if (
+        expr.expression.kind === ts.SyntaxKind.ThisKeyword &&
+        (databaseReceiver(expr) || instanceClass(expr))
+      ) {
         return "input";
       }
       return property(this.inspect(expr.expression, query), expr.name.text);
     }
     if (ts.isElementAccessExpression(expr)) {
-      return ts.isNumericLiteral(expr.argumentExpression) &&
-        expr.argumentExpression.text === "0" &&
-        this.inspect(expr.expression, query) === "rows"
-        ? "row"
-        : null;
+      return this.element(expr, query);
     }
     if (
       ts.isBinaryExpression(expr) &&
@@ -236,5 +248,22 @@ export class QueryWrapperValues {
       return this.inspect(mapped, query) === "rows" ? "set" : null;
     }
     return this.input(expr);
+  }
+
+  private element(
+    expr: ts.ElementAccessExpression,
+    query?: (call: ts.CallExpression) => QueryWrapperValue | null,
+  ): QueryWrapperValue | null {
+    const index = expr.argumentExpression;
+    if (!ts.isNumericLiteral(index)) {
+      return null;
+    }
+    const items = this.tuple(expr.expression);
+    if (items) {
+      return items[Number(index.text)] ?? null;
+    }
+    return index.text === "0" && this.inspect(expr.expression, query) === "rows"
+      ? "row"
+      : null;
   }
 }

@@ -6,9 +6,9 @@ export type StagePartition =
       readonly statements: readonly ts.Statement[];
       readonly hasWrites: boolean;
       readonly stageIndex: number;
-      readonly dbVariables: ReadonlySet<string>;
     }
   | {
       readonly kind: "barrier-segment";
+      readonly reason: "external" | "before-write" | "after-write" | "local";
       readonly statements: readonly ts.Statement[];
     };

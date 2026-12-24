@@ -1,15 +1,27 @@
 import ts from "typescript";
-import { singleDeclaration } from "./local-bindings.ts";
-import { receiverTypes, sessionFactories } from "./query-contracts.ts";
+import type { ReceiverObject } from "./interfaces/receiver-object.ts";
+import { isUnbound, singleDeclaration } from "./local-bindings.ts";
+import {
+  receiverTypes,
+  repositorySessionArguments,
+  sessionFactories,
+} from "./query-contracts.ts";
 import {
   concreteClass,
   constructorClass,
   receiverField,
   thisClass,
 } from "./receiver-class.ts";
-import { resolveReference, resolveTypeOrigin } from "./relative-declarations.ts";
+import {
+  resolveReference,
+  resolveTypeOrigin,
+  resolveTypeReference,
+} from "./relative-declarations.ts";
 import type { DatabaseReceiver } from "./types/database-receiver.ts";
+import type { ReceiverField } from "./types/receiver-field.ts";
 import type { ReceiverOrigin } from "./types/receiver-origin.ts";
+
+const noBindings: ReceiverObject["bindings"] = new Map();
 
 const clients = new Map<DatabaseReceiver, DatabaseReceiver>([
   ["sqlSession", "client"],
@@ -34,7 +46,13 @@ function property(
     return undefined;
   }
   if (typeof receiver !== "string") {
-    return fromBinding(receiverField(receiver, key, isStatic), seen);
+    const field = objectField(receiver, key, isStatic, seen);
+    if (!field) {
+      return undefined;
+    }
+    return ts.isTypeNode(field.declaration)
+      ? fromType(field.declaration, seen, field.bindings)
+      : fromBinding(field.declaration, seen, field.bindings);
   }
   if (key === "db") {
     return clients.get(receiver);
@@ -48,16 +66,86 @@ function property(
   return undefined;
 }
 
+// A base that cannot be inspected might supply the same key. Resolve the
+// field independently for each base and reject conflicts and cycles.
+function objectField(
+  owner: ReceiverObject,
+  key: string,
+  isStatic: boolean,
+  seen: Set<ts.Node>,
+): ReceiverField | null | undefined {
+  const { declaration, bindings } = owner;
+  const field = receiverField(declaration, key, isStatic);
+  if (field !== undefined) {
+    return field && { declaration: field, bindings };
+  }
+  if (ts.isTypeLiteralNode(declaration) || key.startsWith("#")) {
+    return undefined;
+  }
+  if (seen.has(declaration)) {
+    return null;
+  }
+  seen.add(declaration);
+  const parents = declaration.heritageClauses?.find(
+    (h) => h.token === ts.SyntaxKind.ExtendsKeyword,
+  );
+  let inherited: ReceiverField | undefined;
+  for (const base of parents?.types ?? []) {
+    const candidate = inheritedField(owner, base, key, isStatic, new Set(seen));
+    // Two paths to the same inherited declaration are harmless when its type
+    // bindings are also identical. Competing declarations remain ambiguous.
+    if (
+      candidate === null ||
+      (candidate &&
+        inherited &&
+        (candidate.declaration !== inherited.declaration ||
+          candidate.bindings !== inherited.bindings))
+    ) {
+      return null;
+    }
+    inherited ??= candidate;
+  }
+  return inherited;
+}
+
+function inheritedField(
+  owner: ReceiverObject,
+  base: ts.ExpressionWithTypeArguments,
+  key: string,
+  isStatic: boolean,
+  branch: Set<ts.Node>,
+): ReceiverField | null | undefined {
+  const { declaration, bindings } = owner;
+  // A published repository can expose its protected session through an
+  // explicit generic argument. Local members (including accessors) win.
+  const origin = ts.isClassDeclaration(declaration)
+    ? resolveReference(base.expression)
+    : undefined;
+  if (key === "session" && !isStatic && typeof origin === "string") {
+    const index = repositorySessionArguments.get(origin);
+    const type = index === undefined ? undefined : base.typeArguments?.[index];
+    return type ? { declaration: type, bindings } : null;
+  }
+  const parent = ts.isInterfaceDeclaration(declaration)
+    ? namedType(base.expression, base.typeArguments, branch, bindings)
+    : applyType(origin, base.typeArguments, branch, bindings);
+  if (!parent || typeof parent === "string") {
+    return null;
+  }
+  return objectField(parent, key, isStatic, branch);
+}
+
 function importedType(
   origin: string,
   args: readonly ts.TypeNode[] | undefined,
   seen: Set<ts.Node>,
+  bindings: ReceiverObject["bindings"],
 ): DatabaseReceiver | undefined {
   const kind = receiverTypes.get(origin);
   if (kind !== "session" && kind !== "managed") {
     return kind;
   }
-  const inner = args?.[0] && fromType(args[0], seen);
+  const inner = args?.[0] && fromType(args[0], seen, bindings);
   if (kind === "managed") {
     if (inner === "sqlSession") {
       return "managedSql";
@@ -82,39 +170,98 @@ function importedType(
   return "session";
 }
 
-function fromType(type: ts.TypeNode, seen: Set<ts.Node>): ReceiverOrigin | undefined {
+// Bind parameters by declaration identity. Two uses of Box<T> can resolve to
+// different objects in the same expression. A constraint alone proves nothing.
+function applyType(
+  origin: ts.Declaration | string | undefined,
+  args: readonly ts.TypeNode[] | undefined,
+  seen: Set<ts.Node>,
+  bindings: ReceiverObject["bindings"],
+): ReceiverOrigin | undefined {
+  if (!origin) {
+    return undefined;
+  }
+  if (typeof origin === "string") {
+    return importedType(origin, args, seen, bindings);
+  }
+  if (ts.isTypeParameterDeclaration(origin)) {
+    return bindings.get(origin);
+  }
+  const declaration =
+    ts.isTypeAliasDeclaration(origin) || ts.isInterfaceDeclaration(origin)
+      ? origin
+      : concreteClass(origin);
+  if (!declaration) {
+    return undefined;
+  }
+  if (declaration.typeParameters?.length) {
+    const params = new Map(bindings);
+    for (const [index, param] of declaration.typeParameters.entries()) {
+      const supplied = args?.[index];
+      const arg = supplied ?? param.default;
+      params.set(
+        param,
+        arg && fromType(arg, new Set(seen), supplied ? bindings : params),
+      );
+    }
+    bindings = params;
+  }
+  return ts.isTypeAliasDeclaration(declaration)
+    ? fromType(declaration.type, seen, bindings)
+    : { declaration, bindings };
+}
+
+function namedType(
+  target: ts.Expression | ts.EntityName,
+  args: readonly ts.TypeNode[] | undefined,
+  seen: Set<ts.Node>,
+  bindings: ReceiverObject["bindings"],
+) {
+  if (
+    ts.isIdentifier(target) &&
+    target.text === "Readonly" &&
+    isUnbound(target) &&
+    args?.length === 1 &&
+    args[0]
+  ) {
+    return fromType(args[0], seen, bindings);
+  }
+  return applyType(resolveTypeReference(target), args, seen, bindings);
+}
+
+function fromType(
+  type: ts.TypeNode,
+  seen: Set<ts.Node>,
+  bindings: ReceiverObject["bindings"],
+): ReceiverOrigin | undefined {
   if (seen.has(type)) {
     return undefined;
   }
   seen.add(type);
   if (ts.isParenthesizedTypeNode(type)) {
-    return fromType(type.type, seen);
+    return fromType(type.type, seen, bindings);
   }
   if (ts.isIndexedAccessTypeNode(type) && ts.isLiteralTypeNode(type.indexType)) {
     const key = type.indexType.literal;
     if (ts.isStringLiteral(key)) {
-      return property(fromType(type.objectType, seen), key.text, seen);
+      return property(fromType(type.objectType, seen, bindings), key.text, seen);
     }
   }
   if (ts.isTypeLiteralNode(type)) {
-    return type;
+    return { declaration: type, bindings };
   }
   if (!ts.isTypeReferenceNode(type) && !ts.isImportTypeNode(type)) {
     return undefined;
   }
-  const origin = resolveTypeOrigin(type);
-  if (typeof origin === "string") {
-    return importedType(origin, type.typeArguments, seen);
-  }
-  if (origin && ts.isTypeAliasDeclaration(origin)) {
-    return fromType(origin.type, seen);
-  }
-  return origin && ts.isInterfaceDeclaration(origin) ? origin : concreteClass(origin);
+  return ts.isTypeReferenceNode(type)
+    ? namedType(type.typeName, type.typeArguments, seen, bindings)
+    : applyType(resolveTypeOrigin(type), type.typeArguments, seen, bindings);
 }
 
 function fromBinding(
   decl: ts.Declaration | undefined,
   seen: Set<ts.Node>,
+  bindings: ReceiverObject["bindings"],
 ): ReceiverOrigin | undefined {
   if (!decl || seen.has(decl)) {
     return undefined;
@@ -123,13 +270,13 @@ function fromBinding(
   if (ts.isParameter(decl) || ts.isPropertySignature(decl)) {
     // A caller can override a default argument. Its initializer alone cannot
     // authorize an otherwise untyped parameter.
-    return decl.type && fromType(decl.type, seen);
+    return decl.type && fromType(decl.type, seen, bindings);
   }
   if (ts.isPropertyDeclaration(decl)) {
     if (decl.initializer) {
       return resolveReceiver(decl.initializer, seen);
     }
-    return decl.type && fromType(decl.type, seen);
+    return decl.type && fromType(decl.type, seen, bindings);
   }
   if (
     ts.isVariableDeclaration(decl) &&
@@ -147,10 +294,38 @@ function fromBinding(
   ) {
     const key = decl.propertyName ?? decl.name;
     if (ts.isIdentifier(key) || ts.isStringLiteral(key)) {
-      return property(fromBinding(decl.parent.parent, seen), key.text, seen);
+      return property(fromBinding(decl.parent.parent, seen, bindings), key.text, seen);
     }
   }
   return undefined;
+}
+
+function access(
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  seen: Set<ts.Node>,
+): ReceiverOrigin | undefined {
+  let key: string;
+  if (ts.isPropertyAccessExpression(node)) {
+    key = node.name.text;
+  } else {
+    const index = node.argumentExpression;
+    if (!ts.isStringLiteralLike(index) || index.text.startsWith("#")) {
+      return undefined;
+    }
+    key = index.text;
+  }
+  const owner = resolveReceiver(node.expression, seen);
+  const isStatic =
+    node.expression.kind === ts.SyntaxKind.ThisKeyword &&
+    typeof owner === "object" &&
+    !!ts.findAncestor(
+      node,
+      (p) =>
+        (ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p)) &&
+        p.parent === owner.declaration &&
+        !!(ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static),
+    );
+  return property(owner, key, seen, isStatic);
 }
 
 function resolveReceiver(
@@ -169,13 +344,16 @@ function resolveReceiver(
     return resolveReceiver(node.expression, seen);
   }
   if (ts.isIdentifier(node)) {
-    return fromBinding(singleDeclaration(node), seen);
+    return fromBinding(singleDeclaration(node), seen, noBindings);
   }
-  if (ts.isNewExpression(node)) {
-    return constructorClass(node.expression);
-  }
-  if (node.kind === ts.SyntaxKind.ThisKeyword) {
-    return thisClass(node);
+  if (ts.isNewExpression(node) || node.kind === ts.SyntaxKind.ThisKeyword) {
+    const declaration = ts.isNewExpression(node)
+      ? constructorClass(node.expression)
+      : thisClass(node);
+    if (ts.isNewExpression(node) && node.typeArguments?.length) {
+      return applyType(declaration, node.typeArguments, seen, noBindings);
+    }
+    return declaration && { declaration, bindings: noBindings };
   }
   if (ts.isCallExpression(node)) {
     const origin = resolveReference(node.expression);
@@ -188,18 +366,8 @@ function resolveReceiver(
     }
     return kind;
   }
-  if (ts.isPropertyAccessExpression(node)) {
-    const owner = resolveReceiver(node.expression, seen);
-    const isStatic =
-      node.expression.kind === ts.SyntaxKind.ThisKeyword &&
-      !!ts.findAncestor(
-        node,
-        (p) =>
-          ts.isMethodDeclaration(p) &&
-          p.parent === owner &&
-          !!(ts.getCombinedModifierFlags(p) & ts.ModifierFlags.Static),
-      );
-    return property(owner, node.name.text, seen, isStatic);
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    return access(node, seen);
   }
   return undefined;
 }
@@ -225,7 +393,7 @@ export function databaseReceiver(node: ts.Expression): DatabaseReceiver | null {
 
 export function instanceClass(node: ts.Expression) {
   const result = receiverOf(node);
-  return result && typeof result !== "string" && ts.isClassDeclaration(result)
-    ? result
+  return result && typeof result !== "string" && ts.isClassDeclaration(result.declaration)
+    ? result.declaration
     : undefined;
 }

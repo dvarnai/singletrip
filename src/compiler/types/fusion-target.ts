@@ -6,8 +6,9 @@ export type FusionTarget = {
     | ts.FunctionDeclaration
     | ts.FunctionExpression
     | ts.ArrowFunction;
-  readonly body: ts.Block;
+  readonly body: ts.ConciseBody;
+  readonly statements: readonly ts.Statement[];
+  readonly useThis: boolean;
   readonly targetName: string;
   readonly maxStages: number;
-  readonly skipFirstDirectiveStmt: boolean;
 };

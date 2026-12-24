@@ -1,11 +1,11 @@
 import ts from "typescript";
 import {
   classifyStatementAwaitKind,
-  collectStatementBoundDbVars,
   statementUnconditionallyAborts,
   hasNestedExit,
 } from "./cfg-stage-partitioner.ts";
 import { databaseReceiver } from "./database-receiver.ts";
+import { GuardBindings } from "./guard-bindings.ts";
 import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
 import { isCurrentDate, isMemoizedCall } from "./replay-bindings.ts";
 import type { SourceMappedChunk } from "./types/source-mapped-chunk.ts";
@@ -134,21 +134,26 @@ function computeLastCaptureIndex(
   statements: readonly ts.Statement[],
   sourceFile: ts.SourceFile,
 ): number {
-  const dbVars = new Set<string>();
+  const bindings = new GuardBindings();
   let lastIdx = -1;
   for (const [idx, stmt] of statements.entries()) {
+    bindings.observe(stmt);
     const awaitKind = classifyStatementAwaitKind(stmt, sourceFile);
     if (awaitKind !== "none") {
       lastIdx = idx;
-      collectStatementBoundDbVars(stmt, sourceFile, dbVars);
       continue;
     }
     if (
       ts.isIfStatement(stmt) &&
       !stmt.elseStatement &&
       statementUnconditionallyAborts(stmt.thenStatement) &&
-      tryLowerGuardExpression(stmt.expression, sourceFile, dbVars, true, "__stGuard") !==
-        null
+      tryLowerGuardExpression(
+        stmt.expression,
+        sourceFile,
+        bindings,
+        true,
+        "__stGuard",
+      ) !== null
     ) {
       lastIdx = idx;
     }
@@ -228,10 +233,9 @@ export function lowerStageStatements(options: {
   readonly fullCode: string;
   readonly isTsFile: boolean;
   readonly wrapEarlyReturnForMultiStage: boolean;
-  readonly initialDbVars?: ReadonlySet<string>;
 }): SourceMappedChunk & { readonly hasReplayOnlyGuard: boolean } {
   let hasReplayOnlyGuard = false;
-  const activeDbVars = new Set<string>(options.initialDbVars ?? []);
+  const bindings = new GuardBindings();
   const memoCounterRef = { count: 0 };
   const dummyReturn = options.isTsFile ? "undefined as never" : "undefined";
   const earlyTrueLiteral = options.isTsFile ? "true as const" : "true";
@@ -260,7 +264,7 @@ export function lowerStageStatements(options: {
       const lowered = tryLowerGuardExpression(
         stmt.expression,
         options.sourceFile,
-        activeDbVars,
+        bindings,
         true,
         "__stGuard",
       );
@@ -305,7 +309,7 @@ export function lowerStageStatements(options: {
     }
 
     hasReplayOnlyGuard ||= hasNestedExit(stmt);
-    collectStatementBoundDbVars(stmt, options.sourceFile, activeDbVars);
+    bindings.observe(stmt);
     const rewritten = rewriteMemoizedCallsInRange(
       stmt,
       options.sourceFile,

@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
-import { resolveReference } from "./relative-declarations.ts";
+import { isUnbound, singleDeclaration } from "./local-bindings.ts";
+import { resolveReference, resolveTypeReference } from "./relative-declarations.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
 import type { ReplayContract } from "./types/replay-contract.ts";
 
@@ -101,6 +102,40 @@ export function hasContractDecorators(code: string, fileName: string): boolean {
   return visit(source);
 }
 
+function unresolvedMarker(dec: ts.Decorator, target: ts.Expression) {
+  if (ts.isIdentifier(target) && target.text === "fused" && isUnbound(target)) {
+    return true;
+  }
+  let base = target;
+  while (ts.isPropertyAccessExpression(base)) {
+    base = base.expression;
+  }
+  if (!ts.isIdentifier(base)) {
+    return false;
+  }
+  const binding = singleDeclaration(base);
+  if (
+    !binding ||
+    (!ts.isImportSpecifier(binding) &&
+      !ts.isNamespaceImport(binding) &&
+      !ts.isImportClause(binding))
+  ) {
+    return false;
+  }
+  // Follow the type side only for diagnostics, never to authorize execution.
+  const erased = resolveTypeReference(target);
+  const name = ts.isPropertyAccessExpression(target) ? target.name.text : base.text;
+  const imported =
+    ts.isImportSpecifier(binding) && binding.propertyName?.text === "fused";
+  if (erased === "singletrip:fused" || (!erased && (name === "fused" || imported))) {
+    invalid(
+      dec,
+      'Import fused as a runtime value from "singletrip" or a resolvable source re-export.',
+    );
+  }
+  return false;
+}
+
 // An immutable alias may name the decorator itself or a configured factory
 // result. Preserve the actual call so its options still undergo validation.
 export function fusedApplication(
@@ -120,10 +155,7 @@ export function fusedApplication(
       continue;
     }
     const resolved = resolveReference(expr);
-    if (
-      resolved === "singletrip:fused" ||
-      (!resolved && ts.isIdentifier(expr) && expr.text === "fused")
-    ) {
+    if (resolved === "singletrip:fused" || (!resolved && unresolvedMarker(dec, expr))) {
       return application;
     }
     if (

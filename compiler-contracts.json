@@ -23,6 +23,9 @@
     "singletrip:CoalescingRepository",
     "singletrip/drizzle:DrizzleTableRepository"
   ],
+  "repositorySessionArguments": {
+    "singletrip:CoalescingRepository": 2
+  },
   "tags": ["singletrip/pg:pgSql", "drizzle-orm:sql", "kysely:sql"],
   "expressions": {
     "drizzle-orm": [
@@ -75,6 +78,7 @@
     ]
   },
   "relational": {
+    "executeTags": ["drizzle-orm:sql"],
     "reads": ["select", "selectDistinct", "selectDistinctOn"],
     "writes": ["insert", "update", "delete"],
     "tableReads": ["findFirst", "findMany"],

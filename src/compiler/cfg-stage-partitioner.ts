@@ -1,9 +1,7 @@
 import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
-import {
-  expressionReferencesVars,
-  tryLowerGuardExpression,
-} from "./guard-ast-lowering.ts";
+import { tryLowerGuardExpression } from "./guard-ast-lowering.ts";
+import { GuardBindings } from "./guard-bindings.ts";
 import { expressionOperation } from "./database-operation.ts";
 import { isBarrierStatement, isTrustedReturn } from "./replay-annotations.ts";
 import { validateReplayMutations } from "./replay-mutations.ts";
@@ -35,37 +33,6 @@ export function classifyStatementAwaitKind(
   };
   visit(stmt);
   return detected;
-}
-
-function collectBindingIdentifiers(name: ts.BindingName, target: Set<string>): void {
-  if (ts.isIdentifier(name)) {
-    target.add(name.text);
-    return;
-  }
-  for (const elem of name.elements) {
-    if (ts.isBindingElement(elem)) {
-      collectBindingIdentifiers(elem.name, target);
-    }
-  }
-}
-
-export function collectStatementBoundDbVars(
-  stmt: ts.Statement,
-  sourceFile: ts.SourceFile,
-  target: Set<string>,
-): void {
-  if (!ts.isVariableStatement(stmt)) {
-    return;
-  }
-  const kind = classifyStatementAwaitKind(stmt, sourceFile);
-  if (kind !== "read" && kind !== "write") {
-    return;
-  }
-  for (const decl of stmt.declarationList.declarations) {
-    if (decl.initializer) {
-      collectBindingIdentifiers(decl.name, target);
-    }
-  }
 }
 
 export function statementUnconditionallyAborts(stmt: ts.Statement): boolean {
@@ -132,11 +99,11 @@ export function hasNestedExit(statement: ts.Statement): boolean {
 function classifyMutationGuard(
   stmt: ts.Statement,
   sourceFile: ts.SourceFile,
-  currentDbVars: ReadonlySet<string>,
+  bindings: GuardBindings,
   loc: string,
   maxStages: number,
   afterWrite: boolean,
-): "ok" | "split-stage" {
+): "ok" | "before-write" | "after-write" {
   if (
     !ts.isIfStatement(stmt) ||
     stmt.elseStatement ||
@@ -153,26 +120,26 @@ function classifyMutationGuard(
   // SQL guards gate every write in a stage. Checking RETURNING in that same
   // stage would make the write depend on itself. Check hydrated rows in JS.
   if (afterWrite) {
-    return "split-stage";
+    return "after-write";
   }
   const lowered = tryLowerGuardExpression(
     stmt.expression,
     sourceFile,
-    currentDbVars,
+    bindings,
     true,
     "__stGuard",
   );
   if (lowered !== null) {
     return "ok";
   }
-  const refVar = expressionReferencesVars(stmt.expression, currentDbVars) ?? "result";
+  const refVar = bindings.reference(stmt.expression) ?? "result";
   if (maxStages <= 1) {
     throw new UnfusableBarrierError(
       loc,
       `Guard condition "${stmt.expression.getText(sourceFile)}" invokes a non-SQL JavaScript operation on database row "${refVar}" before a mutation. Use SQL-compatible comparisons or opt into @fused({ maxStages: 2 }).`,
     );
   }
-  return "split-stage";
+  return "before-write";
 }
 
 export function partitionFusedStatements(
@@ -187,13 +154,16 @@ export function partitionFusedStatements(
   let currentStmts: ts.Statement[] = [];
   let currentHasWrites = false;
   let currentHasQueries = false;
-  let currentDbVars = new Set<string>();
+  let bindings = new GuardBindings();
   let stageCounter = 0;
 
-  const addImplicitSegment = (segment: readonly ts.Statement[]): void => {
+  const addImplicitSegment = (
+    segment: readonly ts.Statement[],
+    reason: "before-write" | "after-write" | "local",
+  ): void => {
     // Only explicit barrier statements opt out of mutation validation.
     validateReplayMutations(segment, sourceFile, fileName);
-    partitions.push({ kind: "barrier-segment", statements: segment });
+    partitions.push({ kind: "barrier-segment", statements: segment, reason });
   };
 
   const flushCurrentStage = (): void => {
@@ -202,8 +172,9 @@ export function partitionFusedStatements(
     }
     // A JS-only segment before or after a barrier consumes no database stage.
     if (!currentHasQueries) {
-      addImplicitSegment(currentStmts);
+      addImplicitSegment(currentStmts, "local");
       currentStmts = [];
+      bindings = new GuardBindings();
       return;
     }
     partitions.push({
@@ -211,13 +182,12 @@ export function partitionFusedStatements(
       statements: currentStmts,
       hasWrites: currentHasWrites,
       stageIndex: stageCounter,
-      dbVariables: currentDbVars,
     });
     stageCounter += 1;
     currentStmts = [];
     currentHasWrites = false;
     currentHasQueries = false;
-    currentDbVars = new Set<string>();
+    bindings = new GuardBindings();
   };
 
   for (let idx = 0; idx < statements.length; idx += 1) {
@@ -243,7 +213,11 @@ export function partitionFusedStatements(
         );
       }
       flushCurrentStage();
-      partitions.push({ kind: "barrier-segment", statements: [stmt] });
+      partitions.push({
+        kind: "barrier-segment",
+        statements: [stmt],
+        reason: "external",
+      });
       continue;
     }
 
@@ -251,7 +225,7 @@ export function partitionFusedStatements(
       if (maxStages <= 1) {
         throw new UnfusableBarrierError(
           loc,
-          "Database read after mutation in a 1-RTT fused method would read PostgreSQL's pre-statement MVCC snapshot. Use .returning() on the mutation or opt into @fused({ maxStages: 2 }).",
+          "Database read after mutation in a 1-RTT fused method would read PostgreSQL's pre-statement MVCC snapshot. Dynamic SQL counts as a possible mutation. Use static SQL for reads, use RETURNING on the mutation or opt into @fused({ maxStages: 2 }).",
         );
       }
       flushCurrentStage();
@@ -261,34 +235,42 @@ export function partitionFusedStatements(
       const guardCheck = classifyMutationGuard(
         stmt,
         sourceFile,
-        currentDbVars,
+        bindings,
         loc,
         maxStages,
         currentHasWrites,
       );
-      if (guardCheck === "split-stage") {
+      if (guardCheck !== "ok") {
         flushCurrentStage();
-        addImplicitSegment([stmt]);
+        addImplicitSegment([stmt], guardCheck);
         continue;
       }
     }
 
     currentHasWrites ||= kind === "write";
     currentHasQueries ||= kind !== "none";
-    collectStatementBoundDbVars(stmt, sourceFile, currentDbVars);
+    bindings.observe(stmt);
     currentStmts.push(stmt);
   }
 
   flushCurrentStage();
 
+  checkStageBudget(stageCounter, maxStages, statements[0], sourceFile);
+  return partitions;
+}
+
+function checkStageBudget(
+  stageCounter: number,
+  maxStages: number,
+  first: ts.Statement | undefined,
+  sourceFile: ts.SourceFile,
+): void {
   if (stageCounter > maxStages) {
     throw new UnfusableBarrierError(
-      statements[0]
-        ? `${fileName}:${String(lineOf(statements[0], sourceFile))}`
-        : fileName,
+      first
+        ? `${sourceFile.fileName}:${String(lineOf(first, sourceFile))}`
+        : sourceFile.fileName,
       `Method requires ${String(stageCounter)} database stages, exceeding configured maxStages (${String(maxStages)}). Move guards before the first write where possible or explicitly allow separate stages.`,
     );
   }
-
-  return partitions;
 }

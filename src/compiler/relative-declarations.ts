@@ -170,9 +170,13 @@ export function resolveReference(target: ts.Expression | ts.EntityName) {
   return result ?? undefined;
 }
 
+export function resolveTypeReference(target: ts.Expression | ts.EntityName) {
+  return new ReferenceResolver(true).lookup(target) ?? undefined;
+}
+
 export function resolveTypeOrigin(node: ts.TypeReferenceNode | ts.ImportTypeNode) {
   if (ts.isTypeReferenceNode(node)) {
-    return new ReferenceResolver(true).lookup(node.typeName) ?? undefined;
+    return resolveTypeReference(node.typeName);
   }
   if (node.isTypeOf || !node.qualifier || !ts.isLiteralTypeNode(node.argument)) {
     return undefined;

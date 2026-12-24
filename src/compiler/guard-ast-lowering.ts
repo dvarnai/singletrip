@@ -1,42 +1,7 @@
 import ts from "typescript";
 import type { FuseComparisonOperator } from "../core/types/fuse-comparison-operator.ts";
-import { directQuery } from "./direct-query.ts";
-import { declaration } from "./local-bindings.ts";
-import { directResultKind, inferredMethod } from "./query-wrapper.ts";
-import { methodContract } from "./replay-classes.ts";
+import type { GuardBindings } from "./guard-bindings.ts";
 import { unwrapExpression } from "./unwrap-expression.ts";
-
-function unwrapParens(expr: ts.Expression): ts.Expression {
-  let current = expr;
-  while (ts.isParenthesizedExpression(current)) {
-    current = current.expression;
-  }
-  return current;
-}
-
-export function expressionReferencesVars(
-  node: ts.Node,
-  varNames: ReadonlySet<string>,
-): string | null {
-  let matched: string | null = null;
-  const visit = (child: ts.Node): void => {
-    if (matched !== null) {
-      return;
-    }
-    if (ts.isIdentifier(child) && varNames.has(child.text)) {
-      const parent = child.parent;
-      const isPropertyName =
-        ts.isPropertyAccessExpression(parent) && parent.name === child;
-      if (!isPropertyName) {
-        matched = child.text;
-        return;
-      }
-    }
-    ts.forEachChild(child, visit);
-  };
-  visit(node);
-  return matched;
-}
 
 const COMPARISON_OPERATOR_MAP = new Map<
   ts.SyntaxKind,
@@ -63,139 +28,55 @@ function resolveComparisonOperator(
   return negated ? pair[1] : pair[0];
 }
 
-// A single symbolic row stands in for every cardinality during capture. Only
-// an emptiness test on a known result list is equivalent to SQL EXISTS.
-function knownRows(id: ts.Identifier): boolean {
-  const binding = declaration(id);
-  if (!binding) {
-    return false;
-  }
-  const property =
-    ts.isBindingElement(binding) && ts.isObjectBindingPattern(binding.parent)
-      ? (binding.propertyName ?? binding.name)
-      : null;
-  const variable = property ? binding.parent.parent : binding;
-  if (!ts.isVariableDeclaration(variable) || !variable.initializer) {
-    return false;
-  }
-  const init = unwrapExpression(variable.initializer);
-  const access = ts.isPropertyAccessExpression(init) && init.name.text === "rows";
-  const result = awaitedResult(access ? unwrapExpression(init.expression) : init);
-  if (property) {
-    return (
-      !access &&
-      ts.isIdentifier(property) &&
-      property.text === "rows" &&
-      result === "result"
-    );
-  }
-  return access ? result === "result" : result === "rows" || result === "set";
+function exists(guardIdent: string, rows: string, negated: boolean): string {
+  return guardIdent + (negated ? ".notExists(" : ".exists(") + rows + ")";
 }
 
-function awaitedResult(awaited: ts.Expression) {
-  if (!ts.isAwaitExpression(awaited)) {
-    return undefined;
-  }
-  const call = unwrapExpression(awaited.expression);
-  if (!ts.isCallExpression(call)) {
-    return undefined;
-  }
-  if (directQuery(call)) {
-    return directResultKind(call);
-  }
-  const { method } = methodContract(call);
-  return method && inferredMethod(method)?.result;
-}
-
-// Keep a local alias of rows.length from becoming a captured JS constant.
-// Track the two paths separately because a value can appear both directly
-// and inside a length expression in the same guard.
-function readsSymbolicLength(expr: ts.Expression, dbVars: ReadonlySet<string>): boolean {
-  const plain = new Set<ts.Node>();
-  const counted = new Set<ts.Node>();
-  function visit(node: ts.Node, length: boolean): boolean {
-    const seen = length ? counted : plain;
-    if (seen.has(node) || ts.isTypeNode(node)) {
-      return false;
-    }
-    seen.add(node);
-    if (ts.isPropertyAccessExpression(node)) {
-      return visit(node.expression, length || node.name.text === "length");
-    }
-    if (ts.isIdentifier(node)) {
-      if (dbVars.has(node.text)) {
-        return length;
-      }
-      const decl = declaration(node);
-      if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
-        return visit(decl.initializer, length);
-      }
-      return false;
-    }
-    return !!ts.forEachChild(node, (child) => visit(child, length));
-  }
-  return dbVars.size > 0 && visit(expr, false);
-}
-
-function tryLowerLengthCheck(
-  binary: ts.BinaryExpression,
-  sourceFile: ts.SourceFile,
-  dbVars: ReadonlySet<string>,
+// Only comparisons equivalent to empty or non-empty can use EXISTS. Capture
+// always presents one symbolic row, irrespective of the real cardinality.
+function lowerEmptiness(
+  expr: ts.BinaryExpression,
+  bindings: GuardBindings,
   negated: boolean,
   guardIdent: string,
 ): string | null {
-  if (
-    ts.isPropertyAccessExpression(binary.left) &&
-    binary.left.name.text === "length" &&
-    ts.isIdentifier(binary.left.expression) &&
-    dbVars.has(binary.left.expression.text) &&
-    ts.isNumericLiteral(binary.right) &&
-    binary.right.text === "0" &&
-    knownRows(binary.left.expression)
-  ) {
-    const targetText = binary.left.expression.getText(sourceFile);
-    const op = binary.operatorToken.kind;
-    if (
-      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      op === ts.SyntaxKind.EqualsEqualsToken ||
-      op === ts.SyntaxKind.LessThanEqualsToken
-    ) {
-      return negated
-        ? `${guardIdent}.exists(${targetText})`
-        : `${guardIdent}.notExists(${targetText})`;
+  const left = bindings.value(expr.left);
+  const reverse = left.kind !== "count";
+  const count = reverse ? bindings.value(expr.right) : left;
+  const literal = unwrapExpression(reverse ? expr.left : expr.right);
+  if (count.kind !== "count" || !ts.isNumericLiteral(literal)) {
+    return null;
+  }
+  const op = resolveComparisonOperator(expr.operatorToken.kind, negated);
+  const n = Number(literal.text);
+  if (n === 0) {
+    if (op === "=" || op === (reverse ? ">=" : "<=")) {
+      return exists(guardIdent, count.rows, true);
     }
-    if (
-      op === ts.SyntaxKind.GreaterThanToken ||
-      op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-      op === ts.SyntaxKind.ExclamationEqualsToken
-    ) {
-      return negated
-        ? `${guardIdent}.notExists(${targetText})`
-        : `${guardIdent}.exists(${targetText})`;
+    if (op === "<>" || op === (reverse ? "<" : ">")) {
+      return exists(guardIdent, count.rows, false);
+    }
+  }
+  if (n === 1) {
+    if (op === (reverse ? ">" : "<")) {
+      return exists(guardIdent, count.rows, true);
+    }
+    if (op === (reverse ? "<=" : ">=")) {
+      return exists(guardIdent, count.rows, false);
     }
   }
   return null;
 }
 
-function operandIsCompilable(expr: ts.Expression, dbVars: ReadonlySet<string>): boolean {
-  const referenced = expressionReferencesVars(expr, dbVars);
-  if (!referenced) {
-    return true;
-  }
-  const clean = unwrapParens(expr);
-  if (ts.isIdentifier(clean)) {
-    return !knownRows(clean);
-  }
-  if (ts.isPropertyAccessExpression(clean)) {
-    return clean.name.text !== "length" && operandIsCompilable(clean.expression, dbVars);
-  }
-  return false;
+function operandIsCompilable(expr: ts.Expression, bindings: GuardBindings): boolean {
+  const { kind } = bindings.value(expr);
+  return kind === "concrete" || kind === "row" || kind === "column" || kind === "opaque";
 }
 
 function tryLowerBinaryExpression(
   binary: ts.BinaryExpression,
   sourceFile: ts.SourceFile,
-  dbVars: ReadonlySet<string>,
+  bindings: GuardBindings,
   negated: boolean,
   guardIdent: string,
 ): string | null {
@@ -205,14 +86,14 @@ function tryLowerBinaryExpression(
     const left = tryLowerGuardExpression(
       binary.left,
       sourceFile,
-      dbVars,
+      bindings,
       negated,
       guardIdent,
     );
     const right = tryLowerGuardExpression(
       binary.right,
       sourceFile,
-      dbVars,
+      bindings,
       negated,
       guardIdent,
     );
@@ -227,14 +108,14 @@ function tryLowerBinaryExpression(
     const left = tryLowerGuardExpression(
       binary.left,
       sourceFile,
-      dbVars,
+      bindings,
       negated,
       guardIdent,
     );
     const right = tryLowerGuardExpression(
       binary.right,
       sourceFile,
-      dbVars,
+      bindings,
       negated,
       guardIdent,
     );
@@ -245,24 +126,18 @@ function tryLowerBinaryExpression(
     return `${guardIdent}.${combinator}([${left}, ${right}])`;
   }
 
-  const lengthLowered = tryLowerLengthCheck(
-    binary,
-    sourceFile,
-    dbVars,
-    negated,
-    guardIdent,
-  );
+  const lengthLowered = lowerEmptiness(binary, bindings, negated, guardIdent);
   if (lengthLowered) {
     return lengthLowered;
   }
 
   const sqlOp = resolveComparisonOperator(tok, negated);
-  if (!sqlOp || readsSymbolicLength(binary, dbVars)) {
+  if (!sqlOp) {
     return null;
   }
   if (
-    !operandIsCompilable(binary.left, dbVars) ||
-    !operandIsCompilable(binary.right, dbVars)
+    !operandIsCompilable(binary.left, bindings) ||
+    !operandIsCompilable(binary.right, bindings)
   ) {
     return null;
   }
@@ -278,11 +153,11 @@ function tryLowerBinaryExpression(
 export function tryLowerGuardExpression(
   rawExpr: ts.Expression,
   sourceFile: ts.SourceFile,
-  dbVars: ReadonlySet<string>,
+  bindings: GuardBindings,
   negated: boolean,
   guardIdent: string,
 ): string | null {
-  const expr = unwrapParens(rawExpr);
+  const expr = unwrapExpression(rawExpr);
 
   if (
     ts.isPrefixUnaryExpression(expr) &&
@@ -291,18 +166,14 @@ export function tryLowerGuardExpression(
     return tryLowerGuardExpression(
       expr.operand,
       sourceFile,
-      dbVars,
+      bindings,
       !negated,
       guardIdent,
     );
   }
 
   if (ts.isBinaryExpression(expr)) {
-    return tryLowerBinaryExpression(expr, sourceFile, dbVars, negated, guardIdent);
-  }
-
-  if (readsSymbolicLength(expr, dbVars)) {
-    return null;
+    return tryLowerBinaryExpression(expr, sourceFile, bindings, negated, guardIdent);
   }
 
   if (
@@ -311,39 +182,43 @@ export function tryLowerGuardExpression(
     expr.expression.name.text === "includes" &&
     expr.arguments.length === 1 &&
     expr.arguments[0] &&
-    operandIsCompilable(expr.arguments[0], dbVars) &&
-    !expressionReferencesVars(expr.expression.expression, dbVars)
+    operandIsCompilable(expr.arguments[0], bindings) &&
+    !bindings.reference(expr.expression.expression)
   ) {
     const candidateCode = expr.arguments[0].getText(sourceFile);
     const listCode = expr.expression.expression.getText(sourceFile);
     return `${guardIdent}.inList(${candidateCode}, ${listCode}, ${negated ? "true" : "false"})`;
   }
 
-  return lowerTruthiness(expr, sourceFile, dbVars, negated, guardIdent);
+  return lowerTruthiness(expr, sourceFile, bindings, negated, guardIdent);
 }
 
 function lowerTruthiness(
   expr: ts.Expression,
   sourceFile: ts.SourceFile,
-  dbVars: ReadonlySet<string>,
+  bindings: GuardBindings,
   negated: boolean,
   guardIdent: string,
 ): string | null {
-  const referenced = expressionReferencesVars(expr, dbVars);
-  // Both [] and a populated list are truthy. SQL EXISTS is not equivalent.
-  if (referenced && ts.isIdentifier(expr) && knownRows(expr)) {
+  const value = bindings.value(expr);
+  if (value.kind === "count") {
+    return exists(guardIdent, value.rows, negated);
+  }
+  if (value.kind === "predicate" && ts.isIdentifier(expr)) {
+    return bindings.expand(value.expression, () =>
+      tryLowerGuardExpression(
+        value.expression,
+        sourceFile,
+        bindings,
+        negated,
+        guardIdent,
+      ),
+    );
+  }
+  if (!operandIsCompilable(expr, bindings)) {
     return null;
   }
-  // A projected scalar can be false even when the query returned a row.
-  // The boolean builders also handle row references and concrete values.
-  if (
-    !referenced ||
-    ts.isIdentifier(expr) ||
-    (ts.isPropertyAccessExpression(expr) && operandIsCompilable(expr, dbVars))
-  ) {
-    const text = expr.getText(sourceFile);
-    return negated ? `${guardIdent}.isNotTrue(${text})` : `${guardIdent}.isTrue(${text})`;
-  }
-
-  return null;
+  // isTrue tests a projected boolean and checks existence for a row.
+  const text = expr.getText(sourceFile);
+  return negated ? `${guardIdent}.isNotTrue(${text})` : `${guardIdent}.isTrue(${text})`;
 }

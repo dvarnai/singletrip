@@ -21,8 +21,8 @@ Start with the business outcome. Identify which rows authorize each write, which
 
 1. Create the session before entering the workflow. Use typed session clients for raw SQL or Drizzle, or Kysely wired to that session’s pool. Keep all steps on the same coordinator.
 2. Keep queries unconditional, directly awaited or returned. Use separate statements for reads and writes. Keep loops, branching queries and mixed read/write `Promise.all` calls out of the stage.
-3. Put authorization and validation **before** the first write. Prefer top-level `if` checks with a direct `throw` or `return`. Compare row fields directly. During capture the fields are symbolic. Move transformations into SQL or wait for real rows in a later stage.
-4. Bind raw values as parameters. Keep SQL text static when possible. Carry row fields into later predicates. Put concurrency-sensitive conditions on the write itself and use `RETURNING` to observe changed rows. A later SELECT in the same statement sees the earlier snapshot.
+3. Put authorization and validation **before** the first write. Prefer top-level `if` checks with a direct `throw` or `return`. Compare row fields directly or store a supported comparison in a `const`. For emptiness, keep `r` or `rows` in scope and test `r.rowCount < 1` or `rows.length === 0`. Project `COUNT(*)::int` when a precise count matters. During capture the fields are symbolic. Move transformations into SQL or wait for real rows in a later stage.
+4. Bind raw values as parameters. Use the promise overload with an array of parameters. Keep query text in a literal or `const`. For Drizzle raw `execute`, only a static `sql` template is inferred. Carry row fields into later predicates. Put concurrency-sensitive conditions on the write itself and use `RETURNING` to observe changed rows. A later SELECT in the same statement sees the earlier snapshot.
 5. Send notifications, log and update shared state after the workflow, or use a trailing barrier. Verify lazy context guards eagerly with `session.verifyContextGuards(...)` before privileged effects that precede database work. Use an outbox or idempotency key if retries could repeat an effect.
 
 ```ts
@@ -60,7 +60,7 @@ Check the returned row in the ordinary caller and send a receipt only on success
 
 Capture and replay can run JavaScript twice. Captured SQL executes once per reached stage. Inspect the complete helper, including callbacks, constructors, getters, nested calls and overrides.
 
-- Start without an annotation for recognized session queries and visible repository methods with immutable locals, straight-line reads **or** one write and simple row projections. Expose concrete types and the real source path to the compiler before adding exceptions.
+- Start without an annotation for recognized session queries and visible repository methods with immutable locals, straight-line reads **or** one write and simple row projections. Delegation and literal `Promise.all` lists of reads can also be inferred. Expose concrete types and the real source path before adding exceptions. Prefer ordinary data properties to getters and keep driver callbacks outside fusion.
 - Import decorators from `singletrip`. Use `@replayable` for an audited deterministic helper and `@replayable({ writes: true })` for an audited helper that captures writes. Class-level `@replayable` covers construction and eligible inherited lookups. Audit custom methods separately.
 - Use `@barrier` on an effectful method. Call it in its own top-level statement, with database calls and argument preparation already complete. Keep barriers and stage transitions in the outer workflow.
 - For a standalone helper or unavailable declaration, place the corresponding comment at the individual call, e.g. `await /* @singletrip-replayable */ lookup(id)`, `await /* @singletrip-replayable write */ apply(id)` or `/* @singletrip-barrier */ await publish(row)`. Nested calls still need checking. Never grant replay permission just to satisfy the compiler.
@@ -74,6 +74,6 @@ Capture and replay can run JavaScript twice. Captured SQL executes once per reac
 
 ## Verify the decision
 
-Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` on the original TypeScript, or `npm run --silent inspect:fusion -- path/to/workflow.ts` in a SingleTrip checkout. Check each intended target, estimated stages and rejection reason. An estimate excludes external I/O and depends on which stages are reached.
+Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` on the original TypeScript, or `npm run --silent inspect:fusion -- path/to/workflow.ts` in a SingleTrip checkout. Check each intended target, the estimated stages and the lines that explain a split. For a rejected repository call, inspect the reported statement inside the method as well as its caller. An estimate excludes external I/O and depends on which stages are reached.
 
 Exercise success, denied access, missing rows and failed write predicates against disposable PostgreSQL. Assert returned results, persisted state, effect counts and `session.metrics().roundTripsUsed`. Inspect generated SQL guards and source locations when the result differs. Explain any unavoidable extra trip and the consistency boundary it introduces.

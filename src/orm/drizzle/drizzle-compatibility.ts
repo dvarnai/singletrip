@@ -61,11 +61,12 @@ function interceptExecution(
   prepared: PgPreparedQuery<PreparedQueryConfig>,
   coordinator: SingleTripCoordinator,
   fieldToColumnMap: Readonly<Record<string, string>>,
+  raw: boolean,
 ): void {
   requirePatchableMethod(prepared, "execute");
   const execute = prepared.execute.bind(prepared);
   prepared.execute = async (values) => {
-    if (coordinator.isInsideFuseCapture) {
+    if (!raw && coordinator.isInsideFuseCapture) {
       coordinator.setNextQueryFuseMetadata({ fieldToColumnMap, rawSymbolic: true });
       await execute(values);
       const active = coordinator.activeFuseInterceptor;
@@ -92,8 +93,11 @@ export function installDrizzleHooks<TSchema extends Record<string, unknown>>(
   const prepareQuery = session.prepareQuery.bind(session);
   session.prepareQuery = (...args) => {
     const prepared = prepareQuery(...args);
+    // Raw execute(sql) already receives a pg result with symbolic .rows from
+    // the client proxy. Only mapped queries need a synthetic result array.
+    const raw = !args[1] && !args[3] && !args[4];
     const queryColumnMap = buildDrizzleQueryColumnMap(args[1], schemaColumnMap);
-    interceptExecution(prepared, coordinator, queryColumnMap);
+    interceptExecution(prepared, coordinator, queryColumnMap, raw);
     return prepared;
   };
   db.transaction = () => Promise.reject(new InteractiveTransactionForbiddenError());

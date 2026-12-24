@@ -6,6 +6,7 @@ import {
 } from "./cfg-stage-partitioner.ts";
 import { emitMultiStageBody } from "./multi-stage-emitter.ts";
 import { isFusionDirective, mayContainFusion } from "./fusion-opt-in.ts";
+import { describeFusionPlan } from "./fusion-plan-report.ts";
 import { visitFusionTargets } from "./fusion-targets.ts";
 import type { FusionReportEntry } from "./interfaces/fusion-report-entry.ts";
 import type { FusionTarget } from "./types/fusion-target.ts";
@@ -37,7 +38,7 @@ function extractParamExpressions(params: readonly ts.ParameterDeclaration[]): st
 }
 
 function buildSingleStageBodyPatch(options: {
-  readonly body: ts.Block;
+  readonly body: ts.ConciseBody;
   readonly single: {
     readonly statements: readonly ts.Statement[];
     readonly hasWrites: boolean;
@@ -100,10 +101,9 @@ function compileTargetFunctionBody(
   readonly needsRuntimeImport: boolean;
   readonly standalone?: boolean;
   readonly estimatedRoundTrips: number;
+  readonly reason: string;
 } {
-  const rawStatements = options.skipFirstDirectiveStmt
-    ? options.body.statements.slice(1)
-    : [...options.body.statements];
+  const rawStatements = options.statements;
   assertReplaySafe(rawStatements, options.sourceFile);
   const hasAnyAwait = rawStatements.some(
     (stmt) => classifyStatementAwaitKind(stmt, options.sourceFile) !== "none",
@@ -119,6 +119,7 @@ function compileTargetFunctionBody(
       },
       needsRuntimeImport: false,
       estimatedRoundTrips: 0,
+      reason: "No database stages required.",
     };
   }
 
@@ -145,15 +146,13 @@ function compileTargetFunctionBody(
     options.body.getEnd(),
   ).line;
   const sourceLocation = `${options.fileName}:${String(line)}`;
-  const thisExpr =
-    ts.isArrowFunction(options.fnNode) && !ts.isPropertyDeclaration(options.fnNode.parent)
-      ? "undefined"
-      : "this";
+  const thisExpr = options.useThis ? "this" : "undefined";
   const paramsArrayExpr = extractParamExpressions(options.fnNode.parameters);
 
+  const report = describeFusionPlan(partitions, options.sourceFile);
   if (partitions.length === 1 && partitions[0]?.kind === "fused-stage") {
     return {
-      estimatedRoundTrips: 1,
+      ...report,
       ...buildSingleStageBodyPatch({
         body: options.body,
         single: partitions[0],
@@ -191,7 +190,7 @@ function compileTargetFunctionBody(
       lineMappings: multiStage.lineMappings,
     },
     standalone: true,
-    estimatedRoundTrips: partitions.filter((part) => part.kind === "fused-stage").length,
+    ...report,
     needsRuntimeImport: true,
   };
 }
@@ -231,18 +230,12 @@ function planFusion(code: string, options?: TransformFusedOptions) {
       patches.push(compiled.patch);
       needsRuntimeImport ||= compiled.needsRuntimeImport;
       standalone ||= compiled.standalone === true;
-      const estimatedRoundTrips = compiled.estimatedRoundTrips;
       report.push({
         ...location(target.fnNode),
         targetName: target.targetName,
         status: "fused",
-        estimatedRoundTrips,
-        reason:
-          estimatedRoundTrips === 0
-            ? "No database stages required."
-            : estimatedRoundTrips === 1
-              ? "Queries fit in a single database stage."
-              : "Separate database stages are required by the workflow.",
+        estimatedRoundTrips: compiled.estimatedRoundTrips,
+        reason: compiled.reason,
       });
     },
     skip(node, targetName, reason) {

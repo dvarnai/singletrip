@@ -16,6 +16,9 @@ function byExport<T extends string>(groups: Readonly<Record<T, readonly string[]
 
 export const receiverTypes = byExport(contracts.receivers);
 export const sessionFactories = byExport(contracts.factories);
+export const repositorySessionArguments = new Map(
+  Object.entries(contracts.repositorySessionArguments),
+);
 export const sqlExpressions = new Set(
   Object.entries(contracts.expressions).flatMap(([module, names]) =>
     names.map((name) => module + ":" + name),

@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { UnfusableBarrierError } from "../core/errors/unfusable-barrier-error.ts";
+import { databaseOperation, unwrapExpression } from "./database-operation.ts";
 import {
   decoratorStages,
   directiveStages,
@@ -117,6 +118,23 @@ function optIn(
   return prepareTarget(fn, explicit ?? inherited ?? 1, directive !== null);
 }
 
+function conciseReturn(
+  fn: FusionTarget["fnNode"],
+  body: ts.Expression,
+): ts.ReturnStatement {
+  const expr = unwrapExpression(body);
+  const call = ts.isAwaitExpression(expr) ? unwrapExpression(expr.expression) : expr;
+  if (!ts.isCallExpression(call) || !databaseOperation(call)) {
+    rejectOptIn(
+      fn,
+      "Use a block body for an async arrow unless it directly returns a recognized query.",
+    );
+  }
+  // Analyze an implicit return over the original expression span. Keep the
+  // parsed tree intact so receiver resolution and source locations still work.
+  return ts.setTextRange(ts.factory.createReturnStatement(body), body);
+}
+
 function prepareTarget(
   fn: FusionTarget["fnNode"],
   maxStages: number,
@@ -135,18 +153,15 @@ function prepareTarget(
       "Fusion needs a function body. Move the opt-in to the implementation.",
     );
   }
-  if (!ts.isBlock(body)) {
-    rejectOptIn(
-      fn,
-      "Use a block body for an async arrow so calls can be checked before replay.",
-    );
-  }
   return {
     fnNode: fn,
     body,
+    statements: ts.isBlock(body)
+      ? body.statements.slice(skipFirstDirectiveStmt ? 1 : 0)
+      : [conciseReturn(fn, body)],
+    useThis: !ts.isArrowFunction(fn) || ts.isPropertyDeclaration(ownerOf(fn)),
     targetName: targetName(fn),
     maxStages,
-    skipFirstDirectiveStmt,
   };
 }
 

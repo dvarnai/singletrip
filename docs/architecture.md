@@ -10,13 +10,14 @@
    - Zero Drizzle or Cloudflare/Hyperdrive dependencies (`orm-boundary`, `orm-leak`, and `platform-leak` enforce this).
 3. **Layer 3 — First-Party ORM Layers (`singletrip/drizzle` -> `src/orm/drizzle/`)**
    - Built on official `drizzle-orm/node-postgres` (`drizzle({ client })`) over `SingleTripPgClient` (`withDrizzle`, `createDrizzlePgSession`, `openDrizzlePgPoolSession`, `withDrizzlePgPoolSession`, `DrizzleTableRepository`, `DrizzleSchemaMetadataProvider`, `primaryUuidV7`, `PgMutationStepFactory`).
-   - `drizzle-compatibility.ts` checks `db._.session.prepareQuery`, each prepared query's `execute` and `db.transaction` before wrapping them. Drizzle upgrades can change these internals. CI exercises Drizzle 0.45.0 and the lockfile version. Unsupported shapes raise `UnsupportedCapabilityError`.
+   - `drizzle-compatibility.ts` checks `db._.session.prepareQuery`, each prepared query's `execute` and `db.transaction` before wrapping them. Drizzle upgrades can change these internals. CI exercises Drizzle 0.45.0 and the lockfile version. Unsupported shapes raise `UnsupportedCapabilityError`. During capture, raw `execute` preserves the PostgreSQL result from the session proxy. Only mapped queries need a synthetic result array.
 4. **Layer 4 — First-Party Platform Layers (`singletrip/cloudflare` -> `src/platforms/cloudflare/`)**
    - ORM-agnostic Cloudflare Workers + Hyperdrive integration (`openHyperdriveSession`, `withHyperdriveSession`) built on `singletrip/pg` (`poolMax: 1`). Compose with `withDrizzle(...)` when using Drizzle.
 5. **Layer 5 — HTTP Router Toolkits (`singletrip/hono`, `singletrip/itty`, `singletrip/express` -> `src/http/`)**
    - Structurally typed, zero-dependency HTTP adapters compatible with raw `pg`, Kysely, or Drizzle sessions.
 6. **Layer 6 — Build-Time Cross-`await` Compiler (`singletrip/compiler` & `singletrip/register` -> `src/compiler/`)**
    - Build-time TypeScript AST transform (`transformSingleTripFused`), zero-dependency bundler plugins (`singleTripVitePlugin`, `singleTripEsbuildPlugin`, `singleTripRollupPlugin`), and zero-bundler `node --import singletrip/register` loader hook. Runtime layers never import `src/compiler/` (`compiler-boundary`). The transform reads package and method names from `compiler-contracts.json`. It traces relative TypeScript declarations on demand without importing an ORM or executing application modules. A dependency-free statement classifier in core is shared by the compiler and PostgreSQL connector.
+   - The compiler follows visible repository calls and retains the result shape of each read in a literal batch. The planner and emitter use the same stage-local bindings to trace guards back to their original result, column or comparison. After a stage boundary, prior results are ordinary JavaScript values. The [fusion guide](./cross-await-fusion.md#guards-before-writes) describes which checks can run in SQL.
 
 ---
 

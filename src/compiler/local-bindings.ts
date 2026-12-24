@@ -49,6 +49,12 @@ export function singleDeclaration(node: ts.Node): ts.Declaration | undefined {
   return declarations?.length === 1 ? declarations[0] : undefined;
 }
 
+// A binding that exists but cannot be traced must not be mistaken for an
+// ambient name. Include type-only imports as well as local declarations.
+export function isUnbound(id: ts.Identifier): boolean {
+  return !localBindings(id.getSourceFile()).getSymbolAtLocation(id)?.declarations?.length;
+}
+
 export function isGlobal(id: ts.Identifier): boolean {
   return !declaration(id);
 }
