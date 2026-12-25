@@ -19,6 +19,7 @@ import {
 } from "singletrip/pg";
 import type { PgDriverClient, PgQueryResult, PgSingleTripSession } from "singletrip/pg";
 import { renameOrganization } from "./automaticGuard.mjs";
+import { loadWorkspace } from "./guardedReads.mjs";
 import { recordEvents } from "./independentWrites.mjs";
 import { summary } from "./quickstart.mjs";
 import { adjustStock } from "./snapshot.mjs";
@@ -65,6 +66,23 @@ await assert.rejects(
   GuardRejectedError,
 );
 assert.equal(protectedSession.metrics().roundTripsUsed, 1);
+const workspace = createPgSession({
+  client: {
+    query({ text, values }) {
+      assert.match(text, /^WITH /u);
+      assert.deepEqual(values, [userId, id, id, id]);
+      return Promise.resolve({ rows: [[false, [false], null, null]] });
+    },
+  },
+});
+await assert.rejects(loadWorkspace(workspace, userId, id), GuardRejectedError);
+assert.equal(workspace.metrics().roundTripsUsed, 1);
+assert.deepEqual(workspace.metrics().history[0]?.labels, [
+  "guard:auth:workspace_access",
+  "select:organizations",
+  "select:deals",
+]);
+
 let snapshotCalls = 0;
 const adjusted = await adjustStock(
   {

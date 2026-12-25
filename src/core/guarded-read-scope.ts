@@ -1,4 +1,8 @@
 import { getBudgetScopes, runWithBudgetScope } from "./ambient-fuse-storage.ts";
+import type { ContextGuards } from "./context-guards.ts";
+import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
+import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
+import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
 
 /** Read guards and the load callback execute concurrently. A write inside
  * the callback could commit before the guard result is available. */
@@ -7,8 +11,41 @@ export class GuardedReadScope {
   // their caller's restriction. This symbol never grants a trip.
   private readonly marker = Symbol("guarded read");
 
-  public run<T>(guarded: boolean, load: () => Promise<T>): Promise<T> {
-    return guarded ? runWithBudgetScope(this.marker, load) : load();
+  // A concurrent direct read can turn the shared statement into a gated
+  // one. Only translate denials issued by this session into explicit outcomes.
+  private readonly denials = new WeakSet<GuardRejectedError>();
+  public readonly context: ContextGuards;
+
+  public constructor(context: ContextGuards) {
+    this.context = context;
+  }
+
+  public recordDenial(error: GuardRejectedError): void {
+    this.denials.add(error);
+  }
+
+  public async evaluate<T>(
+    guards: readonly MutationGuardSpec[],
+    check: (guard: MutationGuardSpec) => Promise<boolean>,
+    load: () => Promise<T>,
+  ): Promise<GuardedReadOutcome<string, T>> {
+    try {
+      const checks = guards.map(async (guard) => ({
+        name: guard.name,
+        passed: await check(guard),
+      }));
+      const [outcomes, data] = await Promise.all([
+        Promise.all(checks),
+        guards.length ? runWithBudgetScope(this.marker, load) : load(),
+      ]);
+      const failedGuards = outcomes.filter((g) => !g.passed).map((g) => g.name);
+      return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
+    } catch (error: unknown) {
+      if (error instanceof GuardRejectedError && this.denials.has(error)) {
+        return { ok: false, failedGuards: error.failedGuards };
+      }
+      throw error;
+    }
   }
 
   public get isActive(): boolean {

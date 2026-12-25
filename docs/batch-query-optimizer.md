@@ -17,7 +17,9 @@ Four passes can reduce duplicate work within a batch. The examples below show th
   1. **Dialect AST Canonicalization (`canonicalizePgReadPayload` via `parseSimplePgSelect`):** Resolves `$k` parameter slots onto each `WHERE` conjunct, sorts commutative `AND` predicates, normalizes `IN ($1, $2)` and `= ANY($1)` into sorted deduplicated sets, normalizes parameterized `LIMIT $k (=1)` (Drizzle `.findFirst()`) and `LIMIT 1` (Kysely / raw `pg`), resolves table aliases, and remaps column projection order, `AS` aliases, and `"array"` <-> `"object"` row shapes per caller via `adaptCanonicalAstRows`.
   2. **Lexical Fallback (`buildQueryFingerprint`):** When a query uses complex `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, or expressions outside `parseSimplePgSelect`, Pass 1 falls back to comment-stripped, literal-preserving normalized SQL + typed parameter fingerprinting.
 - **Safety:** The PostgreSQL fingerprint hook excludes known volatile or side-effecting calls (`random()`, `gen_random_uuid()`, `nextval()`, `clock_timestamp()`, `txid_current()`, `pg_advisory_lock()`, `pg_notify()`, `set_config()`, etc.).
-- **Single-Query Unwrapping:** When `N` semantically equivalent queries collapse to `1` physical item, `PostgresConnector` executes a plain direct `SELECT` without wrapping it in a JSON envelope.
+- **Single-query unwrapping.** When equivalent queries collapse to one physical read and there are no pending context guards, `PostgresConnector` can use a plain driver query. With pending guards the single remaining read still needs the guarded statement.
+
+The optimizer keeps bare SQL values such as `current_timestamp`, `false` and `NULL` out of column-based rewrites. Quoted columns with these names remain eligible. The volatility check recognizes quoted function names such as `pg_catalog."random"()` so separate calls stay independent. These rules apply with or without pending context guards.
 
 The optimizer only canonicalizes a parameterized `IN` list when every element is a valid placeholder. Mixed literals, casts, qualified table names (including `public`), repeated projected columns and constant projections such as `SELECT 1` and `SELECT true` keep their distinct SQL. The lexical fallback can still share identical safe SQL. Other schemas may shadow `public` in `search_path`. Custom volatile functions can be unknown to the built-in list. Disable `deduplicateExactReads` for those requests.
 
@@ -54,7 +56,9 @@ where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
 
 ### Pass 2: Guard-from-Read 1-Row CTE Reuse (`planReadEnvelopeGuardReuse`)
 
-In a `session.readWithGuards(...)` batch, `planReadEnvelopeGuardReuse` can share a read bounded to one row with a guard on the same table. The guard must include the read's equality conditions and matching parameter values. The read must also project the columns needed by the guard's remaining predicates. The optimizer skips this pass when there are no guards.
+[Automatic context guards](./auth-and-middleware.md#automatic-read-guards) use a separate ordered set of checks. Each data query runs behind a `CASE` condition, so it cannot supply the rows that authorize it. The session can still deduplicate equivalent reads and coalesce eligible primary-key lookups. Every original query must meet the guarded SQL rules, even if an optimization removes it.
+
+In an explicit-only `session.readWithGuards(...)` batch, `planReadEnvelopeGuardReuse` can share a read bounded to one row with a guard on the same table. The guard must include the read's equality conditions and matching parameter values. The read must also project the columns needed by the guard's remaining predicates. The optimizer skips this pass when there are no guards.
 
 **Separate lookups before reuse**
 

@@ -42,6 +42,10 @@ node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
    - `WHERE "table"."pk" = ANY($1)` confirms Pass 3 PK point-lookup coalescing.
 3. Run `EXPLAIN (ANALYZE, FORMAT JSON)` against a disposable PostgreSQL 16 container when verifying index seeks, `One-Time Filter` write gating (`Actual Loops: 0` on failed guards), or Pass 4 partition pruning.
 
+### Diagnose runtime read guards
+
+A supported direct or batched read automatically includes pending context guards. Expect a `read-fused` trip even for a single protected query. Check for ordered `guard:…` labels before read labels and SQL `CASE` gates. Denial throws `GuardRejectedError` and skips row decoding. A route using `readWithGuards` or `verifyContextGuards` receives an explicit outcome. See [the read guard checklist](./references/error-playbook.md#automatic-read-guards).
+
 ### Diagnose runtime write batches
 
 For a write-only endpoint, trace `addContextGuard` through the same request session. A supported direct write automatically runs pending checks even without batching or `@fused`. Expect zero trips at registration, then one trip with `guard:…` labels before `mutate:…`. A denial throws `GuardRejectedError` for every caller in the statement. A zero-trip rejection points to validation, a changed guard or the budget. Recheck the emitted SQL before changing the plan.

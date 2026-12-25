@@ -1,10 +1,11 @@
-import pg from "pg";
+import { GuardRejectedError } from "../../core/errors/guard-rejected-error.ts";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "../../core/interfaces/database-connector.ts";
 import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
 import type { ConnectorCapabilities } from "../../core/types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../../core/types/connector-mutation-response.ts";
 import type { ConnectorUnifiedPlanResponse } from "../../core/types/connector-unified-plan-response.ts";
+import type { MutationGuardSpec } from "../../core/types/mutation-guard-spec.ts";
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
@@ -12,58 +13,25 @@ import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spe
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 import { canonicalizePgReadPayload } from "./pg-ast-canonicalizer.ts";
 import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
-import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
+import {
+  compilePgGuardedReadEnvelope,
+  compilePgMutationPlan,
+  compilePgReadEnvelope,
+} from "./pg-envelope-compiler.ts";
+import {
+  arrayModeTextTypeParser,
+  decodeReadEnvelope,
+  guardedReadItem,
+  parseJsonRowsPayload,
+} from "./pg-envelope-rows.ts";
 import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
+import { firstFailedGuard } from "./pg-guard-ctes.ts";
+import { assertPgGuardedReads } from "./pg-guarded-reads.ts";
 import { assertIndependentPgWrites } from "./pg-independent-writes.ts";
 import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
 import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
-import { parsePgReadRecords, parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
+import { parsePgReadRecords, pgTextTypes } from "./pg-text-rows.ts";
 import { PgTopLevelWrite } from "./pg-top-level-write.ts";
-
-const RAW_TEXT_TYPE_IDS = new Set<number>([
-  pg.types.builtins.TEXT,
-  pg.types.builtins.TIMESTAMPTZ,
-  pg.types.builtins.TIMESTAMP,
-  pg.types.builtins.DATE,
-  pg.types.builtins.INTERVAL,
-  1231,
-  1115,
-  1185,
-  1187,
-  1182,
-]);
-
-function arrayModeTextTypeParser(
-  typeId: number,
-  format?: "text" | "binary",
-): (value: string) => unknown {
-  if (RAW_TEXT_TYPE_IDS.has(typeId)) {
-    return (value: string) => value;
-  }
-  const lookupParser = pg.types.getTypeParser as unknown as (
-    id: number,
-    fmt: "text" | "binary",
-  ) => (value: string) => unknown;
-  return lookupParser(typeId, format ?? "text");
-}
-
-function parseJsonRowsPayload(
-  rawCell: unknown,
-  item: {
-    readonly driverOptions?: Readonly<Record<string, unknown>>;
-    readonly resultMode?: "array" | "object";
-  },
-): readonly unknown[] {
-  if (item.driverOptions?.types === pgTextTypes) {
-    return parsePgTextRows(rawCell, item.resultMode ?? "object");
-  }
-  const parsed: unknown =
-    typeof rawCell === "string" ? (JSON.parse(rawCell) as unknown) : rawCell;
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-  return parsed as readonly unknown[];
-}
 
 function directWriteStep(plan: MutationPlanSpec) {
   // Even a single write needs the envelope to enforce its guards or to
@@ -205,23 +173,63 @@ export class PostgresConnector implements DatabaseConnector {
       return [single.decodeRows(response.rows)];
     }
 
-    const envelope = compilePgReadEnvelope(items);
+    const row = await this.executeEnvelope(compilePgReadEnvelope(items));
+    return decodeReadEnvelope(items, row);
+  }
+
+  public prepareGuardedReads(
+    guards: readonly MutationGuardSpec[],
+    items: readonly ReadBatchItem<readonly unknown[]>[],
+    originals?: readonly ReadBatchItem[],
+  ): (
+    reportSavings?: (savedPhysicalQueries: number) => void,
+  ) => Promise<readonly (readonly unknown[])[]> {
+    // Validate before PK reduction and include any followers removed by core.
+    // Core preserves each leader's payload identity. A low-level caller may
+    // supply a different physical list, which must be validated in its own right.
+    assertPgGuardedReads(guards, originals ?? items);
+    if (originals && originals !== items) {
+      const inputs = new Set(originals.map((item) => item.payload));
+      if (!items.length || items.some((item) => !inputs.delete(item.payload))) {
+        assertPgGuardedReads(guards, items);
+      }
+    }
+
+    const typed = items.map(guardedReadItem);
+    const grouped = typed.some((item) => item.driverOptions?.singletripForceJsonEnvelope)
+      ? null
+      : planPkPointLookupCoalescing(typed);
+    const physical = grouped?.reducedItems ?? typed;
+    const compiled = compilePgGuardedReadEnvelope(guards, physical);
+    return async (reportSavings) => {
+      const row = await this.executeEnvelope(compiled);
+      const failed = firstFailedGuard(guards, row[1]);
+      if (failed) {
+        throw new GuardRejectedError([failed.name]);
+      }
+      if (row[0] !== true && row[0] !== "t") {
+        throw new Error("Missing PostgreSQL guard approval.");
+      }
+      const cells = decodeReadEnvelope(physical, row, 2);
+      const results = grouped ? grouped.demultiplex(cells) : cells;
+      if (results.length !== items.length || !results.every(Array.isArray)) {
+        throw new Error("Expected one row array per guarded read.");
+      }
+      if (grouped) {
+        reportSavings?.(grouped.savedPhysicalQueries);
+      }
+      return results as readonly (readonly unknown[])[];
+    };
+  }
+
+  private async executeEnvelope(compiled: CompiledQueryPayload) {
     const response = await this.client.query({
-      text: envelope.sql,
-      values: envelope.params,
+      text: compiled.sql,
+      values: compiled.params,
       rowMode: "array",
       types: { getTypeParser: arrayModeTextTypeParser },
     });
-    const envelopeRow = (response.rows[0] as readonly unknown[] | undefined) ?? [];
-
-    return items.map((item, index) => {
-      const cell = envelopeRow[index];
-      const decodedRows =
-        item.driverOptions?.types === pgTextTypes && typeof cell === "string"
-          ? parsePgReadRecords(cell, item.resultMode ?? "object")
-          : parseJsonRowsPayload(cell, item);
-      return item.decodeRows(decodedRows);
-    });
+    return (response.rows[0] as readonly unknown[] | undefined) ?? [];
   }
 
   public assertIndependentWrites(steps: readonly MutationStepSpec[]): void {
@@ -278,14 +286,7 @@ export class PostgresConnector implements DatabaseConnector {
     plan: MutationPlanSpec,
     compiled: CompiledQueryPayload,
   ): Promise<ConnectorMutationResponse> {
-    const response = await this.client.query({
-      text: compiled.sql,
-      values: compiled.params,
-      rowMode: "array",
-      types: { getTypeParser: arrayModeTextTypeParser },
-    });
-
-    const row = (response.rows[0] as readonly unknown[] | undefined) ?? [];
+    const row = await this.executeEnvelope(compiled);
     if (row[0] === null) {
       throw new UnsupportedCapabilityError(
         "postgresql",
@@ -293,13 +294,9 @@ export class PostgresConnector implements DatabaseConnector {
       );
     }
     const ok = Boolean(row[0]);
-    const rawGuards: unknown =
-      typeof row[1] === "string" ? (JSON.parse(row[1]) as unknown) : row[1];
-    const guardFlags = Array.isArray(rawGuards) ? (rawGuards as readonly unknown[]) : [];
-
     // A custom driver parser can expose the PostgreSQL boolean as text.
     // Check the individual flags before touching counts, rows or snapshots.
-    const failed = plan.guards.find((_, index) => guardFlags[index] !== true);
+    const failed = firstFailedGuard(plan.guards, row[1]);
     if (!ok || failed) {
       return {
         ok: false,
@@ -335,15 +332,7 @@ export class PostgresConnector implements DatabaseConnector {
   public async executeUnifiedPlan(
     plan: UnifiedFusePlanSpec,
   ): Promise<ConnectorUnifiedPlanResponse> {
-    const compiled = compilePgFusePlan(plan);
-    const response = await this.client.query({
-      text: compiled.sql,
-      values: compiled.params,
-      rowMode: "array",
-      types: { getTypeParser: arrayModeTextTypeParser },
-    });
-
-    const row = (response.rows[0] as readonly unknown[] | undefined) ?? [];
+    const row = await this.executeEnvelope(compilePgFusePlan(plan));
     const ok = Boolean(row[0]);
     const rawGuards: unknown =
       typeof row[1] === "string" ? (JSON.parse(row[1]) as unknown) : row[1];

@@ -71,11 +71,11 @@ A group can contain up to 100 statements including any snapshot reads and 65,535
 
 ### Pre-write snapshot reads
 
-Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions` to include simple, independent reads in the write statement. The second flag alone is a configuration error. Both flags default to off. A read-only window still uses the normal read optimizer.
+Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions` to include simple, independent reads in the write statement. The second flag alone is a configuration error. Both flags default to off. A read-only window still uses the read optimizer and automatically includes any pending context guards.
 
 - A mixed window can select target columns, optionally with `AS` aliases, a standalone `*` or `table.*`, or `1` from one table. `SELECT 1` also works without a table. The same simple `WHERE` predicates as writes are supported, plus an optional integer or parameterized `LIMIT`. No joins, table aliases, ordering, aggregates, functions, subqueries, comments, `WITH` or locking clauses.
 - A read can reference a table that a sibling write changes. It sees the original table snapshot, even if the write was submitted first. `RETURNING` exposes changed rows. A fresh table read needs a later trip. See the [stock adjustment example](./eliminating-waterfalls.md#read-the-pre-write-snapshot).
-- A read returning zero rows cannot cancel a write. Pending context guards gate both the writes and the snapshot reads in that statement. Use `session.mutate` for route-specific prerequisites. Explicit read guards and guarded read loaders cannot join. Protect standalone reads separately with `session.readWithGuards`. A SQL error in any read or write rolls back the entire statement.
+- A read returning zero rows cannot cancel a write. Pending context guards gate both the writes and the snapshot reads in that statement. Use `session.mutate` for route-specific prerequisites. Explicit read guards and guarded read loaders cannot join. [Standalone reads](./auth-and-middleware.md#automatic-read-guards) also apply pending context guards automatically. A SQL error in any read or write rolls back the entire statement.
 - The combined statement and parameter limits cover every call. Mixed batches preserve individual results without deduplication, and every write must pass the group checks even when only one write is present.
 
 ### Failure and timing
@@ -87,7 +87,7 @@ Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: tru
 
 ## Choosing how to run a `WITH` statement
 
-`classifyPgStatement` checks the command that starts each CTE body and the outer command. Leading comments, string literals and quoted identifiers do not count as commands. A `SELECT` with `FOR UPDATE OF … SKIP LOCKED`, `NOWAIT` or `FOR NO KEY UPDATE` remains a read. It can share a batch and returns its rows. The lock ends with the PostgreSQL statement, so a later driver call cannot rely on it.
+`classifyPgStatement` checks the command that starts each CTE body and the outer command. Leading comments, string literals and quoted identifiers do not count as commands. Without pending context guards, a `SELECT` with `FOR UPDATE OF … SKIP LOCKED`, `NOWAIT` or `FOR NO KEY UPDATE` remains a read. It can share a batch and returns its rows. The lock ends with the PostgreSQL statement, so a later driver call cannot rely on it.
 
 | SQL shape                                                          | Execution                                                                                                                 |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |

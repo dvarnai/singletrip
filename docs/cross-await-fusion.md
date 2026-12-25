@@ -16,7 +16,7 @@ Wait for the compiled call to finish before starting unrelated queries on its se
 
 Use `session.mutate({ guards, steps })` inside a compiled workflow only when you want an explicit plan, such as an existing set of named guards and steps. SingleTrip captures it as a write in the current stage. Put its guards before the first write because they apply to the entire stage.
 
-If the entire operation already fits in a single `UPDATE … WHERE … RETURNING` or one explicit `session.mutate` call, see the [runtime examples](./eliminating-waterfalls.md#what-the-session-batches-automatically). Both work without fusion. [Pending context guards](./auth-and-middleware.md#write-only-endpoints) automatically gate supported direct writes and opted-in write batches in the same trip. For independent reads, starting them together on the same session is enough.
+If the entire operation already fits in a single `UPDATE … WHERE … RETURNING` or one explicit `session.mutate` call, see the [runtime examples](./eliminating-waterfalls.md#what-the-session-batches-automatically). Both work without fusion. Pending context guards automatically gate supported [reads](./auth-and-middleware.md#automatic-read-guards), [direct writes](./auth-and-middleware.md#write-only-endpoints) and opted-in write batches in the same trip. Start independent reads together on the same session.
 
 ## What enables fusion
 

@@ -38,11 +38,22 @@ export class ContextGuards {
     return false;
   }
 
-  public collect(explicit?: Readonly<Record<string, QuerySource>>): MutationGuardSpec[] {
+  public isPendingCheck(check: MutationGuardSpec): boolean {
+    const owner = this.owners.get(check);
+    return !!owner && !owner.verified && owner === this.registered.get(check.name);
+  }
+
+  public collect(
+    explicit?: Readonly<Record<string, QuerySource>>,
+    checked?: ReadonlyMap<string, MutationGuardSpec>,
+  ): MutationGuardSpec[] {
     const specs: MutationGuardSpec[] = [];
     for (const [name, guard] of this.registered) {
       if (!guard.verified) {
-        const spec = { name, query: normalizeQuerySource(guard.source) };
+        const spec = checked?.get(name) ?? {
+          name,
+          query: normalizeQuerySource(guard.source),
+        };
         this.owners.set(spec, guard);
         specs.push(spec);
       }
@@ -55,14 +66,27 @@ export class ContextGuards {
     return specs;
   }
 
-  /** Include late registrations. An already queued write cannot silently
-   * lose an earlier check to replacement or concurrent eager verification. */
-  public collectForWrites(version: number): readonly MutationGuardSpec[] {
-    const registrations = this.registrations;
-    const guards = this.collect();
-    if (version !== this.invalidations || registrations !== this.registrations) {
+  /** Include late additions, but never silently drop a check that was
+   * pending when a caller queued work. */
+  public assertCurrent(version: number | undefined): void {
+    if (version !== this.invalidations) {
       throw new Error(
-        "Context guards changed while preparing direct writes. Register them before starting the writes.",
+        "Context guards changed while queries were queued. Register them before starting work.",
+      );
+    }
+  }
+
+  public collectForBatch(
+    version: number | undefined,
+    checked?: ReadonlyMap<string, MutationGuardSpec>,
+  ): readonly MutationGuardSpec[] {
+    this.assertCurrent(version);
+    const registrations = this.registrations;
+    const guards = this.collect(undefined, checked);
+    this.assertCurrent(version);
+    if (registrations !== this.registrations) {
+      throw new Error(
+        "Context guards changed while preparing queries. Register them before starting work.",
       );
     }
     return guards;

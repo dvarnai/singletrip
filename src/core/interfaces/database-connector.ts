@@ -3,6 +3,7 @@ import type { CompiledQueryPayload } from "../types/compiled-query-payload.ts";
 import type { ConnectorCapabilities } from "../types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../types/connector-mutation-response.ts";
 import type { ConnectorUnifiedPlanResponse } from "../types/connector-unified-plan-response.ts";
+import type { MutationGuardSpec } from "../types/mutation-guard-spec.ts";
 import type { MutationPlanSpec } from "../types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../types/read-batch-item.ts";
@@ -20,6 +21,16 @@ export interface DatabaseConnector {
     items: readonly ReadBatchItem<readonly unknown[]>[],
     reportSavings?: (savedPhysicalQueries: number) => void,
   ): Promise<readonly (readonly unknown[])[]>;
+  /** Validate all submitted reads, including any deduplicated originals, before
+   * charging a trip. Dispatch must gate every result in SQL and reject with
+   * GuardRejectedError before decoding any rows when a check fails. */
+  prepareGuardedReads?(
+    guards: readonly MutationGuardSpec[],
+    items: readonly ReadBatchItem<readonly unknown[]>[],
+    originals?: readonly ReadBatchItem[],
+  ): (
+    reportSavings?: (savedPhysicalQueries: number) => void,
+  ) => Promise<readonly (readonly unknown[])[]>;
   /** Reject unsupported shapes and possible write conflicts before charging a trip. */
   assertIndependentWrites?(steps: readonly MutationStepSpec[]): void;
   /** Validate plain reads sharing the original table snapshot with these writes. */

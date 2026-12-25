@@ -1,3 +1,6 @@
+import { automaticReadGuards } from "./automatic-read-guards.ts";
+import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
+import type { GuardedReadScope } from "./guarded-read-scope.ts";
 import { deduplicatePendingReads } from "./batch-read-deduplicator.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
@@ -137,33 +140,67 @@ function resolveDeduplicatedGroups(
   }
 }
 
+function prepareReadDispatch(
+  connector: DatabaseConnector,
+  items: readonly ReadBatchItem<readonly unknown[]>[],
+  automatic: ReturnType<typeof automaticReadGuards>,
+) {
+  if (!automatic) {
+    return (report: (saved: number) => void) => connector.executeReadBatch(items, report);
+  }
+  if (!connector.prepareGuardedReads) {
+    throw new UnsupportedCapabilityError(connector.dialectName, "guarded direct reads");
+  }
+  const { guards, reads } = automatic;
+  return connector.prepareGuardedReads(
+    guards,
+    items,
+    reads.length === items.length ? undefined : reads.map((entry) => entry.item),
+  );
+}
+
 export async function executeOptimizedReadBatchFlush(
   batch: readonly PendingReadEntry[],
   connector: DatabaseConnector,
   budget: RoundTripBudgetTracker,
   schemaMetadata: Readonly<Record<string, TableOptimizerMetadata>>,
   optimizerOptions: BatchOptimizerOptions | undefined,
+  scope: GuardedReadScope,
 ): Promise<void> {
+  let guarded = false;
   try {
+    const automatic = automaticReadGuards(batch, scope.context);
+    const reads = automatic?.reads ?? batch;
     const dedupEnabled = optimizerOptions?.deduplicateExactReads ?? true;
-    const deduped = deduplicatePendingReads(batch, dedupEnabled, connector);
-    const physicalItems = deduped.physicalItems;
-    const labels = physicalItems.map((item) => item.label);
-    const kind = physicalItems.length > 1 ? "read-fused" : "read-single";
-    if (physicalItems.length > 1 && !connector.capabilities.supportsReadFusion) {
-      throw new UnsupportedCapabilityError(connector.dialectName, "supportsReadFusion");
-    }
-    budget.consume(kind, physicalItems.length, labels, batch.length);
-    const itemsWithMeta = attachOptimizerContext(
-      physicalItems,
+    const deduped = deduplicatePendingReads(reads, dedupEnabled, connector);
+    const items = attachOptimizerContext(
+      deduped.physicalItems,
       schemaMetadata,
       optimizerOptions,
     );
-    const rawResults = await connector.executeReadBatch(itemsWithMeta, (saved) => {
+    const labels = items.map((item) => item.label);
+    if (automatic) {
+      labels.unshift(...automatic.guards.map((guard) => `guard:${guard.name}`));
+    }
+    const kind = labels.length > 1 ? "read-fused" : "read-single";
+    if (labels.length > 1 && !connector.capabilities.supportsReadFusion) {
+      throw new UnsupportedCapabilityError(connector.dialectName, "supportsReadFusion");
+    }
+    const dispatch = prepareReadDispatch(connector, items, automatic);
+    const logical = reads.length + (automatic?.guards.length ?? 0);
+    budget.consume(kind, labels.length, labels, logical);
+    guarded = !!automatic;
+    const rawResults = await dispatch((saved) => {
       budget.recordAdditionalSavings(saved);
     });
     resolveDeduplicatedGroups(deduped, rawResults);
+    for (const check of automatic?.covered ?? []) {
+      check.resolve(true);
+    }
   } catch (error: unknown) {
+    if (guarded && error instanceof GuardRejectedError) {
+      scope.recordDenial(error);
+    }
     for (const entry of batch) {
       entry.reject(error);
     }

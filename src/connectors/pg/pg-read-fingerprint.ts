@@ -17,7 +17,10 @@ function stripLiteralsAndCommentsForVolatilityCheck(sqlText: string): string {
   while (index < sqlText.length) {
     const token = scanQuotedOrCommentToken(sqlText, index);
     if (token) {
-      chunks.push(token.kind === "ident" ? sqlText.slice(index, token.end) : " ");
+      // Recognize a quoted function name as one word. Punctuation inside
+      // a quoted identifier (such as a column named "random()") is inert.
+      const name = token.kind === "ident" ? sqlText.slice(index + 1, token.end - 1) : "";
+      chunks.push(/^[a-zA-Z_][a-zA-Z0-9_]*$/u.test(name) ? " " + name + " " : " ");
       index = token.end;
       continue;
     }

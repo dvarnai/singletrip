@@ -5,7 +5,7 @@ import { scanQuotedOrCommentToken } from "./pg-sql-scanner.ts";
 export function rejectIndependentWrite(reason: string): never {
   throw new UnsupportedCapabilityError(
     "postgresql",
-    "independent writes and snapshot reads — " + reason,
+    "automatic context guards, independent writes and snapshot reads — " + reason,
   );
 }
 
@@ -47,17 +47,34 @@ export class PgWriteTokens {
   private readonly references = new Set<number>();
   private readonly token =
     /[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9][0-9]*|[0-9]+(?:\.[0-9]+)?|<=|>=|<>|!=|::|[(),.;*+=<>-]/uy;
+  private readonly readExpressions: boolean;
   private index = 0;
   private start = 0;
   private next: string;
 
-  public constructor(payload: CompiledQueryPayload) {
+  public constructor(payload: CompiledQueryPayload, mode?: "guarded-select") {
     this.sql = payload.sql;
     this.count = payload.params.length;
+    this.readExpressions = mode === "guarded-select";
     if (this.sql.includes("\0") || /[\uD800-\uDFFF]/u.test(this.sql)) {
       rejectIndependentWrite("invalid PostgreSQL text");
     }
     this.next = this.scan();
+  }
+
+  private expressionToken(): string {
+    // Keep write and snapshot grammars unchanged. In ordinary SELECTs,
+    // consume operators one character at a time so they cannot hide a
+    // comment. A bare ampersand could introduce U& Unicode escapes.
+    const ch = this.sql.charAt(this.index++);
+    if (ch === "&" && this.sql.charAt(this.index) === "&") {
+      this.index++;
+      return "&&";
+    }
+    if ("[]/%|^@?#~!".includes(ch)) {
+      return ch;
+    }
+    rejectIndependentWrite("unsupported SELECT token");
   }
 
   private scan(): string {
@@ -80,9 +97,19 @@ export class PgWriteTokens {
     this.token.lastIndex = start;
     const raw = this.token.exec(this.sql)?.[0];
     if (!raw) {
+      if (this.readExpressions) {
+        return this.expressionToken();
+      }
       rejectIndependentWrite("unsupported SQL token");
     }
     this.index = this.token.lastIndex;
+    if (
+      this.readExpressions &&
+      /^[bBxXnN]$/u.test(raw) &&
+      this.sql.charAt(this.index) === "'"
+    ) {
+      rejectIndependentWrite("use plain string literals");
+    }
     if (/^[a-zA-Z_$0-9]/u.test(raw) && /[a-zA-Z_$]/u.test(this.sql.charAt(this.index))) {
       rejectIndependentWrite("ambiguous token or placeholder");
     }

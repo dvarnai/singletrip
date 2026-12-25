@@ -2,7 +2,7 @@
 
 Use these five techniques with an ordinary request-scoped SingleTrip session. They need no decorators, directives, bundler plugins or Node.js import hooks. You decide which reads start together and which dependencies PostgreSQL resolves in one statement.
 
-**Need to check permission and write in 1 RTT?** Register a [context guard](./auth-and-middleware.md#write-only-endpoints) and issue a supported write on the same session. For an explicit set of checks and steps, use [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). Awaiting a read and checking its result in JavaScript before starting a write takes two trips.
+**Need to check permission and load or change data in 1 RTT?** Register a context guard before starting work. It automatically gates [direct and batched reads](./auth-and-middleware.md#automatic-read-guards) or a [supported write](./auth-and-middleware.md#write-only-endpoints) on that session. For an explicit set of checks and steps, use [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). Awaiting a read and checking its result in JavaScript before starting a write takes two trips.
 
 Want to keep sequential `await` calls and JavaScript checks? See [experimental compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
 
@@ -30,7 +30,7 @@ The session can batch only queries that have already started. Here `getDeal` sta
 
 ## What the session batches automatically
 
-The runtime batches eligible **reads** by default. Each direct **write** normally takes its own trip, even inside `Promise.all`. For independent writes that can run in either order and commit together, opt in on the request session.
+The runtime batches eligible **reads** by default. A single read and a batch of concurrent reads both include pending context guards. If a check fails, the session rejects every direct read in the statement with `GuardRejectedError`. Each direct **write** normally takes its own trip, even inside `Promise.all`. For independent writes that can run in either order and commit together, opt in on the request session.
 
 A single conditional write can already do the job. For example, if you only need to spend one credit and learn the new balance, issue the update directly. Any pending context guards run in the same trip.
 
@@ -107,7 +107,7 @@ export async function adjustStock(client: PgDriverClient, id: string, units: num
 
 With 7 units in stock and no concurrent changes, setting the quantity to 4 returns `{ before: 7, after: 4 }` in one trip, even if the update starts first. The `SELECT` sees the statement snapshot. `RETURNING` reports the actual update. A concurrent writer may change the row between the snapshot and the update, so use a predicate on the write itself for concurrency checks.
 
-**Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Register a context guard or put the permission check in `session.mutate`. When a pending guard fails, every caller in that same mixed statement rejects. A read that reaches a separate window needs its own protection. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
+**Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Register a context guard or put the permission check in `session.mutate`. When a pending guard fails, every caller in that same mixed statement rejects. If a read starts in a separate window, it rechecks pending context guards and needs its own trip. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
 
 ## Five ways to use one round trip
 
@@ -126,7 +126,14 @@ if (!deal) {
 }
 ```
 
-This fetches the deal even when the member check fails. To check permissions in the same trip, register a context guard with `session.addContextGuard("auth:admin", ...)` and use `session.readWithGuards({}, () => getDeal(dealId))`. The read can still run when the guard fails. Scope it to the caller's tenant and check `outcome.ok` before using any data. If authorization must finish before the query starts, use [eager verification](./auth-and-middleware.md) and budget a separate trip for the query.
+This fetches the deal even when the member check fails. If membership should control the read, register a context guard and issue the tenant-scoped read directly.
+
+```ts
+session.addContextGuard("auth:admin", adminLookup(actorId, orgId));
+const deal = await dealRepo.findInOrg(orgId, dealId);
+```
+
+Here `adminLookup` builds a read-only query that returns a row only for an administrator of this organization. PostgreSQL checks it and gates the deal query in one statement. Use `session.readWithGuards({ admin: adminLookup(actorId, orgId) }, load)` for a check specific to one callback or an explicit outcome. Its reads may run concurrently with that check. Check `outcome.ok` before using any data.
 
 ### 2. Guard writes with `session.mutate`
 
@@ -181,7 +188,7 @@ WHERE d.id = $1
 
 Use the equivalent Drizzle relational query or Kysely `leftJoin` if you prefer. To keep the two result sets separate, filter the organization query with `WHERE id = (SELECT org_id FROM deals WHERE id = $1)`. Now both queries take `dealId` and can start together in `Promise.all`.
 
-To combine the three reads from the opening example, register the member check as a context guard and run the tenant-scoped join inside `readWithGuards`. Check authorization before handling missing rows or checking credits.
+To combine the three reads from the opening example, register the member check as a context guard and issue the tenant-scoped join directly. Check authorization before handling missing rows or checking credits.
 
 ### 4. Batch repeated lookups by key
 

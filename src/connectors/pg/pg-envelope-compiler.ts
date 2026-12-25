@@ -1,9 +1,11 @@
 import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
+import type { MutationGuardSpec } from "../../core/types/mutation-guard-spec.ts";
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
-import { PG_MUTATION_GUARD, preparePgGuardedWrites } from "./pg-automatic-guards.ts";
+import { PG_GUARD_PREDICATE, preparePgGuardedWrites } from "./pg-automatic-guards.ts";
 import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
+import { appendPgGuards } from "./pg-guard-ctes.ts";
 import {
   buildGuardReusedQuery,
   buildSharedReadCteDef,
@@ -110,7 +112,7 @@ function appendReadProjection(
           item.columnCastModes,
         );
   const result = guarded
-    ? `CASE WHEN ${PG_MUTATION_GUARD} THEN ${projection} END`
+    ? `CASE WHEN ${PG_GUARD_PREDICATE} THEN ${projection} END`
     : projection;
   return `${result} AS "r${String(index)}"`;
 }
@@ -163,6 +165,24 @@ export function compilePgReadEnvelope(
   const withPrefix = sharedCtes.length > 0 ? `WITH ${sharedCtes.join(", ")} ` : "";
   return {
     sql: `${withPrefix}SELECT ${projections.join(", ")}`,
+    params,
+  };
+}
+
+/** Use the validated queries or connector-generated PK lookups. A guarded
+ * query must never be reused as the input to its own authorization check. */
+export function compilePgGuardedReadEnvelope(
+  guards: readonly MutationGuardSpec[],
+  items: readonly ReadBatchItem[],
+): CompiledQueryPayload {
+  const params: unknown[] = [];
+  const ctes: string[] = [];
+  const status = appendPgGuards(guards, ctes, params);
+  const projections = items.map((item, index) =>
+    appendReadProjection(item, index, params, true),
+  );
+  return {
+    sql: `WITH ${ctes.join(", ")} SELECT ${status}, ${projections.join(", ")}`,
     params,
   };
 }
@@ -228,33 +248,7 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
   const params: unknown[] = [];
   const ctes: string[] = [];
   const hasGuards = plan.guards.length > 0;
-
-  if (hasGuards) {
-    for (const [index, guard] of plan.guards.entries()) {
-      const cleanGuard = stripTrailingSemicolon(guard.query.sql);
-      const shiftedGuard = offsetPgParameters(cleanGuard, params.length);
-      params.push(...guard.query.params);
-      const cteName = `_st_g${String(index)}`;
-      if (index === 0) {
-        ctes.push(`"${cteName}" AS (SELECT EXISTS(${shiftedGuard}) AS "ok")`);
-      } else {
-        const prevCte = `_st_g${String(index - 1)}`;
-        ctes.push(
-          `"${cteName}" AS (SELECT CASE WHEN "${prevCte}"."ok" THEN EXISTS(${shiftedGuard}) ELSE false END AS "ok" FROM "${prevCte}")`,
-        );
-      }
-    }
-    const lastGuardCte = `_st_g${String(plan.guards.length - 1)}`;
-    // A null summary distinguishes a missing column privilege from a
-    // normal false context guard. Both gate every write and snapshot.
-    const gate = automatic?.privileges
-      ? `CASE WHEN "ok" THEN NULLIF(${automatic.privileges}, false) ELSE false END`
-      : '"ok"';
-    ctes.push(
-      `"_st_guard_summary" AS (SELECT ${gate} AS "all_passed" FROM "${lastGuardCte}")`,
-    );
-  }
-
+  const status = appendPgGuards(plan.guards, ctes, params, automatic?.privileges);
   const stepProjections: string[] = [];
 
   for (const [index, step] of plan.steps.entries()) {
@@ -262,7 +256,7 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
     const sourcePayload = automatic
       ? automatic.writes[index]
       : hasGuards
-        ? step.buildGuardedQuery(PG_MUTATION_GUARD)
+        ? step.buildGuardedQuery(PG_GUARD_PREDICATE)
         : step.unguardedQuery;
     if (!sourcePayload) {
       throw new Error("Missing guarded PostgreSQL write.");
@@ -295,15 +289,8 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
     }
   }
 
-  const okExpr = hasGuards ? PG_MUTATION_GUARD : "true";
-  const guardsArrayExpr = hasGuards
-    ? `json_build_array(${plan.guards.map((_, index) => `(SELECT "ok" FROM "_st_g${String(index)}")`).join(", ")})`
-    : "'[]'::json";
-
   return {
-    sql:
-      `WITH ${ctes.join(", ")} ` +
-      `SELECT ${okExpr} AS "ok", ${guardsArrayExpr} AS "guards", ${stepProjections.join(", ")}`,
+    sql: `WITH ${ctes.join(", ")} SELECT ${status}, ${stepProjections.join(", ")}`,
     params,
   };
 }

@@ -71,6 +71,7 @@ function prepareExamples() {
     readChoice: example("docs/cross-await-fusion.md", "function taskList("),
     relations: example("docs/cross-await-fusion.md", "export const newestTasks ="),
     insertTasks: example("docs/mutations-and-guarded-ctes.md", "function insertTasks("),
+    guardedReads: example("docs/auth-and-middleware.md", "function loadWorkspace("),
     automaticGuard: example(
       "docs/mutations-and-guarded-ctes.md",
       "function renameOrganization(",

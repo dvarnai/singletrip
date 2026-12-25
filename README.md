@@ -52,14 +52,15 @@ Install TypeScript as a runtime dependency if you preload `singletrip/register`.
 
 | What you need                                             | How to do it in one trip                                                                                                                               |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Independent reads                                         | Start them together on the same session. Use `session.readWithGuards` for named read checks.                                                           |
+| One or more independent reads                             | Start them together on the same session. Pending context guards apply automatically.                                                                   |
+| A route-specific read check or an explicit outcome        | Use `session.readWithGuards(guards, load)` and check `outcome.ok`.                                                                                     |
 | One write, with or without a pending auth check           | Issue a supported `INSERT`, `UPDATE` or `DELETE` directly. The session applies pending context guards automatically.                                   |
 | Route-specific checks or a fixed set of writes            | Use `session.mutate({ guards, steps })` for named checks, steps and an explicit success or failure result.                                             |
 | Independent writes that may commit or fail together       | Enable [`batchIndependentWrites`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.   |
 | Independent reads of the pre-write state alongside writes | Also enable [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot). An empty read result still allows the write. |
 | A later query needs an earlier result                     | Use a join or subquery, or compile a supported sequence of `await` calls with experimental `@fused`.                                                   |
 
-**If middleware registered an auth guard and the handler only writes**, use the same session and issue the write directly. PostgreSQL checks the guard and gates the write in one statement. No preliminary `SELECT`, flags, `session.mutate` or `@fused` are required. A failed check rejects the write with `GuardRejectedError`. Unsupported [guarded SQL](./docs/mutations-and-guarded-ctes.md#automatic-context-guards) fails before dispatch. [See the write-only example](./docs/auth-and-middleware.md#write-only-endpoints).
+**If middleware registered an auth guard**, issue the supported [reads](./docs/auth-and-middleware.md#automatic-read-guards) or [write](./docs/auth-and-middleware.md#write-only-endpoints) on that session. PostgreSQL checks the guard once per statement in the same trip. A failed check rejects the calls with `GuardRejectedError`. No special read wrapper, preliminary query or compiler is needed. Unsupported guarded SQL fails before dispatch.
 
 The [runtime guide](./docs/eliminating-waterfalls.md) covers these patterns without a compiler. [Experimental fusion](./docs/cross-await-fusion.md) can translate supported JavaScript checks into SQL guards and capture ordinary session writes, so `session.mutate` is optional inside a compiled workflow. Await the workflow before starting unrelated queries on its session.
 
@@ -78,7 +79,7 @@ Run `npm run benchmark:load` to measure concurrent requests, preparation and res
 - **Session lifetime.** Create one session per request. Concurrent reads can share a bounded microtask window. An idle pool lease cannot hold up the event loop. `withAdditionalBudget` grants expire on callback completion or failure. Each queued read keeps its caller’s scope. Once shared credits run out, only readers with a common live allowance can batch together. Eager verification can separately authorize a follow-up trip.
 - **Failures.** A failed batch loader rejects that loader’s waiters. Failed preparation leaves the budget untouched. A failed dispatch consumes a trip. A throwing custom field parser rejects only its caller.
 - **Results.** `SingleTripPgClient` preserves PostgreSQL text types and applies each caller's parsers after sharing rows. This includes `bigint` and `numeric` strings, dates, positional duplicates and custom `getTypeParser` callbacks. Mixed literal/parameter `IN` lists, explicit casts and qualified tables bypass semantic matching. Exact SQL can still share work. PostgreSQL matches coalesced keys by equality, so alternative spellings such as `007` and `7` reach the right callers. Aliases such as `__proto__` remain own data properties.
-- **Writes.** Interactive transactions are forbidden. Use client-generated UUIDv7 IDs for related inserts, and `RETURNING` to observe changed rows. Only enable automatic batching when you have checked that the writes are independent, including triggers and constraints. Enforce concurrent update invariants on the write itself. Locking `WITH … SELECT … FOR UPDATE` reads keep their rows. A standalone modifying CTE or `MERGE` uses a direct, budgeted dispatch. Unsupported guarded or fused forms fail before dispatch.
+- **Writes.** Interactive transactions are forbidden. Use client-generated UUIDv7 IDs for related inserts, and `RETURNING` to observe changed rows. Only enable automatic batching when you have checked that the writes are independent, including triggers and constraints. Enforce concurrent update invariants on the write itself. Without pending guards, locking `WITH … SELECT … FOR UPDATE` reads keep their rows. A standalone modifying CTE or `MERGE` uses a direct, budgeted dispatch. Unsupported guarded or fused forms fail before dispatch.
 - **Guards.** Register lazy checks with `addContextGuard`. Keep `readWithGuards` and eager verification loaders read-only. Check the outcome before using data. Call `verifyContextGuards` before privileged non-database work. Express treats cleanup as best effort on response close.
 - **Compatibility.** The proxy implements the query and lease subset used by the tested clients. Streaming cursors and interactive transactions are unsupported. The Drizzle adapter checks its prepared-query hooks at runtime and raises `UnsupportedCapabilityError` on incompatible shapes.
 
@@ -117,19 +118,21 @@ const kysely = new Kysely<Database>({
 // Pass a Kysely builder or pgSql fragment directly as a guard (no .compile() needed)
 pgSession.addContextGuard(
   "auth:active",
-  kysely.selectFrom("members").select("id").where("id", "=", actorId),
+  kysely
+    .selectFrom("members")
+    .select("id")
+    .where("id", "=", actorId)
+    .where("org_id", "=", orgId),
 );
 
-// The guard and both reads share one round trip.
-const outcome = await pgSession.readWithGuards({}, () =>
-  Promise.all([
-    kysely.selectFrom("organizations").selectAll().where("id", "=", orgId).execute(),
-    pgSession.db.query<{ total: number }>(
-      "SELECT count(*)::int AS total FROM deals WHERE org_id = $1",
-      [orgId],
-    ),
-  ]),
-);
+// Both queries use this session. A denied guard rejects both in one trip.
+const [organizations, deals] = await Promise.all([
+  kysely.selectFrom("organizations").selectAll().where("id", "=", orgId).execute(),
+  pgSession.db.query<{ total: number }>(
+    "SELECT count(*)::int AS total FROM deals WHERE org_id = $1",
+    [orgId],
+  ),
+]);
 ```
 
 ### Style B — Runtime guards and writes with Drizzle and Cloudflare Hyperdrive

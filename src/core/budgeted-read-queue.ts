@@ -1,4 +1,6 @@
 import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts";
+import type { GuardedReadScope } from "./guarded-read-scope.ts";
+import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
 import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
 import type { PendingReadEntry } from "./types/pending-read-entry.ts";
 import type { ScopedReadEntry } from "./types/scoped-read-entry.ts";
@@ -24,6 +26,11 @@ function bindDecoder(
 /** The microtask that starts a flush does not own the other callers' allowances. */
 export class BudgetedReadQueue {
   private pending: ScopedReadEntry[] = [];
+  private readonly guardedReads: GuardedReadScope;
+
+  public constructor(guardedReads: GuardedReadScope) {
+    this.guardedReads = guardedReads;
+  }
 
   public takePending(): readonly ScopedReadEntry[] {
     const pending = this.pending;
@@ -31,13 +38,24 @@ export class BudgetedReadQueue {
     return pending;
   }
 
-  public enqueue(entry: PendingReadEntry, canJoinWrites = false): void {
+  public enqueue(
+    entry: PendingReadEntry,
+    allowSnapshots: boolean,
+    guardCheck?: MutationGuardSpec,
+  ): void {
     const { item } = entry;
+    const inGuardedLoad = this.guardedReads.isActive;
+    const canJoinWrites =
+      allowSnapshots && !inGuardedLoad && !guardCheck && !item.label.startsWith("guard:");
     this.pending.push({
       ...entry,
-      item: canJoinWrites
-        ? { ...item, payload: { ...item.payload, params: item.payload.params.slice() } }
-        : item,
+      inGuardedLoad,
+      guardVersion: this.guardedReads.context.pendingVersion,
+      ...(guardCheck ? { guardCheck } : {}),
+      item:
+        canJoinWrites || this.guardedReads.context.hasPending
+          ? { ...item, payload: { ...item.payload, params: item.payload.params.slice() } }
+          : item,
       scopes: getBudgetScopes(),
       canJoinWrites,
     });

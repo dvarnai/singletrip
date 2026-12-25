@@ -95,6 +95,48 @@ describe("HTTP Framework Adapters: Hono, itty-router, and Express (Docker)", () 
     spyClient = new RecordingPgClient(activePool);
   });
 
+  it.each([
+    [MEMBER_ADMIN_ID, 200, { name: "Alpha Corp" }],
+    [
+      MEMBER_VIEWER_ID,
+      403,
+      { code: "forbidden", failedGuards: ["auth:workspace_admin"] },
+    ],
+    [
+      "00000000-0000-4000-8000-000000000000",
+      401,
+      { code: "unauthorized", failedGuards: ["auth:session_active"] },
+    ],
+  ] as const)(
+    "applies lazy auth directly to a Hono repository read for %s",
+    async (actorId, status, expected) => {
+      const app = new Hono();
+      const st = createHonoSingleTrip({
+        createSession: () => buildAppSession(spyClient),
+      });
+      app.onError(st.errorHandler);
+      app.use("*", st.middleware);
+      app.use(
+        "*",
+        st.lazyAuth((_c, session) => {
+          registerActorGuards(session, actorId, ORG_ALPHA_ID);
+          return undefined;
+        }),
+      );
+      app.get("/org", async (c) => {
+        const org = await new OrganizationRepository(st.getSession(c)).findById(
+          ORG_ALPHA_ID,
+        );
+        return c.json({ name: org?.name });
+      });
+      const response = await app.request("http://localhost/org");
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual(expected);
+      expect(spyClient.executedSql).toHaveLength(1);
+      expect(response.headers.get("x-singletrip-rtt")).toBe("1");
+    },
+  );
+
   it("integrates with Hono: 1-RTT lazy auth reads, GuardRejectedError 403 mutations, eager auth before R2, and Server-Timing headers", async () => {
     const app = new Hono();
     const st = createHonoSingleTrip({

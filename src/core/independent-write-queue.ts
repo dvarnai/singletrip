@@ -147,7 +147,10 @@ export class IndependentWriteQueue {
       const { steps, snapshotReads } = prepareSteps(entries, reads, connector);
       const scopes = commonScopes(reads.length ? [...entries, ...reads] : entries);
       const response = await runWithBudgetScopes(scopes, () => {
-        const guards = this.contextGuards.collectForWrites(guardVersion);
+        for (const read of reads) {
+          this.contextGuards.assertCurrent(read.guardVersion);
+        }
+        const guards = this.contextGuards.collectForBatch(guardVersion);
         const plan: MutationPlanSpec = {
           guards,
           steps,

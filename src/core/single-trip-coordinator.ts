@@ -36,9 +36,9 @@ export class SingleTripCoordinator {
   private readonly connector: DatabaseConnector;
   private readonly budget: RoundTripBudgetTracker;
   private readonly coalescer = new KeyCoalescer();
-  private readonly guardedReads = new GuardedReadScope();
   private readonly contextGuards = new ContextGuards();
-  private readonly pendingReads = new BudgetedReadQueue();
+  private readonly guardedReads = new GuardedReadScope(this.contextGuards);
+  private readonly pendingReads = new BudgetedReadQueue(this.guardedReads);
   private readonly pendingWrites: IndependentWriteQueue | undefined;
   private readonly scheduler = new SessionBatchScheduler(this.coalescer, () => {
     this.flushPending();
@@ -176,6 +176,13 @@ export class SingleTripCoordinator {
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
+    return this.queueRead(item);
+  }
+
+  private queueRead<TResult>(
+    item: ReadBatchItem<TResult>,
+    guardCheck?: MutationGuardSpec,
+  ): Promise<TResult> {
     const activeFuse = this.activeFuseInterceptor;
     if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
@@ -185,17 +192,10 @@ export class SingleTripCoordinator {
       return activeFuse.onEnqueueRead(item, colMap, rawSymbolic);
     }
     return new Promise<TResult>((resolve, reject) => {
-      const canJoinWrites =
-        this.pendingWrites?.allowPreWriteSnapshotReads === true &&
-        !this.guardedReads.isActive &&
-        !item.label.startsWith("guard:");
       this.pendingReads.enqueue(
-        {
-          item,
-          resolve: resolve as (value: unknown) => void,
-          reject,
-        },
-        canJoinWrites,
+        { item, resolve: resolve as (value: unknown) => void, reject },
+        this.pendingWrites?.allowPreWriteSnapshotReads === true,
+        guardCheck,
       );
       this.scheduler.schedule();
     });
@@ -210,7 +210,16 @@ export class SingleTripCoordinator {
     if (activeFuse) {
       return activeFuse.onCoalesce(bucketKey, key, loader);
     }
-    return this.coalescer.enqueue(bucketKey, key, loader, this.scheduler.schedule);
+    const version = this.contextGuards.pendingVersion;
+    return this.coalescer.enqueue<TKey, TValue>(
+      bucketKey,
+      key,
+      (keys) => {
+        this.contextGuards.assertCurrent(version);
+        return loader(keys);
+      },
+      this.scheduler.schedule,
+    );
   }
 
   public async verifyContextGuards<TData = undefined>(
@@ -388,26 +397,24 @@ export class SingleTripCoordinator {
     );
   }
 
-  private async evaluateGuardsAndReads<TData>(
-    mergedGuards: readonly MutationGuardSpec[],
-    executeReads: () => Promise<TData>,
-  ): Promise<GuardedReadOutcome<string, TData>> {
-    const guardPromises = mergedGuards.map(async (guard) => {
-      const passed = await this.enqueueRead<boolean>({
-        label: `guard:${guard.name}`,
-        payload: guard.query,
-        resultMode: "array",
-        decodeRows: (rows) => rows.length > 0,
-      });
-      return { name: guard.name, passed };
-    });
-
-    const [guardOutcomes, data] = await Promise.all([
-      Promise.all(guardPromises),
-      this.guardedReads.run(mergedGuards.length > 0, executeReads),
-    ]);
-    const failedGuards = guardOutcomes.filter((g) => !g.passed).map((g) => g.name);
-    return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
+  private evaluateGuardsAndReads<TData>(
+    guards: readonly MutationGuardSpec[],
+    load: () => Promise<TData>,
+  ) {
+    return this.guardedReads.evaluate(
+      guards,
+      (guard) =>
+        this.queueRead(
+          {
+            label: `guard:${guard.name}`,
+            payload: guard.query,
+            resultMode: "array",
+            decodeRows: (rows) => rows.length > 0,
+          },
+          guard,
+        ),
+      load,
+    );
   }
 
   private flushPending(): void {
@@ -426,6 +433,7 @@ export class SingleTripCoordinator {
         this.budget,
         this.schemaMetadata,
         this.optimizerOptions,
+        this.guardedReads,
       ),
     );
   }

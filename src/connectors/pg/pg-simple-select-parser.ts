@@ -37,6 +37,30 @@ const FORBIDDEN_KEYWORDS = new Set([
   "VALUES",
 ]);
 
+// PostgreSQL parses these bare words as values, but permits the same
+// spellings as quoted identifiers or as a field after a qualifier.
+const SQL_VALUES = new Set([
+  "TRUE",
+  "FALSE",
+  "NULL",
+  "USER",
+  "CURRENT_ROLE",
+  "CURRENT_USER",
+  "SESSION_USER",
+  "SYSTEM_USER",
+  "CURRENT_SCHEMA",
+  "CURRENT_CATALOG",
+  "CURRENT_DATE",
+  "CURRENT_TIME",
+  "CURRENT_TIMESTAMP",
+  "LOCALTIME",
+  "LOCALTIMESTAMP",
+]);
+
+function columnName(raw: string, qualifier: string | undefined) {
+  return !qualifier && SQL_VALUES.has(raw.toUpperCase()) ? null : unquotePgIdent(raw);
+}
+
 function unquotePgIdent(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
@@ -152,7 +176,7 @@ function parseProjectionColumns(
     if (!colMatch?.[2] || !qualifierMatchesTable(colMatch[1], expectedAlias)) {
       return null;
     }
-    const colName = unquotePgIdent(colMatch[2]);
+    const colName = columnName(colMatch[2], colMatch[1]);
     const aliasName = colMatch[3] ? unquotePgIdent(colMatch[3]) : colName;
     if (!colName || !aliasName || seenOutputAliases.has(aliasName)) {
       return null;
@@ -192,7 +216,7 @@ function parseSingleConjunct(
       raw,
     );
   if (eqMatch?.[2] && eqMatch[3] && qualifierMatchesTable(eqMatch[1], expectedAlias)) {
-    const col = unquotePgIdent(eqMatch[2]);
+    const col = columnName(eqMatch[2], eqMatch[1]);
     return col
       ? {
           columnName: col,
@@ -208,7 +232,7 @@ function parseSingleConjunct(
       raw,
     );
   if (anyMatch?.[2] && anyMatch[3] && qualifierMatchesTable(anyMatch[1], expectedAlias)) {
-    const col = unquotePgIdent(anyMatch[2]);
+    const col = columnName(anyMatch[2], anyMatch[1]);
     return col
       ? {
           columnName: col,
@@ -224,7 +248,7 @@ function parseSingleConjunct(
       raw,
     );
   if (inMatch?.[2] && inMatch[3] && qualifierMatchesTable(inMatch[1], expectedAlias)) {
-    const col = unquotePgIdent(inMatch[2]);
+    const col = columnName(inMatch[2], inMatch[1]);
     const paramSlots: number[] = [];
     for (const element of inMatch[3].split(",")) {
       const slot = /^\$(\d+)$/u.exec(element.trim())?.[1];
