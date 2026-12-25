@@ -1,0 +1,3 @@
+interface:
+  display_name: "SingleTrip Refactor"
+  short_description: "Reduce database trips in existing PostgreSQL code"

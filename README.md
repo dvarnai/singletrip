@@ -105,7 +105,7 @@ Direct writes normally dispatch separately. Only batch writes that can run in ei
 
 Browse the [guides by task](./docs/README.md) or go straight to a reference.
 
-- [API reference](./docs/api.md) and [session guarantees](./docs/semantic-contract.md)
+- [API reference](./docs/api.md), [session guarantees](./docs/semantic-contract.md) and [agent skills](./docs/api.md#agent-skills)
 - [Authentication and middleware](./docs/auth-and-middleware.md), [guarded writes](./docs/mutations-and-guarded-ctes.md) and [client-generated IDs](./docs/client-side-ids.md)
 - [Inspect a request](./docs/debugging-and-sourcemaps.md#inspect-a-request) and [understand query optimizations](./docs/batch-query-optimizer.md)
 

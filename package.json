@@ -18,7 +18,8 @@
     "docs",
     "compiler-contracts.json",
     ".agents/skills/singletrip-debug",
-    ".agents/skills/singletrip-fusion"
+    ".agents/skills/singletrip-fusion",
+    ".agents/skills/singletrip-refactor"
   ],
   "exports": {
     ".": {

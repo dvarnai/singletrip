@@ -166,4 +166,12 @@ Custom connectors implement `DatabaseConnector`. Return one row array per item f
 
 ## Agent skills
 
-The package includes [`singletrip-fusion`](../.agents/skills/singletrip-fusion/SKILL.md) for choosing query patterns and [`singletrip-debug`](../.agents/skills/singletrip-debug/SKILL.md) for diagnosing requests. Copy the desired folder from `node_modules/singletrip/.agents/skills/` to your project's `.agents/skills/` if your agent discovers skills there.
+| Task                                                                        | Skill                                                                   |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Restructure an existing endpoint and verify the trip count before and after | [`singletrip-refactor`](../.agents/skills/singletrip-refactor/SKILL.md) |
+| Design a query workflow or evaluate optional compiler support               | [`singletrip-fusion`](../.agents/skills/singletrip-fusion/SKILL.md)     |
+| Explain a refused request, unexpected trip or compiler diagnostic           | [`singletrip-debug`](../.agents/skills/singletrip-debug/SKILL.md)       |
+
+If your agent discovers skills in `.agents/skills/`, copy the desired folder from `node_modules/singletrip/.agents/skills/` into that directory in your application.
+
+An example request for an existing route is `Use $singletrip-refactor on GET /deals/:id. Keep the 403 and 404 responses distinct and test the database call count for both.`

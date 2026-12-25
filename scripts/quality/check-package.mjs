@@ -176,9 +176,12 @@ function checkFusedExamples() {
   return snippets.length;
 }
 
-function checkPackedInspector() {
+function checkPackedSkills() {
   const installed = join(consumer, "node_modules", "singletrip");
   const skill = join(installed, ".agents", "skills", "singletrip-debug");
+  const refactor = join(installed, ".agents", "skills", "singletrip-refactor");
+  assert.ok(existsSync(join(refactor, "SKILL.md")));
+  assert.ok(existsSync(join(refactor, "agents", "openai.yaml")));
   assert.ok(existsSync(join(installed, "compiler-contracts.json")));
   assert.match(readFileSync(join(skill, "SKILL.md"), "utf8"), /inspect-fused\.mjs/u);
   assert.match(
@@ -259,7 +262,7 @@ function checkConsumer() {
     const location = join("node_modules", peer);
     cpSync(join(root, location), join(consumer, location), { recursive: true });
   }
-  checkPackedInspector();
+  checkPackedSkills();
   const fusionExamples = checkFusedExamples();
   run([
     ...tsc,

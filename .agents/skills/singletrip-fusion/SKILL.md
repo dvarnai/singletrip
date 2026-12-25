@@ -1,7 +1,7 @@
 ---
 name: singletrip-fusion
 description: >-
-  Organize or refactor SingleTrip runtime queries, repository calls, guards,
+  Design SingleTrip runtime queries, repository calls, guards,
   mutations and round-trip budgets. Use when choosing a runtime pattern or
   evaluating optional experimental @fused compilation and replay annotations.
 ---

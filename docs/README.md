@@ -10,6 +10,8 @@ Start with the [PostgreSQL quickstart](../README.md#getting-started). Then follo
 4. **Account for decisions outside SQL.** [Verify access before an external action](./auth-and-middleware.md#external-actions). Budget [a second trip](./eliminating-waterfalls.md#when-another-trip-is-necessary) when the application needs a decision or a fresh snapshot first.
 5. **Verify the outcome.** [Inspect the request](./debugging-and-sourcemaps.md#inspect-a-request), count driver calls and check the returned and stored data on both success and denial.
 
+For an existing endpoint, the [`singletrip-refactor` skill](./api.md#agent-skills) guides a coding agent through the same review and checks the results before and after the change.
+
 ## Connect your application
 
 | I use                        | Start here                                                                                               |
