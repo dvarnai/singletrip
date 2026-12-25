@@ -18,7 +18,9 @@ import {
   withPgPoolSession,
 } from "singletrip/pg";
 import type { PgDriverClient, PgQueryResult, PgSingleTripSession } from "singletrip/pg";
+import { recordEvents } from "./independentWrites.mjs";
 import { summary } from "./quickstart.mjs";
+import { adjustStock } from "./snapshot.mjs";
 
 // Keep the README example callable with the documented argument and return shape.
 const loadSummary: (orgId: string) => Promise<{
@@ -28,7 +30,45 @@ const loadSummary: (orgId: string) => Promise<{
 }> = summary;
 assert.equal(typeof loadSummary, "function");
 
+let writeCalls = 0;
+const recorded = await recordEvents(
+  {
+    query({ text, values }) {
+      writeCalls++;
+      assert.match(text, /^WITH /u);
+      assert.equal(values?.length, 4);
+      assert.notEqual(values?.[0], values?.[2]);
+      assert.deepEqual([values?.[1], values?.[3]], ["first", "second"]);
+      return Promise.resolve({ rows: [[true, [], "1", "1"]] });
+    },
+  },
+  "first",
+  "second",
+);
+assert.deepEqual(recorded, { counts: [1, 1], trips: 1 });
+assert.equal(writeCalls, 1);
+
 const id: string = generateUuidV7();
+let snapshotCalls = 0;
+const adjusted = await adjustStock(
+  {
+    query({ text, values }) {
+      snapshotCalls++;
+      assert.match(text, /^WITH /u);
+      assert.deepEqual(values, [4, id, id]);
+      const fields = { names: ["units"], types: "0000000100000017ffffffff" };
+      return Promise.resolve({
+        rows: [
+          [true, [], { ...fields, rows: ["(4)"] }, JSON.stringify(fields) + "\n(7)"],
+        ],
+      });
+    },
+  },
+  id,
+  4,
+);
+assert.deepEqual(adjusted, { before: 7, after: 4 });
+assert.equal(snapshotCalls, 1);
 assert.equal(id[14], "7");
 let dispatches = 0;
 const client: PgDriverClient = {

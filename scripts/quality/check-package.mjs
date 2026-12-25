@@ -71,6 +71,11 @@ function prepareExamples() {
     readChoice: example("docs/cross-await-fusion.md", "function taskList("),
     relations: example("docs/cross-await-fusion.md", "export const newestTasks ="),
     insertTasks: example("docs/mutations-and-guarded-ctes.md", "function insertTasks("),
+    snapshot: example("docs/eliminating-waterfalls.md", "function adjustStock("),
+    independentWrites: example(
+      "docs/eliminating-waterfalls.md",
+      "function recordEvents(",
+    ),
     quickstart: example("README.md", "export async function summary("),
     raw: example("README.md", "export async function loadProjectTeam("),
     reserve: example(

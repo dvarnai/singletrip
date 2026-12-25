@@ -2,11 +2,13 @@ import type { CompiledQueryPayload } from "../../core/types/compiled-query-paylo
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
+import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
 import {
   buildGuardReusedQuery,
   buildSharedReadCteDef,
   planReadEnvelopeGuardReuse,
 } from "./pg-guard-read-optimizer.ts";
+import { assertIndependentPgWrites } from "./pg-independent-writes.ts";
 import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
 import { pgTextProjection, pgTextTypes } from "./pg-text-rows.ts";
 
@@ -88,6 +90,22 @@ function buildCteRefReadProjection(
   return `COALESCE(to_json(ARRAY(${aggExpr} FROM "${cteName}" AS "${alias}")), '[]'::json)`;
 }
 
+function appendReadProjection(item: ReadBatchItem, index: number, params: unknown[]) {
+  const cleanSql = stripTrailingSemicolon(item.payload.sql);
+  const shiftedSql = offsetPgParameters(cleanSql, params.length);
+  params.push(...item.payload.params);
+  const projection =
+    item.driverOptions?.types === pgTextTypes
+      ? pgTextProjection(shiftedSql, "records")
+      : buildReadSubqueryProjection(
+          shiftedSql,
+          index,
+          item.resultMode,
+          item.columnCastModes,
+        );
+  return `${projection} AS "r${String(index)}"`;
+}
+
 export function compilePgReadEnvelope(
   items: readonly ReadBatchItem[],
 ): CompiledQueryPayload {
@@ -106,8 +124,8 @@ export function compilePgReadEnvelope(
 
   const projections = items.map((item, index) => {
     const sharedCteName = guardReuse?.sharedReadIndices.get(index);
-    const typed = item.driverOptions?.types === pgTextTypes;
     if (sharedCteName) {
+      const typed = item.driverOptions?.types === pgTextTypes;
       const proj = typed
         ? pgTextProjection({ quotedCte: `"${sharedCteName}"` }, "records")
         : buildCteRefReadProjection(sharedCteName, index, item.resultMode);
@@ -130,18 +148,7 @@ export function compilePgReadEnvelope(
       return `${proj} AS "r${String(index)}"`;
     }
 
-    const cleanSql = stripTrailingSemicolon(item.payload.sql);
-    const shiftedSql = offsetPgParameters(cleanSql, params.length);
-    params.push(...item.payload.params);
-    const projection = typed
-      ? pgTextProjection(shiftedSql, "records")
-      : buildReadSubqueryProjection(
-          shiftedSql,
-          index,
-          item.resultMode,
-          item.columnCastModes,
-        );
-    return `${projection} AS "r${String(index)}"`;
+    return appendReadProjection(item, index, params);
   });
 
   const withPrefix = sharedCtes.length > 0 ? `WITH ${sharedCtes.join(", ")} ` : "";
@@ -187,6 +194,12 @@ function buildStepOutputProjection(
 }
 
 export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayload {
+  if (plan.snapshotReads?.length) {
+    // This public compiler also accepts plans from outside the coordinator.
+    // Never trust a mixed plan to have passed the queue's preflight checks.
+    assertPgBatchShape(plan);
+    assertIndependentPgWrites(plan.steps);
+  }
   const params: unknown[] = [];
   const ctes: string[] = [];
   const hasGuards = plan.guards.length > 0;
@@ -223,8 +236,29 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
     const cleanStep = stripTrailingSemicolon(sourcePayload.sql);
     const shiftedStep = offsetPgParameters(cleanStep, params.length);
     params.push(...sourcePayload.params);
-    ctes.push(`"${cteName}" AS (${shiftedStep})`);
-    stepProjections.push(buildStepOutputProjection(cteName, index, step));
+    // The outer SELECT's command tag cannot convey each DML statement's
+    // affected-row count. Count a constant in SQL without shipping one row
+    // per change or altering explicit mutation projections.
+    if (
+      !step.hasReturning &&
+      step.driverOptions?.singletripBatch instanceof PgBatchWrite
+    ) {
+      ctes.push(`"${cteName}" AS (${shiftedStep}\nRETURNING 1)`);
+      stepProjections.push(
+        `(SELECT count(*)::text FROM "${cteName}") AS "s${String(index)}"`,
+      );
+    } else {
+      ctes.push(`"${cteName}" AS (${shiftedStep})`);
+      stepProjections.push(buildStepOutputProjection(cteName, index, step));
+    }
+  }
+
+  // Sibling subqueries observe the same statement snapshot. They read base
+  // tables directly, without depending on the DML CTEs' RETURNING values.
+  if (plan.snapshotReads) {
+    for (const [index, item] of plan.snapshotReads.entries()) {
+      stepProjections.push(appendReadProjection(item, index, params));
+    }
   }
 
   const okExpr = hasGuards ? guardPredicate : "true";

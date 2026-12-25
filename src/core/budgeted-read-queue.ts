@@ -1,6 +1,7 @@
 import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts";
 import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
 import type { PendingReadEntry } from "./types/pending-read-entry.ts";
+import type { ScopedReadEntry } from "./types/scoped-read-entry.ts";
 
 // Dispatch uses the shared allowance, but decoders belong to individual callers.
 function bindDecoder(
@@ -22,10 +23,24 @@ function bindDecoder(
 
 /** The microtask that starts a flush does not own the other callers' allowances. */
 export class BudgetedReadQueue {
-  private pending: (PendingReadEntry & { readonly scopes: readonly symbol[] })[] = [];
+  private pending: ScopedReadEntry[] = [];
 
-  public enqueue(entry: PendingReadEntry): void {
-    this.pending.push({ ...entry, scopes: getBudgetScopes() });
+  public takePending(): readonly ScopedReadEntry[] {
+    const pending = this.pending;
+    this.pending = [];
+    return pending;
+  }
+
+  public enqueue(entry: PendingReadEntry, canJoinWrites = false): void {
+    const { item } = entry;
+    this.pending.push({
+      ...entry,
+      item: canJoinWrites
+        ? { ...item, payload: { ...item.payload, params: item.payload.params.slice() } }
+        : item,
+      scopes: getBudgetScopes(),
+      canJoinWrites,
+    });
   }
 
   public flush(
@@ -36,8 +51,7 @@ export class BudgetedReadQueue {
     if (!first) {
       return;
     }
-    const pending = this.pending;
-    this.pending = [];
+    const pending = this.takePending();
     if (pending.every((entry) => entry.scopes === first.scopes)) {
       void runWithBudgetScopes(first.scopes, () => dispatch(pending));
       return;

@@ -1,5 +1,7 @@
 # 1-RTT Mutations & Guarded CTEs
 
+**For one round trip without experimental `@fused`, use `session.mutate` when a check must gate a write or the plan must include an exact set of steps.** Supply the checks as `guards` with the write descriptors in `steps`. If a single conditional statement covers the operation, issue it directly. Concurrent independent writes and pre-write snapshot reads have separate runtime opt-ins below.
+
 ## Why Interactive Transactions Are Forbidden
 
 In serverless edge environments (Cloudflare Workers -> Hyperdrive -> PlanetScale), an interactive `db.transaction(async (tx) => { ... })` requires **`2 + N` sequential round trips** (`BEGIN` -> `SELECT` -> `INSERT` -> `UPDATE` -> `COMMIT`) and holds row locks open across network hops.
@@ -10,6 +12,43 @@ Calling `session.db.transaction(...)` (or `kysely.transaction()` / `BEGIN` over 
 - **ORM-Agnostic Raw SQL & Kysely (`singletrip/pg`):** `PgRawStepFactory` (`pgSession.step.raw({ kind, unguarded, guarded })`) compiles parameterized `pgSql` fragments or Kysely write queries into guarded CTE steps with zero Drizzle dependency.
 - **Universal `guards` Input:** Every guard in `session.mutate({ guards, steps })` accepts a Drizzle query builder, a Kysely query builder, or a `pgSql` / `{ sql, params }` object directly via `normalizeQuerySource`—no `.toSQL()` or `.compile()` calls needed.
 - **Direct Driver Writes (`SingleTripPgClient`):** Single unguarded writes executed directly through `pgSession.db.query("INSERT ...")`, Drizzle `session.db.insert(...)`, or Kysely `kysely.insertInto(...).execute()` consume `1 RTT` from the session budget, and automatically reject if unverified context guards exist on the session (preventing accidental auth bypasses).
+
+## Automatic batching of independent writes
+
+By default, each direct write dispatches separately. Set `sessionOptions: { batchIndependentWrites: true }` on a request session to batch concurrent writes automatically. See the [complete runtime example](./eliminating-waterfalls.md#start-independent-writes-together). No compiler, annotations or mutation descriptors are needed.
+
+Enable this only when **every concurrent direct write on this session can run in either order, use the same snapshot and succeed or fail together**. Check any effects of triggers, defaults, partitions, inheritance, views, custom types or operators, row policies and cascading constraints. SQL text alone cannot establish those facts. The option leaves the default `maxRoundTrips: 1` unchanged.
+
+### Which writes can share a trip?
+
+Start calls together, for example with `Promise.all`. Raw pg calls, Drizzle builders and Kysely queries using the same session's pool can share the window. SingleTrip checks the SQL each builder emits. It copies the bound parameter list at submission. Keep individual values such as objects, arrays, dates and buffers unchanged until the calls settle.
+
+| Shape                                                               | Accepted in an automatic group                                                                                                                              |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `INSERT INTO t (a, b) VALUES ($1, $2)`                              | One or more value lists with explicit column names. Multiple plain inserts can share a table. Every insert executes, even with identical inputs.            |
+| `UPDATE stock SET units = units - $1 WHERE id = $2 AND units >= $1` | Simple assignments, including increments and decrements of the assigned column. Requires a `WHERE` clause.                                                  |
+| `DELETE FROM jobs WHERE id = $1`                                    | Requires a `WHERE` clause. Each update or delete needs a distinct target from every other write. Even different bound keys on the same table are rejected.  |
+| `RETURNING`                                                         | Optional. Use `*`, `table.*`, or a list of target columns or `1` with optional `AS` aliases. Each caller gets its own rows, command and affected row count. |
+
+Use bound parameters, plain literals or `DEFAULT` in values and assignments. Supported parameter casts are `uuid`, `text`, `int`, `integer`, `int4`, `bigint`, `int8`, `bool`, `boolean` and `numeric`. Predicates can use simple column comparisons to values or `IS [NOT] NULL` joined by `AND`, with up to 16 levels of parentheses. Use simple or double-quoted identifiers up to 63 UTF-8 bytes, optional schema qualification and no table aliases. The `_st_` prefix is reserved.
+
+A group can contain up to 100 statements including any snapshot reads and 65,535 parameters. Number each query's placeholders from `$1` without gaps. A trailing semicolon is fine. Comments, function calls, subqueries, `WITH`, `INSERT … SELECT`, `ON CONFLICT`, `UPDATE … FROM`, `DELETE … USING`, `MERGE` and `CALL` are outside the group grammar. A lone write still runs as a standalone driver command under the usual direct-write restrictions.
+
+### Pre-write snapshot reads
+
+Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions` to include simple, independent reads in the write statement. The second flag alone is a configuration error. Both flags default to off. A read-only window still uses the normal read optimizer.
+
+- A mixed window can select target columns, optionally with `AS` aliases, a standalone `*` or `table.*`, or `1` from one table. `SELECT 1` also works without a table. The same simple `WHERE` predicates as writes are supported, plus an optional integer or parameterized `LIMIT`. No joins, table aliases, ordering, aggregates, functions, subqueries, comments, `WITH` or locking clauses.
+- A read can reference a table that a sibling write changes. It sees the original table snapshot, even if the write was submitted first. `RETURNING` exposes changed rows. A fresh table read needs a later trip. See the [stock adjustment example](./eliminating-waterfalls.md#read-the-pre-write-snapshot).
+- A read returning zero rows cannot cancel a write. Use `session.mutate` for an authorization, existence or other prerequisite check. Pending context guards, explicit read guards and guarded read loaders cannot participate. A SQL error in any read or write rolls back the entire statement.
+- The combined statement and parameter limits cover every call. Mixed batches preserve individual results without deduplication, and every write must pass the group checks even when only one write is present.
+
+### Failure and timing
+
+- The batch covers calls that reach the same coordinator before eight quiet microtasks elapse. Awaiting a result, doing I/O, or preparing more work later can create another group. `Promise.all` cannot guarantee atomicity across windows. Use an explicit `session.mutate` when membership must be fixed in advance.
+- A mixed window without the snapshot opt-in, an unsupported group, a pending context guard or a missing common trip allowance rejects the group before dispatch. The runtime never splits or retries it. Writes inside guarded read callbacks remain forbidden. Explicit mutation plans and compiled stages dispatch separately.
+- A database error rejects every caller and rolls back the statement. A predicate matching zero rows is a successful write with `rowCount: 0`. Other writes still run. If that would be wrong, enforce the condition with a guard or a single SQL operation.
+- Result parsing happens after execution. A throwing custom field parser rejects that caller alone and the changes may already be committed. Check the outcome before retrying.
 
 ## Choosing how to run a `WITH` statement
 
@@ -149,10 +188,14 @@ For raw `SingleTripPgClient` writes with `RETURNING`, proxied results preserve t
 
 ## PostgreSQL CTE Snapshot Rules
 
-All CTEs inside a single `WITH` statement share the **same pre-statement MVCC table snapshot**:
+`session.mutate` emits one `WITH` statement. PostgreSQL gives the sibling steps the **same pre-statement table snapshot** automatically. There is no snapshot option or guaranteed step order. The same rule applies to automatic write batches and each compiled stage. [PostgreSQL documents how data-modifying CTEs share results](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-MODIFYING).
 
-- Step B **cannot** query a base table (`FROM "deals"`) expecting to see rows just inserted by Step A in the same `session.mutate()` call.
-- Instead, generate parent IDs upfront on the client with `generateUuidV7()` so parent and child steps share the UUID in memory before sending the 1-RTT CTE.
+For example, after `UPDATE accounts SET balance = balance - $1 … RETURNING balance`, read the new balance from that write's result. A sibling `SELECT balance FROM accounts …` sees the old balance. An explicit SQL statement can read from a write's `RETURNING` CTE directly, as in the debit example above. `session.mutate` does not feed one named step's returned rows into another step automatically. A fresh base-table read requires another statement and a budgeted trip.
+
+For explicit plans, keep these constraints in mind.
+
+- Avoid modifying the same row twice in a statement. PostgreSQL cannot guarantee which change wins.
+- Generate parent IDs upfront on the client with `generateUuidV7()` so parent and child steps share the UUID in memory before sending the 1-RTT CTE.
 - Upserts (`onConflictDoNothing` and `onConflictDoUpdate`) and partial/full `.returning()` projections are supported in both guarded and unguarded plans.
 
 ---

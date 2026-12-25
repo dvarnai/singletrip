@@ -6,6 +6,12 @@ If you can start independent reads together or express that lookup as a join, fo
 
 ## Do I need `session.mutate` inside `@fused`?
 
+**Without experimental fusion, use `session.mutate({ guards, steps })` for a check and a write in one trip.** If the read is independent of the write and should return the old table state, the [pre-write snapshot option](./eliminating-waterfalls.md#read-the-pre-write-snapshot) can batch them. That read never decides whether the write runs.
+
+[Automatic write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) is a separate runtime option for independent, concurrent writes. It has no effect on capture, replay or compiler safety checks. The compiler can translate a supported **read → check → write** sequence into a SQL guard because it sees the control flow. A runtime queue sees individual queries. Neither approach gives a later table scan a fresh snapshot in the same statement.
+
+Wait for the compiled call to finish before starting unrelated queries on its session. During capture or replay, calls from outside the active workflow fail with `UnfusableBarrierError`. Helpers invoked inside the workflow still join its stage.
+
 **No.** In a compiled workflow, use ordinary supported queries on the same session. For example, the `purchaseDeal` method below reads the member and organization, checks their fields and calls `session.db.insert` and `session.db.update` directly. The compiler turns supported early exits into SQL guards. When the guards pass, the writes execute once in the same statement. Pending session context guards join the plan automatically.
 
 Use `session.mutate({ guards, steps })` inside a compiled workflow only when you want an explicit plan, such as an existing set of named guards and steps. SingleTrip captures it as a write in the current stage. Put its guards before the first write because they apply to the entire stage.

@@ -11,8 +11,12 @@ export class GuardedReadScope {
     return guarded ? runWithBudgetScope(this.marker, load) : load();
   }
 
+  public get isActive(): boolean {
+    return getBudgetScopes().includes(this.marker);
+  }
+
   public assertWriteAllowed(): void {
-    if (getBudgetScopes().includes(this.marker)) {
+    if (this.isActive) {
       throw new Error(
         "Writes cannot run in a guarded read callback. Use session.mutate with explicit guards instead.",
       );

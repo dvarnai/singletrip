@@ -1,5 +1,14 @@
 # `singletrip` Error Resolution Playbook
 
+## Automatic write batches
+
+1. Confirm the request opts into `batchIndependentWrites` and that all concurrent direct writes are independent, including trigger and constraint effects. Default sessions dispatch writes separately. The opt-in never changes compiled stages.
+2. For zero wire calls, look for a pending context guard, a guarded read callback, mixed reads and writes without the separate snapshot flag, an exhausted common allowance, more than 100 combined statements or more than 65,535 parameters. Verify each statement's placeholder numbering independently.
+3. For `UnsupportedCapabilityError`, inspect the SQL after ORM generation. Use plain inserts with named columns, or updates and deletes with simple predicates. Only plain inserts may share a target. Look for comments, functions, subqueries, conflict clauses, `MERGE` and `CALL`. Use an explicit supported plan or standalone operation where appropriate.
+4. When reads and writes must share a runtime statement, require both `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true`. Limit reads to plain single-table projections, simple predicates and optional limits or `SELECT 1`. Forbid guards, locks and functions. Reads see the original snapshot even when submitted last. An empty result cannot stop a write. Use `session.mutate` for permission checks.
+5. For extra trips, check for intervening awaits or I/O. `Promise.all` cannot join queries that reach the driver in separate windows. Choose `session.mutate` for fixed membership or named guards. For new column values, prefer `RETURNING`. Sibling steps share the original table snapshot, even in a compiled workflow.
+6. Check every caller and the database after an error. SQL errors roll back the statement. A predicate matching zero rows still succeeds and a result decoder can fail after commit. Never automatically resubmit a failed group.
+
 ## 1. `UnfusableBarrierError`
 
 Thrown at compile time (`transformSingleTripFused`) or symbolic capture time (`executeCompiledFusePlan`) when an operation cannot execute safely inside a single 1-RTT PostgreSQL CTE statement.

@@ -43,6 +43,12 @@ export function resolveFuseInterceptor(
   current: FuseInterceptor | undefined,
 ): FuseInterceptor | undefined {
   const ambient = getAmbientFuseSlot();
+  if (!ambient && current) {
+    throw new UnfusableBarrierError(
+      "SingleTripCoordinator",
+      "Another workflow is using this session for fusion. Await its completion before starting unrelated queries.",
+    );
+  }
   if (!ambient || Object.is(ambient, current)) {
     return current;
   }

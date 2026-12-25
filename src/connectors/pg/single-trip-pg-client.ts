@@ -2,10 +2,12 @@ import { attachCoordinatorSymbol } from "../../core/coordinator-symbol.ts";
 import { InteractiveTransactionForbiddenError } from "../../core/errors/interactive-transaction-forbidden-error.ts";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { SingleTripCoordinator } from "../../core/single-trip-coordinator.ts";
+import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import { extractCteStepId } from "../../core/symbolic-cte-proxy.ts";
 import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
 import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
+import { PgBatchWrite } from "./pg-batch-write.ts";
 import { describePgStatement } from "./pg-sql-classifier.ts";
 import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
 import { PgTopLevelWrite } from "./pg-top-level-write.ts";
@@ -26,6 +28,28 @@ function normalizePgCommand(verb: string): PgQueryResult["command"] {
     default:
       return "SELECT";
   }
+}
+
+function queryRestriction(
+  statement: ReturnType<typeof describePgStatement>,
+  pool: boolean,
+) {
+  if (pool && statement.command === "CALL") {
+    return new UnsupportedCapabilityError(
+      "postgresql",
+      "CALL requires a direct session client",
+    );
+  }
+  if (statement.kind === "transaction-control") {
+    return new InteractiveTransactionForbiddenError();
+  }
+  if (statement.unsupported) {
+    return new UnsupportedCapabilityError(
+      "postgresql",
+      "multiple statements or unsupported WITH syntax",
+    );
+  }
+  return undefined;
 }
 
 function isPgCursorLike(value: unknown): value is PgCursorLike {
@@ -157,6 +181,13 @@ export class SingleTripPgClient {
     };
   }
 
+  private refuseQuery(error: Error): Promise<never> {
+    if (this.coordinator.batchesIndependentWrites && !this.coordinator.isInsideFusePlan) {
+      return this.coordinator.enqueueIndependentWrite<never>(error);
+    }
+    throw error;
+  }
+
   private executeConfig<TRow>(
     config: PgQueryConfig,
     pool: true,
@@ -167,20 +198,9 @@ export class SingleTripPgClient {
     pool = false,
   ): Promise<PgQueryResult<TRow>> {
     const statement = describePgStatement(config.text);
-    if (pool && statement.command === "CALL") {
-      throw new UnsupportedCapabilityError(
-        "postgresql",
-        "CALL requires a direct session client",
-      );
-    }
-    if (statement.kind === "transaction-control") {
-      throw new InteractiveTransactionForbiddenError();
-    }
-    if (statement.unsupported) {
-      throw new UnsupportedCapabilityError(
-        "postgresql",
-        "multiple statements or unsupported WITH syntax",
-      );
+    const refused = queryRestriction(statement, pool);
+    if (refused) {
+      return this.refuseQuery(refused);
     }
 
     const params = config.values ?? [];
@@ -206,31 +226,44 @@ export class SingleTripPgClient {
       );
     }
     if (this.coordinator.hasUnverifiedContextGuards && !fused) {
-      throw new Error(
-        "Direct driver writes cannot execute while unverified context guards exist on the session. " +
-          "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",
+      return this.refuseQuery(
+        new Error(
+          "Direct driver writes cannot execute while unverified context guards exist on the session. " +
+            "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",
+        ),
       );
     }
 
-    const payload = { sql: config.text, params };
+    const queued = this.coordinator.batchesIndependentWrites && !fused;
+    const payload = { sql: config.text, params: queued ? params.slice() : params };
     const direct = topLevel ? new PgTopLevelWrite() : undefined;
-    const outcome = await this.coordinator.mutate({
-      steps: {
-        [label]: {
-          toMutationStepSpec: (name) => ({
-            name,
-            kind: verb === "DELETE" ? "delete" : verb === "UPDATE" ? "update" : "insert",
-            unguardedQuery: payload,
-            buildGuardedQuery: () => payload,
-            resultMode,
-            driverOptions: { types: pgTextTypes, singletripTopLevel: direct },
-            columnCastModes: [],
-            hasReturning,
-            decodeRows: (rows) =>
-              buildQueryResult<TRow>(rows, verb, config.types, direct?.rowCount),
-          }),
-        },
+    const batch = queued && !topLevel ? new PgBatchWrite() : undefined;
+    const step: MutationStepSpec<PgQueryResult<TRow>> = {
+      name: label,
+      kind: verb === "DELETE" ? "delete" : verb === "UPDATE" ? "update" : "insert",
+      unguardedQuery: payload,
+      buildGuardedQuery: () => payload,
+      resultMode,
+      driverOptions: {
+        types: pgTextTypes,
+        singletripTopLevel: direct,
+        singletripBatch: batch,
       },
+      columnCastModes: [],
+      hasReturning,
+      decodeRows: (rows) =>
+        buildQueryResult<TRow>(
+          rows,
+          verb,
+          config.types,
+          direct?.rowCount ?? batch?.rowCount,
+        ),
+    };
+    if (queued) {
+      return this.coordinator.enqueueIndependentWrite(step);
+    }
+    const outcome = await this.coordinator.mutate({
+      steps: { [label]: { toMutationStepSpec: () => step } },
     });
 
     if (!outcome.ok) {

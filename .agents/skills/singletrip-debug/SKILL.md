@@ -42,6 +42,10 @@ node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
    - `WHERE "table"."pk" = ANY($1)` confirms Pass 3 PK point-lookup coalescing.
 3. Run `EXPLAIN (ANALYZE, FORMAT JSON)` against a disposable PostgreSQL 16 container when verifying index seeks, `One-Time Filter` write gating (`Actual Loops: 0` on failed guards), or Pass 4 partition pruning.
 
+### Diagnose runtime write batches
+
+Check for `sessionOptions: { batchIndependentWrites: true }` on the request session. It applies outside fusion. Look for one `mutation-plan` trip with a label per caller. Check the actual emitted SQL and whether all writes reached the same session in one window. See [the write batch checklist](./references/error-playbook.md#automatic-write-batches). A mixed window requires both `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true`. A snapshot read sees the pre-write state in either submission order. Use `RETURNING` for changes and `session.mutate` to express a check that blocks the write in one trip without experimental fusion. A parser error can follow a committed statement. Verify database state before retrying.
+
 ## 3. Resolve Errors Conservatively
 
 Consult [error-playbook.md](./references/error-playbook.md) for specific error classes (`RoundTripBudgetExceededError`, `UnfusableBarrierError`, `UntransformedFuseError`, `InteractiveTransactionForbiddenError`, `GuardRejectedError`).

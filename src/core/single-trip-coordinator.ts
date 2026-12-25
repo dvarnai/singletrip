@@ -2,18 +2,20 @@ import { resolveFuseInterceptor } from "./ambient-fuse-storage.ts";
 import { computeReadItemDedupKey } from "./batch-read-deduplicator.ts";
 import { BudgetedReadQueue } from "./budgeted-read-queue.ts";
 import { executeOptimizedReadBatchFlush } from "./canonical-row-remapper.ts";
+import { ContextGuards } from "./context-guards.ts";
 import { FUSE_DISPATCH } from "./coordinator-symbol.ts";
 import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import { GuardedReadScope } from "./guarded-read-scope.ts";
 import { usesFlowExpressions } from "./fuse-scalar.ts";
+import { IndependentWriteQueue } from "./independent-write-queue.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
 import type { MutationStepDescriptor } from "./interfaces/mutation-step-descriptor.ts";
 import type { SchemaMetadataProvider } from "./interfaces/schema-metadata-provider.ts";
 import { KeyCoalescer } from "./key-coalescer.ts";
-import { normalizeQuerySource } from "./query-source.ts";
 import { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
+import { SessionBatchScheduler } from "./session-batch-scheduler.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
 import type { ConnectorUnifiedPlanResponse } from "./types/connector-unified-plan-response.ts";
 import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
@@ -21,6 +23,7 @@ import type { InferredStepResults } from "./types/inferred-step-results.ts";
 import type { MutationGuardSpec } from "./types/mutation-guard-spec.ts";
 import type { MutationOutcome } from "./types/mutation-outcome.ts";
 import type { MutationPlanInput } from "./types/mutation-plan-input.ts";
+import type { MutationStepSpec } from "./types/mutation-step-spec.ts";
 import type { QuerySource } from "./types/query-source.ts";
 import type { ReadBatchItem } from "./types/read-batch-item.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
@@ -30,16 +33,16 @@ import type { UnifiedFusePlanSpec } from "./types/unified-fuse-plan-spec.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
 export class SingleTripCoordinator {
-  private static readonly QUIESCENCE_TICKS = 8;
   private readonly connector: DatabaseConnector;
   private readonly budget: RoundTripBudgetTracker;
   private readonly coalescer = new KeyCoalescer();
   private readonly guardedReads = new GuardedReadScope();
-  private readonly contextGuards = new Map<string, QuerySource>();
-  private readonly verifiedContextGuards = new Set<string>();
+  private readonly contextGuards = new ContextGuards();
   private readonly pendingReads = new BudgetedReadQueue();
-  private flushScheduled = false;
-  private quietTicksRemaining = 0;
+  private readonly pendingWrites: IndependentWriteQueue | undefined;
+  private readonly scheduler = new SessionBatchScheduler(this.coalescer, () => {
+    this.flushPending();
+  });
   private readonly columnNameResolver: ((jsProperty: string) => string) | undefined;
   private readonly optimizerOptions: SessionOptions["optimizer"];
   private schemaMetadata: Record<string, TableOptimizerMetadata>;
@@ -50,6 +53,16 @@ export class SingleTripCoordinator {
   public constructor(connector: DatabaseConnector, options?: SessionOptions) {
     this.connector = connector;
     this.budget = new RoundTripBudgetTracker(options?.maxRoundTrips ?? 1);
+    const snapshotReads = options?.allowPreWriteSnapshotReads === true;
+    if (snapshotReads && options.batchIndependentWrites !== true) {
+      throw new Error(
+        "allowPreWriteSnapshotReads requires batchIndependentWrites: true.",
+      );
+    }
+    this.pendingWrites =
+      options?.batchIndependentWrites === true
+        ? new IndependentWriteQueue(snapshotReads)
+        : undefined;
     this.columnNameResolver = options?.columnNameResolver;
     this.optimizerOptions = options?.optimizer;
     this.schemaMetadata = {};
@@ -100,7 +113,9 @@ export class SingleTripCoordinator {
   }
 
   public get isInsideFusePlan(): boolean {
-    return this.activeFuseInterceptor !== undefined;
+    // Observers may inspect a busy session. Actual operations always resolve
+    // the interceptor in the caller's async context before joining a plan.
+    return this.fuseInterceptor !== undefined || this.activeFuseInterceptor !== undefined;
   }
 
   public get isInsideFuseCapture(): boolean {
@@ -122,44 +137,43 @@ export class SingleTripCoordinator {
   }
 
   public collectPendingContextGuards(): readonly MutationGuardSpec[] {
-    return this.collectGuards();
+    return this.contextGuards.collect();
   }
 
-  public markContextGuardsVerified(): void {
-    for (const name of this.contextGuards.keys()) {
-      this.verifiedContextGuards.add(name);
-    }
+  public markContextGuardsVerified(checked?: readonly MutationGuardSpec[]): void {
+    this.contextGuards.markVerified(checked);
   }
 
   public get hasUnverifiedContextGuards(): boolean {
-    for (const name of this.contextGuards.keys()) {
-      if (!this.verifiedContextGuards.has(name)) {
-        return true;
-      }
-    }
-    return false;
+    return this.contextGuards.hasPending;
   }
 
   public addContextGuard(name: string, guard: QuerySource): void {
-    if (!name.trim()) {
-      throw new Error("Context guard name cannot be empty.");
-    }
-    this.verifiedContextGuards.delete(name);
-    this.contextGuards.set(name, guard);
+    this.contextGuards.add(name, guard);
   }
 
   public beginClientLease(): () => void {
-    // A checkout signals driver activity, but the client may await I/O or a
-    // pending read before its first query. Only extend the bounded batch window.
-    this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-    let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
-      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-    };
+    return this.scheduler.beginClientLease();
+  }
+
+  public get batchesIndependentWrites(): boolean {
+    return this.pendingWrites !== undefined;
+  }
+
+  public enqueueIndependentWrite<TResult>(
+    step: MutationStepSpec<TResult> | Error,
+  ): Promise<TResult> {
+    if (!this.pendingWrites || this.isInsideFusePlan) {
+      throw new Error(
+        "Independent write batching requires an opted-in session outside fusion.",
+      );
+    }
+    if (!(step instanceof Error)) {
+      this.guardedReads.assertWriteAllowed();
+    }
+    const result = this.pendingWrites.enqueue<TResult>(step);
+    this.scheduler.schedule();
+    return result;
   }
 
   public enqueueRead<TResult>(item: ReadBatchItem<TResult>): Promise<TResult> {
@@ -172,13 +186,20 @@ export class SingleTripCoordinator {
       return activeFuse.onEnqueueRead(item, colMap, rawSymbolic);
     }
     return new Promise<TResult>((resolve, reject) => {
-      this.pendingReads.enqueue({
-        item,
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      });
-      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-      this.scheduleMicrotaskFlush();
+      const canJoinWrites =
+        this.pendingWrites?.allowPreWriteSnapshotReads === true &&
+        !this.guardedReads.isActive &&
+        !this.hasUnverifiedContextGuards &&
+        !item.label.startsWith("guard:");
+      this.pendingReads.enqueue(
+        {
+          item,
+          resolve: resolve as (value: unknown) => void,
+          reject,
+        },
+        canJoinWrites,
+      );
+      this.scheduler.schedule();
     });
   }
 
@@ -191,10 +212,7 @@ export class SingleTripCoordinator {
     if (activeFuse) {
       return activeFuse.onCoalesce(bucketKey, key, loader);
     }
-    return this.coalescer.enqueue(bucketKey, key, loader, () => {
-      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-      this.scheduleMicrotaskFlush();
-    });
+    return this.coalescer.enqueue(bucketKey, key, loader, this.scheduler.schedule);
   }
 
   public async verifyContextGuards<TData = undefined>(
@@ -210,7 +228,7 @@ export class SingleTripCoordinator {
       }
     }
 
-    const mergedGuards = this.collectGuards(options?.guards);
+    const mergedGuards = this.contextGuards.collect(options?.guards);
     if (mergedGuards.length === 0) {
       throw new Error(
         "verifyContextGuards() requires at least one registered context guard or explicit guard.",
@@ -226,7 +244,7 @@ export class SingleTripCoordinator {
     }
 
     if (!options?.retainGuardsForFollowUp) {
-      this.markContextGuardsVerified();
+      this.markContextGuardsVerified(mergedGuards);
     }
     if (options?.followUpBudget) {
       this.budget.grantFollowUpBudget(
@@ -241,7 +259,7 @@ export class SingleTripCoordinator {
     guards: Readonly<Record<string, QuerySource>>,
     executeReads: () => Promise<TData>,
   ): Promise<GuardedReadOutcome<string, TData>> {
-    return this.evaluateGuardsAndReads(this.collectGuards(guards), executeReads);
+    return this.evaluateGuardsAndReads(this.contextGuards.collect(guards), executeReads);
   }
 
   public async mutate<
@@ -275,7 +293,7 @@ export class SingleTripCoordinator {
       throw new Error("session.mutate() requires at least one mutation step.");
     }
 
-    const guards = this.collectGuards(planInput.guards);
+    const guards = this.contextGuards.collect(planInput.guards);
     const steps = stepEntries.map(([name, descriptor]) =>
       descriptor.toMutationStepSpec(name),
     );
@@ -394,50 +412,24 @@ export class SingleTripCoordinator {
     return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
   }
 
-  private collectGuards(
-    explicitGuards?: Readonly<Record<string, QuerySource>>,
-  ): MutationGuardSpec[] {
-    const specs: MutationGuardSpec[] = [];
-    for (const [name, source] of this.contextGuards.entries()) {
-      if (!this.verifiedContextGuards.has(name)) {
-        specs.push({ name, query: normalizeQuerySource(source) });
-      }
-    }
-    if (explicitGuards) {
-      for (const [name, source] of Object.entries(explicitGuards)) {
-        specs.push({ name, query: normalizeQuerySource(source) });
-      }
-    }
-    return specs;
-  }
-
-  private scheduleMicrotaskFlush(): void {
-    if (this.flushScheduled) {
-      return;
-    }
-    this.flushScheduled = true;
-    queueMicrotask(this.runMicrotaskPhase);
-  }
-
-  private readonly runMicrotaskPhase = (): void => {
-    if (this.coalescer.hasPending) {
-      this.quietTicksRemaining = SingleTripCoordinator.QUIESCENCE_TICKS;
-      this.coalescer.dispatchAll();
-    } else if (this.quietTicksRemaining > 0) {
-      this.quietTicksRemaining -= 1;
-    } else {
-      this.flushScheduled = false;
-      this.pendingReads.flush(this.budget, (batch) =>
-        executeOptimizedReadBatchFlush(
-          batch,
-          this.connector,
-          this.budget,
-          this.schemaMetadata,
-          this.optimizerOptions,
-        ),
+  private flushPending(): void {
+    if (this.pendingWrites?.hasPending) {
+      void this.pendingWrites.flush(
+        this.connector,
+        this.budget,
+        this.pendingReads.takePending(),
+        this.hasUnverifiedContextGuards,
       );
       return;
     }
-    queueMicrotask(this.runMicrotaskPhase);
-  };
+    this.pendingReads.flush(this.budget, (batch) =>
+      executeOptimizedReadBatchFlush(
+        batch,
+        this.connector,
+        this.budget,
+        this.schemaMetadata,
+        this.optimizerOptions,
+      ),
+    );
+  }
 }

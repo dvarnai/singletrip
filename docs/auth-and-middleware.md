@@ -92,6 +92,8 @@ The read callback runs while the guards are still being checked. With any contex
 
 ### Write Endpoints (`session.mutate`)
 
+[Opt-in write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) still rejects direct writes with pending context guards. Enabling `allowPreWriteSnapshotReads` cannot turn a read into an authorization check. A zero-row snapshot read still lets a sibling write run. Register checks before starting work. A guard added while writes are queued blocks dispatch. A verification already in flight cannot mark a newly registered or replaced guard as satisfied.
+
 Context guards registered via `session.addContextGuard` are automatically prepended ahead of `plan.guards` in `session.mutate({ guards, steps })`:
 
 - Context guards run **first** in the `CASE WHEN` chain (`_st_g0`, `_st_g1`, ...).

@@ -135,7 +135,7 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
   }
 
   if (pendingContextGuards.length > 0 && response.ok) {
-    coordinator.markContextGuardsVerified();
+    coordinator.markContextGuardsVerified(pendingContextGuards);
   }
 
   fuseSession.setReplayRows(
@@ -167,11 +167,8 @@ export async function executeCompiledFusePlan<TArgs extends readonly unknown[], 
     if (plan.hasReplayOnlyGuard && existingSession.mode === "capture") {
       existingSession.replayOnlyGuard = plan.sourceLocation ?? plan.targetName;
     }
-    // A concurrent call can join through its coordinator outside the original
-    // async context. Its descendants must still see the active plan.
-    return runWithAmbientFuseSlot(existingSession, () =>
-      plan.execute(thisArg, args, existingSession.createHelper(plan.targetName)),
-    );
+    // Nested calls already run in the ambient capture or replay context.
+    return plan.execute(thisArg, args, existingSession.createHelper(plan.targetName));
   }
 
   // Allocate the plan before capture, even if a private field or a route-local

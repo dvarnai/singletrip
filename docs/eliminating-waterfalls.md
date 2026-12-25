@@ -2,7 +2,9 @@
 
 Use these five techniques with an ordinary request-scoped SingleTrip session. They need no decorators, directives, bundler plugins or Node.js import hooks. You decide which reads start together and which dependencies PostgreSQL resolves in one statement.
 
-Want to keep sequential `await` calls and JavaScript checks? See [compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
+**Need to check permission and write in 1 RTT?** Put the check and the write in [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). An ordinary `await` followed by a JavaScript check and a write needs another trip. A snapshot read in a batch cannot block the write.
+
+Want to keep sequential `await` calls and JavaScript checks? See [experimental compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
 
 ## Why sequential calls take separate trips
 
@@ -28,7 +30,7 @@ The session can batch only queries that have already started. Here `getDeal` sta
 
 ## What the session batches automatically
 
-The runtime queues eligible **reads** for a short window. It dispatches a **write** as its own operation. `Promise.all` can start independent reads together, but it does not turn a read and a write, or two writes, into an atomic statement.
+The runtime batches eligible **reads** by default. Each direct **write** normally takes its own trip, even inside `Promise.all`. For independent writes that can run in either order and commit together, opt in on the request session.
 
 A single conditional write can already do the job. For example, if you only need to spend one credit and learn the new balance, use the PostgreSQL session directly when there are no pending context guards.
 
@@ -40,7 +42,72 @@ const { rows } = await session.db.query<{ credits: number }>(
 const remainingCredits = rows[0]?.credits ?? null;
 ```
 
-Here `null` means no row matched, either because the organization was missing or because it had no credits. To distinguish failure reasons, apply pending context guards or combine several writes, use `session.mutate({ guards, steps })`. Pass the checks and write descriptors together. If you first `await` a separate database read, that read and the mutation take two trips.
+Here `null` means no row matched, either because the organization was missing or because it had no credits. To distinguish failure reasons, apply pending context guards or name each write in a plan, use `session.mutate({ guards, steps })`. Pass the checks and write descriptors together. If you first `await` a separate database read, that read and the mutation take two trips.
+
+### Start independent writes together
+
+Here two repositories could each insert an event. Both events are ready up front. Neither insert needs to see the other or decide whether the other runs.
+
+```ts
+import { generateUuidV7 } from "singletrip";
+import { createPgSession, type PgDriverClient } from "singletrip/pg";
+
+export async function recordEvents(
+  client: PgDriverClient,
+  first: string,
+  second: string,
+) {
+  const session = createPgSession({
+    client,
+    sessionOptions: { batchIndependentWrites: true },
+  });
+  const sql = "INSERT INTO events (id, label) VALUES ($1, $2)";
+  const firstId = generateUuidV7();
+  const secondId = generateUuidV7();
+  const writes = await Promise.all([
+    session.db.query(sql, [firstId, first]),
+    session.db.query(sql, [secondId, second]),
+  ]);
+  return {
+    counts: writes.map((write) => write.rowCount),
+    trips: session.metrics().roundTripsUsed,
+  };
+}
+```
+
+The two inserts share one trip. Each caller gets its own result. A database error rolls back both inserts. Awaiting the first write before starting the second costs two trips and exceeds the default budget. For many rows with the same shape, consider a single `pgBulkInsert`.
+
+The option applies to concurrent direct writes across the whole session, including calls through Drizzle or Kysely. Check the [accepted SQL and independence requirements](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) before enabling it. Unsupported groups fail before dispatch. The write option by itself also rejects a window containing reads.
+
+### Read the pre-write snapshot
+
+Use both flags only when the caller can see the original data and the write should run regardless of the read result. For example, a stock adjustment screen can display the previous quantity and the quantity the update returned.
+
+```ts
+import { createPgSession, type PgDriverClient } from "singletrip/pg";
+
+export async function adjustStock(client: PgDriverClient, id: string, units: number) {
+  const session = createPgSession({
+    client,
+    sessionOptions: {
+      batchIndependentWrites: true,
+      allowPreWriteSnapshotReads: true,
+    },
+  });
+  const [before, changed] = await Promise.all([
+    session.db.query<{ units: number }>("SELECT units FROM stock WHERE id = $1", [id]),
+    session.db.query<{ units: number }>(
+      "UPDATE stock SET units = $1 WHERE id = $2 RETURNING units",
+      [units, id],
+    ),
+  ]);
+  return { before: before.rows[0]?.units, after: changed.rows[0]?.units };
+}
+```
+
+With 7 units in stock and no concurrent changes, setting the quantity to 4 returns `{ before: 7, after: 4 }` in one trip, even if the update starts first. The `SELECT` sees the statement snapshot. `RETURNING` reports the actual update. A concurrent writer may change the row between the snapshot and the update, so use a predicate on the write itself for concurrency checks.
+
+**Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Use `session.mutate` for a permission check and a write in the same trip. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
 
 ## Five ways to use one round trip
 

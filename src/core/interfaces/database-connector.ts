@@ -4,6 +4,7 @@ import type { ConnectorCapabilities } from "../types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../types/connector-mutation-response.ts";
 import type { ConnectorUnifiedPlanResponse } from "../types/connector-unified-plan-response.ts";
 import type { MutationPlanSpec } from "../types/mutation-plan-spec.ts";
+import type { MutationStepSpec } from "../types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../types/read-batch-item.ts";
 import type { UnifiedFusePlanSpec } from "../types/unified-fuse-plan-spec.ts";
 
@@ -19,6 +20,13 @@ export interface DatabaseConnector {
     items: readonly ReadBatchItem<readonly unknown[]>[],
     reportSavings?: (savedPhysicalQueries: number) => void,
   ): Promise<readonly (readonly unknown[])[]>;
+  /** Reject unsupported shapes and possible write conflicts before charging a trip. */
+  assertIndependentWrites?(steps: readonly MutationStepSpec[]): void;
+  /** Validate plain reads sharing the original table snapshot with these writes. */
+  assertSnapshotReads?(
+    reads: readonly ReadBatchItem[],
+    steps: readonly MutationStepSpec[],
+  ): void;
   executeMutationPlan(plan: MutationPlanSpec): Promise<ConnectorMutationResponse>;
   executeUnifiedPlan?(plan: UnifiedFusePlanSpec): Promise<ConnectorUnifiedPlanResponse>;
 }

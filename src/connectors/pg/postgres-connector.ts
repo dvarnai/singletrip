@@ -5,12 +5,15 @@ import type { ConnectorCapabilities } from "../../core/types/connector-capabilit
 import type { ConnectorMutationResponse } from "../../core/types/connector-mutation-response.ts";
 import type { ConnectorUnifiedPlanResponse } from "../../core/types/connector-unified-plan-response.ts";
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
+import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 import { canonicalizePgReadPayload } from "./pg-ast-canonicalizer.ts";
+import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
 import { compilePgMutationPlan, compilePgReadEnvelope } from "./pg-envelope-compiler.ts";
 import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
+import { assertIndependentPgWrites } from "./pg-independent-writes.ts";
 import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
 import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
 import { parsePgReadRecords, parsePgTextRows, pgTextTypes } from "./pg-text-rows.ts";
@@ -59,6 +62,55 @@ function parseJsonRowsPayload(
     return [];
   }
   return parsed as readonly unknown[];
+}
+
+function directWriteStep(plan: MutationPlanSpec) {
+  // Even a single write needs the envelope when a read shares its snapshot.
+  if (plan.snapshotReads?.length) {
+    return undefined;
+  }
+  const queued = plan.steps.some(
+    (step) => step.driverOptions?.singletripBatch !== undefined,
+  );
+  if (queued) {
+    assertPgBatchShape(plan);
+    if (plan.steps.length > 1) {
+      return undefined;
+    }
+  }
+  const step = queued
+    ? plan.steps[0]
+    : plan.steps.find((entry) => entry.driverOptions?.singletripTopLevel !== undefined);
+  if (!step) {
+    return undefined;
+  }
+  const write =
+    step.driverOptions?.singletripTopLevel ?? step.driverOptions?.singletripBatch;
+  if (
+    plan.guards.length > 0 ||
+    plan.steps.length !== 1 ||
+    !(write instanceof PgTopLevelWrite) ||
+    step.driverOptions?.types !== pgTextTypes
+  ) {
+    throw new UnsupportedCapabilityError(
+      "postgresql",
+      "guarded or combined top-level writes",
+    );
+  }
+  return { write, step };
+}
+
+function parseSnapshotRows(plan: MutationPlanSpec, row: readonly unknown[]) {
+  // Write output slots follow the status and guard cells, then the reads in
+  // submission order. Their caller-specific type parsers run in the queue.
+  const start = 2 + plan.steps.length;
+  return plan.snapshotReads?.map((read, index) => {
+    const cell = row[start + index];
+    if (typeof cell !== "string") {
+      throw new Error("Missing PostgreSQL snapshot read result.");
+    }
+    return parsePgReadRecords(cell, read.resultMode ?? "object");
+  });
 }
 
 export class PostgresConnector implements DatabaseConnector {
@@ -171,32 +223,30 @@ export class PostgresConnector implements DatabaseConnector {
     });
   }
 
+  public assertIndependentWrites(steps: readonly MutationStepSpec[]): void {
+    assertIndependentPgWrites(steps);
+  }
+
+  public assertSnapshotReads(
+    reads: readonly ReadBatchItem[],
+    steps: readonly MutationStepSpec[],
+  ): void {
+    assertPgBatchShape({ guards: [], steps, snapshotReads: reads });
+  }
+
   public async executeMutationPlan(
     plan: MutationPlanSpec,
   ): Promise<ConnectorMutationResponse> {
-    // Data-changing CTEs must remain at the top level. This path is restricted
-    // to a single proxied write after the coordinator has charged its budget.
-    const direct = plan.steps.find(
-      (step) => step.driverOptions?.singletripTopLevel !== undefined,
-    );
+    // Data-changing CTEs must remain at the top level. A single queued
+    // write can also run directly and keep the native PostgreSQL command tag.
+    const direct = directWriteStep(plan);
     if (direct) {
-      const write = direct.driverOptions?.singletripTopLevel;
-      if (
-        plan.guards.length > 0 ||
-        plan.steps.length !== 1 ||
-        !(write instanceof PgTopLevelWrite) ||
-        direct.driverOptions?.types !== pgTextTypes
-      ) {
-        throw new UnsupportedCapabilityError(
-          "postgresql",
-          "guarded or combined top-level writes",
-        );
-      }
-      const rows = await write.execute(this.client, direct);
+      const { write, step } = direct;
+      const rows = await write.execute(this.client, step);
       return {
         ok: true,
         failedGuards: [],
-        stepRows: { [direct.name]: rows as readonly (readonly unknown[])[] },
+        stepRows: { [step.name]: rows as readonly (readonly unknown[])[] },
       };
     }
     const compiled = compilePgMutationPlan(plan);
@@ -230,16 +280,25 @@ export class PostgresConnector implements DatabaseConnector {
 
     const stepRows: Record<string, readonly (readonly unknown[])[]> = {};
     for (const [index, step] of plan.steps.entries()) {
-      stepRows[step.name] = parseJsonRowsPayload(
-        row[index + 2],
-        step,
-      ) as readonly (readonly unknown[])[];
+      const batch = step.driverOptions?.singletripBatch;
+      const cell = row[index + 2];
+      if (batch instanceof PgBatchWrite && !step.hasReturning) {
+        batch.setAffectedRows(cell);
+        stepRows[step.name] = [];
+      } else {
+        stepRows[step.name] = parseJsonRowsPayload(
+          cell,
+          step,
+        ) as readonly (readonly unknown[])[];
+      }
     }
 
+    const snapshotRows = parseSnapshotRows(plan, row);
     return {
       ok: true,
       failedGuards: [],
       stepRows,
+      ...(snapshotRows ? { snapshotRows } : {}),
     };
   }
 

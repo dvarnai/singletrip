@@ -13,9 +13,18 @@ Start with the business outcome. Identify which rows authorize each write, which
 ## Choose a shape
 
 - **Independent reads** — Start them together on one request session. Use `Promise.all([a(), b()])` before awaiting either one. Runtime batching alone often suffices. Replace a loop of lookups with a bulk predicate or a repository batch.
-- **Dependent reads and guarded writes** — Put the sequence in one outer `@fused` async method or start an async block with `"use singletrip";`. Keep HTTP responses and unrelated work outside it. Run the compiler before erasing TypeScript, decorators or marker comments.
+- **Independent writes without compilation** — The default dispatches each direct write separately. Enable `sessionOptions: { batchIndependentWrites: true }` only for a request whose concurrent writes can run in either order on one snapshot and commit or fail together. Start eligible writes together via `Promise.all` on the same session. Check triggers, defaults, partitions, constraints and application invariants. Use `session.mutate` when exact group membership matters.
+- **A read controls a write** — Without experimental fusion, use `session.mutate({ guards, steps })` for a one-trip decision. Put a concurrency condition directly in the write where possible. A snapshot read never authorizes or gates a sibling write.
+- **Independent reads of the pre-write state** — Only when the caller can see the original data and the write should run even on an empty result, set `allowPreWriteSnapshotReads: true` alongside `batchIndependentWrites: true`. Start both calls together on one session. A same-table `SELECT` sees the old snapshot, and `UPDATE … RETURNING` reports the new value.
+- **Experimental fusion for sequential code** — Put the sequence in one outer `@fused` async method or start an async block with `"use singletrip";`. Keep HTTP responses and unrelated work outside it. Run the compiler before erasing TypeScript, decorators or marker comments.
 - **Known SQL plan** — Consider `session.mutate` with guards and named steps when the application can express the dependency entirely in SQL. Use client-generated UUIDv7 IDs for related inserts. Interactive transactions are forbidden on the proxy.
 - **Dynamic work** — Identify whether the decision depends on an input, a database result or an external effect. Check the supported shapes below first. Keep the one-trip default. Budget the smallest necessary extra scope with `session.withAdditionalBudget(1, "reason", callback)` outside fusion.
+
+## Check a runtime write batch
+
+- Use plain `INSERT … VALUES` with named columns or targeted `UPDATE` and `DELETE` with simple predicates. Only plain inserts may share a table. Use client-generated UUIDv7 keys. Group at most 100 statements including snapshot reads and 65,535 parameters. Inspect actual ORM SQL for unsupported expressions, subqueries, comments, upserts or top-level statements. The runtime refuses an unsupported group before dispatch.
+- With only the write flag, keep reads and writes out of the same runtime window. With both flags, allow only simple one-table selects with optional predicates and limits or `SELECT 1`. Guarded and locking reads, subqueries, joins, aggregates and functions must stay out of automatic write batches. A read that must authorize a write needs a SQL predicate, a guard or a supported compiled check. A zero-row write does not cancel its siblings. Read new values from `RETURNING` or explicitly budget another trip for a fresh table snapshot.
+- Check `session.metrics()` and actual wire calls. Expect one `mutation-plan` record with one label per write. Awaiting a result first breaks the group. No batching option relaxes pending guards, bypasses compiler checks or enables transactions.
 
 ## Arrange a fused method
 

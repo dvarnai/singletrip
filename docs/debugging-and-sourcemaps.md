@@ -142,6 +142,8 @@ Server-Timing: singletrip;desc="1 RTT (2 stmts, 3 coalesced, 2 deduped)"
 
 A trip is charged before the connector executes and can include a failed attempt. Use a query recorder for actual driver calls and PostgreSQL execution plans for scan counts. Unused callback allowances expire on both success and failure.
 
+For [automatic write batches](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes), look for one `mutation-plan` entry with one `mutate:…` label per write. Repeated labels are expected. With both `batchIndependentWrites` and `allowPreWriteSnapshotReads` enabled, a mixed trip also lists its snapshot reads after the write labels. A read returning the old value is expected even if the update was queued first. Inspect `RETURNING` for the new value. If no trip was charged, check the emitted SQL, overlap between target tables, pending guards, mixed reads and writes, and the allowance shared by all callers. A rejected parser after a charged trip can mean the write already committed.
+
 ## 4. Inspecting Transformed Code & Using the `singletrip-debug` Agent Skill
 
 For new code, use the [`singletrip-fusion` skill](../.agents/skills/singletrip-fusion/SKILL.md) to plan call order, stages and annotation choices. Copy its folder from `node_modules/singletrip/.agents/skills/` into the project’s `.agents/skills/` if needed. The package checks its raw SQL example against the PostgreSQL integration suite.
