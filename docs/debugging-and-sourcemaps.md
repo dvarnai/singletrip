@@ -1,6 +1,6 @@
 # Debugging, Source Maps, & SQL Provenance
 
-Start with the session's observed plan. For a compile-time rejection, jump to the [compilation report](#compilation-report). For database costs, use PostgreSQL's own planner.
+Start with `session.inspectPlan()` on the request session. It works with ordinary runtime queries and requires no compiler. For a compile-time rejection, jump to the [compilation report](#compilation-report). For database costs, use PostgreSQL's own planner.
 
 ## Inspect a request
 
@@ -53,6 +53,10 @@ With the default optimizer and no guards, the two identical calls above produce 
 - `pending` means dispatch is in progress. `completed` means the connector and result handling completed. Explicit read checks can complete with `failedGuards` and an `ok: false` outcome. `denied` identifies a blocked operation, including an explicit denied mutation. `rejected` occurs before a charge. `failed` follows a charge and can include a single caller's parser failure. A successful dispatch can still be followed by application or replay errors.
 
 **Logging.** Plans leave out SQL text, parameter lists, rows, free-form error messages and budget reasons. Labels outside a restricted 120-character identifier format become `[redacted]`. Table names, guard names and step labels can still disclose application information. Use fixed, non-sensitive names. Keep snapshots in trusted diagnostics. Do not send them to clients.
+
+### Did the compiler run?
+
+A `read-fused` entry in `session.metrics().history` can come from ordinary concurrent reads or a single read with a pending guard. A `mutation-plan` entry can come from a direct write. To distinguish these runtime paths from compiled work, check `session.inspectPlan().attempts`. A compiled stage has `source: "fused"`. The [compilation report](#compilation-report) covers the optional transform.
 
 ### Act on a refusal
 
@@ -243,10 +247,10 @@ For contributors, `npm run test:architecture` checks that all nine package expor
 
 ## 5. Quick Error Diagnosis Cheat Sheet
 
-| Error Class                            | Root Cause                                                                                       | Recommended Fix                                                                                                                                |
-| :------------------------------------- | :----------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RoundTripBudgetExceededError`         | Sequential `await` query ran after `maxRoundTrips: 1` was already consumed                       | Fuse concurrent reads with `Promise.all`, decorate sequential methods with `@fused`, or budget `session.withAdditionalBudget(...)`             |
-| `UnfusableBarrierError`                | Unverified receiver, external mutation, nested barrier, snapshot conflict or unsupported flow    | Use typed session proxies and stage-local variables. Move effects and stage boundaries to the outer workflow. Read writes through `RETURNING`. |
-| `UntransformedFuseError`               | `@fused` ran without `singletrip/compiler` bundler plugin or `node --import singletrip/register` | Add `singleTripVitePlugin()` / `singleTripEsbuildPlugin()`, or launch Node with `node --import singletrip/register`                            |
-| `InteractiveTransactionForbiddenError` | `db.transaction()` or `BEGIN` called over `SingleTripPgClient`                                   | Replace interactive transaction with atomic 1-RTT `session.mutate({ guards, steps })` or `@fused`                                              |
-| `GuardRejectedError`                   | Lazy context guard or `session.unwrap(...)` guard evaluated to `false`                           | Expected domain/auth rejection (`failedGuards` lists tripped guard names; HTTP adapters map `auth:*` -> `401/403`, `domain:*` -> `409`)        |
+| Error Class                            | Root Cause                                                                                       | Recommended Fix                                                                                                                                                                               |
+| :------------------------------------- | :----------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RoundTripBudgetExceededError`         | Sequential `await` query ran after `maxRoundTrips: 1` was already consumed                       | Check the [decision table](./semantic-contract.md#the-session-api). Start independent reads together, use a join or guard for dependencies, or scope a necessary additional trip.             |
+| `UnfusableBarrierError`                | Unverified receiver, external mutation, nested barrier, snapshot conflict or unsupported flow    | Use typed session proxies and stage-local variables. Move effects and stage boundaries to the outer workflow. Read writes through `RETURNING`.                                                |
+| `UntransformedFuseError`               | `@fused` ran without `singletrip/compiler` bundler plugin or `node --import singletrip/register` | Add `singleTripVitePlugin()` / `singleTripEsbuildPlugin()`, or launch Node with `node --import singletrip/register`                                                                           |
+| `InteractiveTransactionForbiddenError` | `db.transaction()` or `BEGIN` called over `SingleTripPgClient`                                   | Express the atomic work in one statement or one `session.mutate({ guards, steps })` plan. Separate compiled stages cannot roll back together.                                                 |
+| `GuardRejectedError`                   | A required guard returned no rows and the operation rejected or `session.unwrap(...)` threw.     | Inspect `failedGuards` and handle the denied outcome. Check the [HTTP mapping](./auth-and-middleware.md#mapping-failed-guards-to-http-status-codes-sessionunwrap--defaultguardfailuremapper). |

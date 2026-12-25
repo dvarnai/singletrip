@@ -1,12 +1,17 @@
 # Eliminating waterfalls at runtime
 
-Use these five techniques with an ordinary request-scoped SingleTrip session. They need no decorators, directives, bundler plugins or Node.js import hooks. You decide which reads start together and which dependencies PostgreSQL resolves in one statement.
+Start with ordinary SQL or ORM queries on **one request session**. The runtime can batch calls it has already received. It cannot see a query that JavaScript will start after an `await`. The default one-trip budget makes that dependency visible.
 
-**Need to check permission and load or change data in 1 RTT?** Register a context guard before starting work. It automatically gates [direct and batched reads](./auth-and-middleware.md#automatic-read-guards) or a [supported write](./auth-and-middleware.md#write-only-endpoints) on that session. For an explicit set of checks and steps, use [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). Awaiting a read and checking its result in JavaScript before starting a write takes two trips.
+## Choose a runtime pattern
 
-Want to keep sequential `await` calls and JavaScript checks? See [experimental compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
+Ask what each operation needs before it can start.
 
-For a small repository surface, accept [`QuerySession<TSession>`](./semantic-contract.md#the-session-api) and pass the existing session. After calls settle, use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) at the request boundary. Two operations under one `trip` shared a dispatch. A subsequent `budget_exceeded` attempt with `trip: null` points to work that arrived too late or lacked a common allowance. Inspect its `diagnostic.hint` before changing the budget.
+- **All inputs are ready.** Start [independent reads](#1-start-independent-reads-together) with `Promise.all`. Issue a [single write](#what-the-session-batches-automatically) directly. Eligible writes can share a statement only with [explicit write batching](#start-independent-writes-together). [Mixed batches](#read-the-pre-write-snapshot) require a second opt-in.
+- **Access depends on a check.** Register a [context guard](./auth-and-middleware.md#automatic-read-guards) before starting work. It automatically gates supported reads and writes. Use [`session.mutate`](#2-guard-writes-with-sessionmutate) for a fixed group of writes or route-specific preconditions.
+- **One query needs another row.** Let PostgreSQL follow the relationship with a [join or subquery](#3-dependent-lookups). For repeated lookups, [batch the keys](#4-batch-repeated-lookups-by-key).
+- **JavaScript or an external service must decide first.** [Authorize the additional trip](#when-another-trip-is-necessary) for that work alone. Recheck mutable conditions on the write.
+
+For the full [decision table](./semantic-contract.md#the-session-api), see the session contract. All examples here run without decorators, directives or a transform. To keep supported sequential `await` calls in application code, see the separate [advanced guide to experimental `@fused`](./cross-await-fusion.md).
 
 ## Why sequential calls take separate trips
 
@@ -29,6 +34,8 @@ if (org.credits < 1) {
 ```
 
 The session can batch only queries that have already started. Here `getDeal` starts after `getMember` finishes, and `getOrg` needs `deal.orgId` from the second read. With the default `maxRoundTrips: 1`, a successful member check leaves no budget for `getDeal`. The session raises `RoundTripBudgetExceededError` before sending that second query.
+
+Pass the same session through every repository. A repository that only queries the database can accept [`QuerySession<TSession>`](./semantic-contract.md#the-session-api). After the calls settle, [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) shows which operations shared a trip. A second attempt with `budget_exceeded` and `trip: null` means the session refused it before dispatch. Check `diagnostic.hint` before changing the budget.
 
 ## What the session batches automatically
 

@@ -1,6 +1,12 @@
 # 1-RTT Mutations & Guarded CTEs
 
-**One supported write automatically includes pending context guards in its single round trip.** Use `session.mutate({ guards, steps })` when you need route-specific checks, named outcomes or an exact set of steps. Independent writes and pre-write snapshot reads have separate runtime opt-ins. All three approaches work without experimental `@fused`.
+**Start with a direct write.** One supported ORM or SQL write automatically includes pending context guards in its single round trip. Put a condition that must hold at update time in `WHERE` and check `RETURNING`.
+
+- **The group or its checks matter.** Use `session.mutate({ guards, steps })` for route-specific checks, named outcomes or an exact set of atomic steps.
+- **The writes are independent.** [Opt into batching](#automatic-batching-of-independent-writes) only if the writes may run in either order and commit together. `Promise.all` alone leaves them separate.
+- **The response needs an independent read of the old state.** Enable the [second opt-in](#pre-write-snapshot-reads) as well. If the read decides whether a write runs, use a predicate or a guard.
+
+These are [runtime choices](./semantic-contract.md#the-session-api). The runtime builds the SQL for `session.mutate` directly. It needs no TypeScript transform or `@fused`.
 
 ## Why Interactive Transactions Are Forbidden
 
@@ -91,7 +97,7 @@ Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: tru
 
 | SQL shape                                                          | Execution                                                                                                                 |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| Read-only CTEs with an outer `SELECT`                              | Use `db.query` in a batch or a fused method.                                                                              |
+| Read-only CTEs with an outer `SELECT`                              | Without pending context guards, use `session.db.query` in a read batch. Automatic read guards reject `WITH`.              |
 | A CTE containing a write, even if the outer query is a `SELECT`    | Use a standalone `db.query`. PostgreSQL requires the data-changing CTE at the top level.                                  |
 | Read-only CTEs followed by an outer `INSERT`, `UPDATE` or `DELETE` | Use a standalone `db.query`, or supply an explicit guarded raw mutation step. Put the guard predicate on the outer write. |
 | `MERGE`                                                            | Use a standalone `db.query`. PostgreSQL 16 cannot nest it in a generated CTE.                                             |
@@ -119,7 +125,7 @@ These standalone writes preserve the driver's row count, column order in array m
 
 ## Bulk inserts and stored procedures
 
-Use `pgBulkInsert` from `singletrip/pg` for one parameterized `INSERT`. Generate UUIDv7 keys before assembling the rows. A request flag can skip the statement entirely.
+Use `pgBulkInsert` from `singletrip/pg` for one parameterized `INSERT`. Generate UUIDv7 keys before assembling the rows. At runtime, check any request flag before calling `session.db.query(pgBulkInsert(...))`. The same helper also works inside the optional [experimental compiler](./cross-await-fusion.md). The directive in this example opts the function into compilation. Omit it for ordinary runtime use.
 
 ```ts
 import { pgBulkInsert, type PgSingleTripSession } from "singletrip/pg";

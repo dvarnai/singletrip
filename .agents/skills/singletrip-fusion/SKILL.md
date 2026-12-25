@@ -1,27 +1,30 @@
 ---
 name: singletrip-fusion
 description: >-
-  Design, refactor or review SingleTrip application workflows for safe PostgreSQL
-  query fusion. Use when organizing repository calls, choosing replay annotations,
-  protecting writes, or deciding where to split a workflow into database trips.
+  Organize or refactor SingleTrip runtime queries, repository calls, guards,
+  mutations and round-trip budgets. Use when choosing a runtime pattern or
+  evaluating optional experimental @fused compilation and replay annotations.
 ---
 
 # Organizing SingleTrip calls
 
-Start with the business outcome. Identify which rows authorize each write, which values depend on earlier results, and what must happen exactly once per invocation. Preserve those dependencies, error paths and the required consistency even if the workflow needs another trip.
+Start with ordinary queries on **one request session**. Identify the inputs available up front, checks that authorize work, values that depend on earlier results and effects that must happen once. Prefer the smallest runtime pattern that preserves those dependencies. Keep `maxRoundTrips: 1` by default.
 
-Start with `session.db` and share the request session. For an ordinary runtime repository, `QuerySession<PgSingleTripSession>` or `QuerySession<DrizzlePgSession<typeof schema>>` exposes only `db` and `coalesce` in TypeScript. This still permits writes through the handle. Use the full session at the request boundary and a recognized receiver type inside compiled code. Reserve explicit plans for named outcomes and checks. Keep the compiler experimental and opt-in.
+## Choose a runtime pattern
 
-## Choose a shape
+| What the caller needs              | First choice                                                                                                                      |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Independent reads                  | Start them together with `Promise.all`. Use a set predicate or repository loader for repeated keys.                               |
+| Authentication                     | Register `session.addContextGuard` before work. Verify eagerly and check the outcome before privileged external effects.          |
+| One write                          | Use a supported direct ORM or SQL write. Pending context guards apply automatically.                                              |
+| Atomic writes with preconditions   | Use `session.mutate({ guards, steps })`. Keep concurrency conditions on the target write and check `RETURNING`.                   |
+| Automatic independent writes       | Enable `batchIndependentWrites` only if all concurrent writes may run in either order and commit together.                        |
+| Independent reads alongside writes | Enable both `batchIndependentWrites` and `allowPreWriteSnapshotReads` only if reads may see the old state and never gate writes.  |
+| Dependent queries                  | Try a join, subquery or guarded statement first. Consider experimental `@fused` only to preserve supported sequential JavaScript. |
+| Necessary extra trip               | Use `session.withAdditionalBudget(1, reason, action)` around the follow-up. Start and await the work inside the callback.         |
+| Evidence of what happened          | Check `session.inspectPlan()` after settlement and confirm wire counts.                                                           |
 
-- **Independent reads** — Start them together on one request session. Use `Promise.all([a(), b()])` before awaiting either one. Runtime batching alone often suffices. Replace a loop of lookups with a bulk predicate or a repository batch.
-- **Middleware auth** — Register `session.addContextGuard(name, query)` before starting work. Use ordinary supported reads or writes on the same session. Pending checks run once per statement and gate every data query, including repository reads and opted-in snapshot reads. Denial throws `GuardRejectedError`. No special read wrapper, preliminary query or compiler is required. Verify eagerly before privileged external side effects.
-- **Independent writes without compilation** — The default dispatches each direct write separately. Enable `sessionOptions: { batchIndependentWrites: true }` only for a request whose concurrent writes can run in either order on one snapshot and commit or fail together. Start eligible writes together via `Promise.all` on the same session. Check triggers, defaults, partitions, constraints and application invariants. Use `session.mutate` when exact group membership matters.
-- **A read controls a write** — Register a context guard for a shared prerequisite. Use `session.mutate({ guards, steps })` for route-specific checks or named outcomes. Put a concurrency condition directly in the write where possible. A snapshot read never authorizes or gates a sibling write.
-- **Independent reads of the pre-write state** — Only when the caller can see the original data and the write should run even on an empty result, set `allowPreWriteSnapshotReads: true` alongside `batchIndependentWrites: true`. Start both calls together on one session. A same-table `SELECT` sees the old snapshot, and `UPDATE … RETURNING` reports the new value.
-- **Experimental fusion for sequential code** — Put the sequence in one outer `@fused` async method or start an async block with `"use singletrip";`. Keep HTTP responses and unrelated work outside it. Run the compiler before erasing TypeScript, decorators or marker comments.
-- **Known SQL plan** — Consider `session.mutate` with guards and named steps when the application can express the dependency entirely in SQL. Use client-generated UUIDv7 IDs for related inserts. Interactive transactions are forbidden on the proxy.
-- **Dynamic work** — Identify whether the decision depends on an input, a database result or an external effect. Check the supported shapes below first. Keep the one-trip default. Budget the smallest necessary extra scope with `session.withAdditionalBudget(1, "reason", callback)` outside fusion.
+A runtime repository can accept `QuerySession<PgSingleTripSession>` or `QuerySession<DrizzlePgSession<typeof schema>>`. This TypeScript view exposes `db` and `coalesce` and permits writes through the handle. Pass the original session. Keep middleware and diagnostics at the request boundary. Generate UUIDv7 keys on the client for related inserts. Interactive transactions are forbidden.
 
 ## Check a protected read
 
@@ -37,7 +40,19 @@ Start with `session.db` and share the request session. For an ordinary runtime r
 - With only the write flag, keep reads and writes out of the same runtime window. With both flags, allow only simple one-table selects with optional predicates and limits or `SELECT 1`. Explicitly guarded and locking reads, subqueries, joins, aggregates and functions must stay out of automatic write batches. A read that must authorize a write needs a SQL predicate, a guard or a supported compiled check. A zero-row write does not cancel its siblings. Read new values from `RETURNING` or explicitly budget another trip for a fresh table snapshot.
 - Check `session.metrics()` and actual wire calls. Expect one `mutation-plan` record with guard labels first, followed by one label per write and any snapshot reads. Awaiting a result first breaks the group. No batching option relaxes pending guards, bypasses compiler checks or enables transactions.
 
-## Arrange a fused method
+## Inspect runtime work
+
+Read `session.inspectPlan()` after settling the calls. Check the planned guards, operation labels, selected optimizer passes and charged trips. A rejected attempt can spend zero trips. Follow its `diagnostic.hint` while preserving the original guard and snapshot requirements. A planned write can be skipped. Verify the persisted data independently.
+
+Keep the [session contract](../../../docs/semantic-contract.md) distinct from implementation details. Never depend on a microtask count or a particular rewrite for correctness. For optimizer changes, compare plain PostgreSQL against enabled and disabled passes. In a checkout, run `npm run audit:complexity` before widening the compiler or scheduler. Review the [complexity audit](../../../docs/complexity-audit.md) for the decisions behind those boundaries.
+
+Exercise success, denied access, missing rows and failed write predicates against disposable PostgreSQL. Assert returned results, persisted state, effect counts and `session.metrics().roundTripsUsed`. Inspect generated SQL guards and source locations when the result differs. Explain any unavoidable extra trip and the consistency boundary it introduces.
+
+Ordinary runtime queries need no annotations. The remaining sections cover the optional compiler.
+
+## Optional advanced workflow with experimental `@fused`
+
+Choose compilation when keeping a supported sequence of dependent calls makes the code clearer. Check the [runtime decision table](../../../docs/semantic-contract.md#the-session-api) first. Use a recognized receiver type. Opt in on the outer async method with `@fused` or use the `"use singletrip"` directive. Keep HTTP responses and unrelated work outside it. Run the transform before erasing TypeScript, decorators or marker comments.
 
 1. Create the session before entering the workflow. Use typed session clients for raw SQL or Drizzle, or Kysely wired to that session’s pool. Keep all steps on the same coordinator.
 2. Prefer directly awaited or returned queries. Use separate statements for reads and writes. Keep mixed read/write `Promise.all` calls out of the stage. Use specialized branches and batches only as the outer workflow.
@@ -93,21 +108,13 @@ Capture and replay can run JavaScript twice. Captured SQL executes once per reac
 - **Work across rows** — Import `pgRelatedRows` for bounded children or `pgAncestors` for a depth- and row-limited parent chain from `singletrip/pg`. Push aggregations into SQL. A capture-time loop over symbolic rows cannot supply a reliable parameter or query count.
 - **Writes** — Use `pgBulkInsert` for one insert with client-generated IDs and 1–1,000 positional rows (at most 65,000 values). Check trigger and failure semantics. A SQL guard can prevent row changes while statement triggers still fire. Use direct `session.db.query(pgProcedure(...))` outside fusion only for a separately deployed, audited procedure with no pending guards. Review its authorization and concurrency contract.
 
-## When one trip cannot preserve behavior
+## When a compiled workflow needs another stage
 
 - Use `@fused({ maxStages: 2 })` or `"use singletrip: maxStages=2";` for a fresh read after a write, a JavaScript-only guard before a mutation, or an external barrier between queries. A barrier before a write also requires explicit stage capacity. A trailing effect needs no extra database trip.
 - For an external decision between a lookup and an update, authorize the lookup, run the decision in a barrier, then check its result before writing. Recheck mutable permissions on the write because the first snapshot is no longer current. A SQL guard can consume a trip even when it prevents a write.
 - Stage limits only permit splits. They never authorize unsafe calls. Persisted work in an earlier stage survives a later failure. If partial success is unacceptable, redesign the operation as an atomic guarded statement or use an appropriate transaction boundary outside SingleTrip.
 - When a helper mixes reads and writes, expose the individual operations to the workflow before considering an audited contract. If a method cannot be audited or the transform cannot run, use explicit batching, a guarded plan or a named extra trip. Keep external effects outside replay.
 
-## Inspect runtime work
-
-Read `session.inspectPlan()` after settling the calls. Check the planned guards, operation labels, selected optimizer passes and charged trips. A rejected attempt can spend zero trips. Follow its `diagnostic.hint` while preserving the original guard and snapshot requirements. A planned write can be skipped. Verify the persisted data independently.
-
-Keep the [session contract](../../../docs/semantic-contract.md) distinct from implementation details. Never depend on a microtask count or a particular rewrite for correctness. For optimizer changes, compare plain PostgreSQL against enabled and disabled passes. In a checkout, run `npm run audit:complexity` before widening the compiler or scheduler. Review the [complexity audit](../../../docs/complexity-audit.md) for the decisions behind those boundaries.
-
-## Verify the decision
+## Verify the optional transform
 
 Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` on the original TypeScript, or `npm run --silent inspect:fusion -- path/to/workflow.ts` in a SingleTrip checkout. Check each intended target, the estimated stages and the lines that explain a split. For a rejected repository call, inspect the reported statement inside the method as well as its caller. An estimate excludes external I/O and depends on which stages are reached.
-
-Exercise success, denied access, missing rows and failed write predicates against disposable PostgreSQL. Assert returned results, persisted state, effect counts and `session.metrics().roundTripsUsed`. Inspect generated SQL guards and source locations when the result differs. Explain any unavoidable extra trip and the consistency boundary it introduces.

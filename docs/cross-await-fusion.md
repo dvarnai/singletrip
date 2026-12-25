@@ -1,24 +1,22 @@
-# Compiler-assisted cross-`await` fusion
+# Optional compiler-assisted cross-`await` fusion
 
-Use this experimental feature when you want to keep sequential `await` calls and JavaScript checks. For example, `getOrg(deal.orgId)` needs a field from `await getDeal(dealId)`. For supported queries, the compiler can pass that field between reads inside one PostgreSQL statement. The default budget remains one round trip.
+**`@fused` is an experimental, advanced feature.** Start with the [runtime decision table](./semantic-contract.md#the-session-api). Independent reads, context guards, direct writes, explicit mutation plans and opted-in write batches all work on an ordinary session without a transform.
 
-If you can start independent reads together or express that lookup as a join, follow [Eliminating waterfalls at runtime](./eliminating-waterfalls.md). Those techniques work with an ordinary SingleTrip session and require no source transformation.
+## When compilation helps
 
-Use the [compilation report](./debugging-and-sourcemaps.md#compilation-report) to check which functions transformed. Use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after running them to see actual dispatched stages. A `fused` attempt groups checks, unique steps and duplicate callers. Capture and replay share the dispatch. A rejected build or a zero-query branch creates no database trip. A completed dispatch does not rule out a later replay error.
+Suppose `getOrg(deal.orgId)` needs a field from `await getDeal(dealId)`. At runtime, the second query starts after the first trip finishes. A [join or subquery](./eliminating-waterfalls.md#3-dependent-lookups) can express that relationship in one statement. Choose the compiler if keeping the two repository calls and the intervening JavaScript checks makes the workflow easier to maintain.
+
+The compiler can pass supported row fields between queries and translate supported checks into SQL. It requires a transform and replay-safe code. The same one-trip default applies. A later stage can see a fresh snapshot and needs an explicit allowance. A failure there cannot roll back an earlier stage.
 
 ## Do I need `session.mutate` inside `@fused`?
 
-At runtime, a pending context guard already gates a supported direct write. Use `session.mutate({ guards, steps })` for route-specific preconditions, named steps or an explicit outcome. If the read is independent of the write and should return the old table state, the [pre-write snapshot option](./eliminating-waterfalls.md#read-the-pre-write-snapshot) can batch them. That read never decides whether the write runs.
+**No.** In a compiled workflow, use ordinary supported queries on the same session. For example, `purchaseDeal` below reads a member and an organization, checks their fields and calls `session.db.insert` and `session.db.update` directly. The compiler turns supported early exits into SQL guards. When the guards pass, the writes execute once in the same statement. Pending context guards join the plan automatically.
 
-[Automatic write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) is a separate runtime option for independent, concurrent writes. It has no effect on capture, replay or compiler safety checks. The compiler can translate a supported **read → check → write** sequence into a SQL guard because it sees the control flow. A runtime queue sees individual queries. Neither approach gives a later table scan a fresh snapshot in the same statement.
+Use `session.mutate({ guards, steps })` inside a compiled workflow if you already have named checks and steps. SingleTrip captures it as a write in the current stage. Put its guards before the first write because they apply to the entire stage.
+
+[Automatic write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and [pre-write snapshot reads](./eliminating-waterfalls.md#read-the-pre-write-snapshot) are independent runtime options. They do not enable fusion or relax replay checks. A sibling table scan sees the old snapshot. Use `RETURNING` to observe changed values.
 
 Wait for the compiled call to finish before starting unrelated queries on its session. During capture or replay, calls from outside the active workflow fail with `UnfusableBarrierError`. Helpers invoked inside the workflow still join its stage.
-
-**No.** In a compiled workflow, use ordinary supported queries on the same session. For example, the `purchaseDeal` method below reads the member and organization, checks their fields and calls `session.db.insert` and `session.db.update` directly. The compiler turns supported early exits into SQL guards. When the guards pass, the writes execute once in the same statement. Pending session context guards join the plan automatically.
-
-Use `session.mutate({ guards, steps })` inside a compiled workflow only when you want an explicit plan, such as an existing set of named guards and steps. SingleTrip captures it as a write in the current stage. Put its guards before the first write because they apply to the entire stage.
-
-If the entire operation already fits in a single `UPDATE … WHERE … RETURNING` or one explicit `session.mutate` call, see the [runtime examples](./eliminating-waterfalls.md#what-the-session-batches-automatically). Both work without fusion. Pending context guards automatically gate supported [reads](./auth-and-middleware.md#automatic-read-guards), [direct writes](./auth-and-middleware.md#write-only-endpoints) and opted-in write batches in the same trip. Start independent reads together on the same session.
 
 ## What enables fusion
 
@@ -28,7 +26,9 @@ If the entire operation already fits in a single `UPDATE … WHERE … RETURNING
 
 The compiler supports typed session queries across Drizzle, Kysely, raw `pg` and supported repository methods. If a dependency cannot be expressed safely in one stage, restructure it or explicitly allow a stage boundary.
 
-## 1. Zero-Indentation Developer Entrypoints
+Use the [compilation report](./debugging-and-sourcemaps.md#compilation-report) to check which functions transformed. Use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after running them to see actual dispatched stages. A `fused` attempt groups checks, unique steps and duplicate callers. Capture and replay share the dispatch. A rejected build or a zero-query branch creates no database trip. A completed dispatch does not rule out a later replay error.
+
+## 1. Choose where to opt in
 
 ### A. Stage-3 `@fused` Class & Method Decorator
 

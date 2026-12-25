@@ -1,15 +1,13 @@
 # 0-RTT & Eager Auth Middleware
 
-## The Golden Rule
+## Register once on the request session
 
-**Shared middleware registers guards lazily (`0 RTT`); routes decide whether auth rides lazily with DB work or flushes eagerly before external side effects.**
+Use `session.addContextGuard(...)` before starting database work. Registration alone costs zero round trips and does not establish that the check passed. Choose when to verify it based on the first protected action.
 
-If authentication middleware blindly awaits a session lookup (`RTT 1`) and authorization middleware awaits a membership lookup (`RTT 2`), every ordinary CRUD endpoint pays 3+ sequential round trips.
+1. **The handler queries the database first.** Pending checks automatically protect supported [reads](#automatic-read-guards) and [writes](#write-only-endpoints) on that session, including batches. Verification and the protected work share one runtime trip. Use `session.readWithGuards` or `session.mutate` for route-specific checks or an explicit outcome.
+2. **The handler performs an external effect first.** Before streaming a protected object or charging a customer, await [`session.verifyContextGuards(...)`](#non-lazy-eager-auth-acting-before-any-database-call) and check `outcome.ok`. Verification uses one runtime trip. If later database work is necessary, authorize a follow-up explicitly.
 
-In `singletrip`, you write your auth guard definitions **once** via `session.addContextGuard(...)`, and consume them in two modes:
-
-1. **Lazy mode (default, 1 RTT total).** Register checks without contacting PostgreSQL. Pending checks automatically protect supported reads and writes on that session, including batches. Use `session.readWithGuards` or `session.mutate` when you need extra checks local to one operation or an explicit outcome.
-2. **Non-Lazy / Eager Mode (`session.verifyContextGuards`, 1 upfront RTT):** When a route acts **before** (or **without**) any database call—such as streaming from R2, calling an LLM, or charging Stripe—`await session.verifyContextGuards(...)` flushes all registered guards immediately in **1 fused round trip**.
+Both paths work without a compiler. See the [decision table](./semantic-contract.md#the-session-api) for how guards interact with other runtime calls.
 
 ---
 

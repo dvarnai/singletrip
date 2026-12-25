@@ -1,16 +1,31 @@
 # What a SingleTrip session guarantees
 
-The unit of work is a request session. Keep all calls for that request on the same coordinator. A raw driver, a pool used directly or a second session has its own lifecycle and cannot inherit these checks or this budget.
+Start with **one session per request**. Give each service and repository the same session. Only calls routed through that session share its pending checks, scheduling and budget. A separate pool or driver call bypasses them.
 
 ## The session API
 
-| Use                       | Surface                                                                                                                                                                                         |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ordinary application code | `session.db` for driver or ORM calls. Start independent reads together. Use `session.coalesce` for an explicit lookup loader.                                                                   |
-| Request boundary          | `addContextGuard` registers a lazy check. Use `verifyContextGuards` and check the outcome before privileged non-database work. Read `inspectPlan()` for decisions and `metrics()` for counters. |
-| Explicit plans            | `readWithGuards` for a checked read outcome, `mutate` and `step` for named atomic writes. `unwrap` converts a denied outcome to an exception.                                                   |
-| Advanced integrations     | `withAdditionalBudget` for a necessary extra trip, `registerSchema` for trusted optimizer metadata, connector hooks and coordinator APIs for adapters.                                          |
-| Experimental compilation  | `@fused` and `"use singletrip"` opt into build-time transformation, capture and replay. Ordinary runtime batching needs neither.                                                                |
+| What you want                            | What you do                                                                                                                                                                       |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Independent reads                        | Start ordinary queries together on the same session with [`Promise.all`](./eliminating-waterfalls.md#1-start-independent-reads-together).                                         |
+| Authentication                           | Register a [context guard](./auth-and-middleware.md) with `session.addContextGuard(...)` before starting work.                                                                    |
+| A single write                           | Issue a supported [ORM or SQL write](./auth-and-middleware.md#write-only-endpoints) directly through the session.                                                                 |
+| Atomic writes with preconditions         | Use [`session.mutate({ guards, steps })`](./eliminating-waterfalls.md#2-guard-writes-with-sessionmutate) for a fixed set of checks and writes.                                    |
+| Automatic batching of independent writes | Opt in with [`batchIndependentWrites: true`](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.                        |
+| Mixed reads and writes                   | Enable `batchIndependentWrites` and [`allowPreWriteSnapshotReads`](./eliminating-waterfalls.md#read-the-pre-write-snapshot) only for independent reads of the old state.          |
+| A query needs a previous result          | Use a [join or subquery](./eliminating-waterfalls.md#3-dependent-lookups). To keep supported sequential `await` calls, consider experimental [`@fused`](./cross-await-fusion.md). |
+| An unavoidable additional trip           | Authorize just that work with [`session.withAdditionalBudget(1, reason, action)`](./eliminating-waterfalls.md#when-another-trip-is-necessary).                                    |
+| Understand what happened                 | Call [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after the calls settle.                                                                           |
+
+### What you decide and what the runtime handles
+
+- **You decide which operations are independent.** Start eligible reads together. The runtime groups calls that reach it in time. Use `session.coalesce` for an explicit lookup loader. A second query that starts after the first result arrives needs another dispatch.
+- **You decide what authorizes a write.** The runtime applies pending context guards to supported statements. Put other preconditions on the write itself or in `session.mutate` with named `session.step` writes. Only enable automatic write batching for operations that can commit together in any order.
+- **You choose how to handle denial.** Direct calls reject on denial. Use `readWithGuards` or `mutate` for explicit outcomes and `unwrap` to turn a denied outcome into an exception. Verify context guards eagerly and check the outcome before privileged external work.
+- **The runtime enforces the budget and reports decisions.** Inspect `session.metrics()` for counts and `session.inspectPlan()` for the reasons behind a batch or refusal. Keep `registerSchema` and connector hooks at the integration boundary. Correctness must hold with all optimizer passes disabled.
+
+The optional [experimental compiler](./cross-await-fusion.md) can translate supported dependencies across `await`. Use it when preserving the sequential code is worth the capture and replay constraints. The [runtime guide](./eliminating-waterfalls.md) covers the ordinary path end to end.
+
+### A repository only needs the queries it uses
 
 A runtime repository can declare only the part it uses. `QuerySession` is a TypeScript view over the original session. Passing that session preserves its request guards, batching and budget.
 

@@ -1,5 +1,7 @@
 # Architecture & Read Fusion
 
+The [runtime](./eliminating-waterfalls.md) works through the request session and its database client. The build-time compiler is an optional path for supported sequential code. Runtime batching and guarded mutation plans work without it.
+
 `singletrip` is organized as a **6-layer ORM-agnostic directed acyclic graph** enforced mechanically by `scripts/quality/check-architecture.mjs`:
 
 1. **Layer 1 — Core (`singletrip` -> `src/core/`)**
@@ -90,9 +92,9 @@ The text format uses `string_agg` to avoid JSON escaping every record. PostgreSQ
 
 After alias remapping and primary-key routing, each caller gets its own `getTypeParser(oid, "text")` result or the default `pg.types` parser. Default `int8` and `numeric` remain strings. Timestamps can become `Date` objects. Positional `rowMode: "array"` preserves repeated column names. Drizzle applies its own row mapping. Explicit low-level step projections with `columnCastModes` use their declared JSON or text casts.
 
-### Example: Heterogeneous Kysely + Drizzle Concurrent Read Fusion (`1 RTT`)
+### Runtime example with Kysely and Drizzle (1 RTT)
 
-**Application Code (`Promise.all` across Kysely + Drizzle on the same `pg` session):**
+These two reads start together on one PostgreSQL session. `Promise.all` lets the runtime batch them without a decorator or transform.
 
 ```ts
 const [kyselyOrg, drizzleDeals] = await Promise.all([
@@ -113,4 +115,4 @@ const [kyselyOrg, drizzleDeals] = await Promise.all([
 
 Both calls share the session's driver. Their row modes and parsers are independent even if a future change makes them eligible for the same underlying read. See `tests/integration/orm-agnostic-pg-kysely.test.ts` for a mixed-client example with a driver recorder.
 
-For practical guidance on refactoring sequential `READ -> CHECK (JS) -> READ / WRITE` code into 1-RTT fused reads and SQL guards, see [Eliminating `READ -> CHECK -> READ / WRITE` Waterfalls](./eliminating-waterfalls.md), [Cross-`await` Query Fusion (`@fused`)](./cross-await-fusion.md), and [Batch & CTE Query Optimizer](./batch-query-optimizer.md).
+Use [Eliminating waterfalls at runtime](./eliminating-waterfalls.md) for ordinary queries, guards and mutation plans. See the [optimizer guide](./batch-query-optimizer.md) for optional rewrites. The [experimental compiler guide](./cross-await-fusion.md) covers dependencies across `await`.

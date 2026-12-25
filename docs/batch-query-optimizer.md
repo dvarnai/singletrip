@@ -1,6 +1,8 @@
 # Batch & CTE Query Optimizer
 
-Four passes can reduce duplicate work within a batch. The examples below show the relevant SQL shape with result framing abbreviated. Use a recorder to count driver calls and `EXPLAIN (ANALYZE, BUFFERS)` on a disposable database to check actual scans.
+The runtime can share duplicate reads, reuse a qualifying read for a guard and merge primary-key lookups (passes 1–3). Compiled stages can also deduplicate reads. Pass 4 applies only to eligible reads in a unified plan, such as a stage produced by the [optional compiler](./cross-await-fusion.md). All four passes are optional. Keep the same [session semantics](./semantic-contract.md) when every pass is disabled.
+
+The examples below show the relevant SQL shape with result framing abbreviated. Use a recorder to count driver calls and `EXPLAIN (ANALYZE, BUFFERS)` on a disposable database to check actual scans.
 
 ---
 

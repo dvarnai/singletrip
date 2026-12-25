@@ -1,6 +1,6 @@
 # singletrip
 
-Batch small PostgreSQL queries from different services into one driver call. The default request budget is **one round trip**. A second unbudgeted call raises `RoundTripBudgetExceededError`, so a new sequential dependency is visible during development.
+SingleTrip batches small PostgreSQL queries from different services into one driver call. Start with **one session per request** and ordinary SQL or ORM queries. The runtime enforces a **one-round-trip budget** by default. You can use it without decorators, a compiler or a build plugin.
 
 ## Getting started
 
@@ -39,36 +39,27 @@ export async function summary(orgId: string) {
 
 On success, `trips` is `1`. Both reads reached the same session before either result was awaited. Awaiting the organization first would spend the trip before the count started.
 
-To see what ran, call [`session.inspectPlan()`](./docs/debugging-and-sourcemaps.md#inspect-a-request) after the queries settle. It shows which calls shared a trip, which guards applied and why a request was refused. Inspecting the session runs no SQL.
-
-### Optional dependencies
-
-```sh
-npm install drizzle-orm@^0.45.0  # For singletrip/drizzle
-npm install --save-dev typescript@^5.7.2  # For the experimental compiler
-```
-
-Install TypeScript as a runtime dependency if you preload `singletrip/register`. The package ships JavaScript and TypeScript declarations for all nine entrypoints. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
-
 ## Choosing a query pattern
 
-Start with `session.db`. A repository that only issues ordinary queries can accept [`QuerySession<PgSingleTripSession>`](./docs/semantic-contract.md#the-session-api) and receive the same request session. Use explicit plans when a caller needs named outcomes or atomic steps. The compiler is experimental and optional.
+**Start with `session.db`.** The runtime can group eligible reads that reach the same session before it dispatches them. If you await one result before starting the next query, the first trip is already spent. The default budget blocks a second dispatch with `RoundTripBudgetExceededError`. It never silently adds a trip.
 
-| What you need                                             | How to do it in one trip                                                                                                                               |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| One or more independent reads                             | Start them together on the same session. Pending context guards apply automatically.                                                                   |
-| A route-specific read check or an explicit outcome        | Use `session.readWithGuards(guards, load)` and check `outcome.ok`.                                                                                     |
-| One write, with or without a pending auth check           | Issue a supported `INSERT`, `UPDATE` or `DELETE` directly. The session applies pending context guards automatically.                                   |
-| Route-specific checks or a fixed set of writes            | Use `session.mutate({ guards, steps })` for named checks, steps and an explicit success or failure result.                                             |
-| Independent writes that may commit or fail together       | Enable [`batchIndependentWrites`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.   |
-| Independent reads of the pre-write state alongside writes | Also enable [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot). An empty read result still allows the write. |
-| A later query needs an earlier result                     | Use a join or subquery, or compile a supported sequence of `await` calls with experimental `@fused`.                                                   |
+| What you want                            | What you do                                                                                                                                                                                 |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Independent reads                        | Start ordinary queries together on the same session with [`Promise.all`](./docs/eliminating-waterfalls.md#1-start-independent-reads-together).                                              |
+| Authentication                           | Register a [context guard](./docs/auth-and-middleware.md) with `session.addContextGuard(...)` before starting work.                                                                         |
+| A single write                           | Issue a supported [ORM or SQL write](./docs/auth-and-middleware.md#write-only-endpoints) directly through the session.                                                                      |
+| Atomic writes with preconditions         | Use [`session.mutate({ guards, steps })`](./docs/eliminating-waterfalls.md#2-guard-writes-with-sessionmutate) for a fixed set of checks and writes.                                         |
+| Automatic batching of independent writes | Opt in with [`batchIndependentWrites: true`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.                             |
+| Mixed reads and writes                   | Enable `batchIndependentWrites` and [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot) only for independent reads of the old state.               |
+| A query needs a previous result          | Use a [join or subquery](./docs/eliminating-waterfalls.md#3-dependent-lookups). To keep supported sequential `await` calls, consider experimental [`@fused`](./docs/cross-await-fusion.md). |
+| An unavoidable additional trip           | Authorize just that work with [`session.withAdditionalBudget(1, reason, action)`](./docs/eliminating-waterfalls.md#when-another-trip-is-necessary).                                         |
+| Understand what happened                 | Call [`session.inspectPlan()`](./docs/debugging-and-sourcemaps.md#inspect-a-request) after the calls settle.                                                                                |
 
-**If middleware registered an auth guard**, issue the supported [reads](./docs/auth-and-middleware.md#automatic-read-guards) or [write](./docs/auth-and-middleware.md#write-only-endpoints) on that session. PostgreSQL checks the guard once per statement in the same trip. A failed check rejects the calls with `GuardRejectedError`. No special read wrapper, preliminary query or compiler is needed. Unsupported guarded SQL fails before dispatch.
+**Guards travel with the query.** Registering a guard costs zero trips. Pending guards automatically protect supported direct reads and writes, including batches. Denial raises `GuardRejectedError`. Unsupported guarded SQL is refused before dispatch. Use `session.readWithGuards(guards, load)` for route-specific read checks or an explicit outcome. Before a privileged external effect, await `session.verifyContextGuards()` and check the outcome.
 
-The [runtime guide](./docs/eliminating-waterfalls.md) covers these patterns without a compiler. [Experimental fusion](./docs/cross-await-fusion.md) can translate supported JavaScript checks into SQL guards and capture ordinary session writes, so `session.mutate` is optional inside a compiled workflow. Await the workflow before starting unrelated queries on its session.
+**Choose write semantics explicitly.** Direct writes normally dispatch separately, even in `Promise.all`. Only opt into batching if they can run in either order and commit or fail together. An opted-in [snapshot read](./docs/mutations-and-guarded-ctes.md#postgresql-cte-snapshot-rules) sees the old state and never authorizes a sibling write. Put a required condition on the write or in a guard. Use `RETURNING` for changed values.
 
-Both automatic write batches and `session.mutate` use [one PostgreSQL snapshot](./docs/mutations-and-guarded-ctes.md#postgresql-cte-snapshot-rules). Sibling writes can run in either order. A sibling `SELECT` sees the old table state. Use `RETURNING` for the changed values.
+Follow [Eliminating waterfalls at runtime](./docs/eliminating-waterfalls.md) for examples. A repository that only needs ordinary queries can accept [`QuerySession<PgSingleTripSession>`](./docs/semantic-contract.md#the-session-api) and receive the same request session.
 
 ## When batching pays off
 
@@ -89,26 +80,9 @@ The [semantic contract](./docs/semantic-contract.md) explains what callers can r
 - **Guards.** Register lazy checks with `addContextGuard`. Keep `readWithGuards` and eager verification loaders read-only. Check the outcome before using data. Call `verifyContextGuards` before privileged non-database work. Express treats cleanup as best effort on response close.
 - **Compatibility.** The proxy implements the query and lease subset used by the tested clients. Streaming cursors and interactive transactions are unsupported. The Drizzle adapter checks its prepared-query hooks at runtime and raises `UnsupportedCapabilityError` on incompatible shapes.
 
-## Documentation
+## Runtime examples
 
-- [Semantic contract](./docs/semantic-contract.md) — Session API, safety rules, and which behaviors are optional.
-- [Inspect a request](./docs/debugging-and-sourcemaps.md#inspect-a-request) — Read the execution plan and act on refusal hints.
-- [Complexity audit](./docs/complexity-audit.md) — Maintenance costs, refactoring decisions and how to repeat the audit.
-- [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, typed row transport, and DataLoader coalescing.
-- [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard sharing with proven predicates, primary-key coalescing and partition pruning for eligible reads.
-- [Eliminating waterfalls at runtime](./docs/eliminating-waterfalls.md) — Five ways to organize reads and writes explicitly, plus scoped budgets for work that needs another trip.
-- [Compiler-assisted cross-`await` fusion](./docs/cross-await-fusion.md) — Setup, replay safety and supported control flow for `@fused` and `"use singletrip"`.
-- [Debugging, Source Maps, & SQL Provenance](./docs/debugging-and-sourcemaps.md) — Zero-dependency V3 VLQ source maps across Vite/Rollup/esbuild/`singletrip/register`, `/* singletrip:fuse file:line */` SQL markers, `Server-Timing` telemetry, and the [`singletrip-debug` Agent Skill](https://github.com/dvarnai/singletrip/blob/main/.agents/skills/singletrip-debug/SKILL.md).
-- [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
-- [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard` (accepting raw SQL, Drizzle, or Kysely queries), and eager `verifyContextGuards`.
-- [HTTP Framework Adapters (Hono, itty-router, Express)](./docs/http-frameworks.md) — First-class request lifecycle, lazy/eager auth middlewares, `GuardRejectedError` status mapping, and `Server-Timing` RTT headers.
-- [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Monotonic client-side UUIDv7 generation (`generateUuidV7` & `primaryUuidV7`).
-- [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
-- [Contributor & Agent Rules](https://github.com/dvarnai/singletrip/blob/main/AGENTS.md) — Hard quality gates, 6-layer boundaries, and automated documentation sync rules.
-
----
-
-## Usage Styles
+Use the same session for middleware, repositories and route handlers. The PostgreSQL driver ships with SingleTrip. For Drizzle, install `drizzle-orm@^0.45.0`. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
 
 ### Style A — Runtime batching with any ORM or raw `pg`
 
@@ -146,7 +120,7 @@ const [organizations, deals] = await Promise.all([
 
 ### Style B — Runtime guards and writes with Drizzle and Cloudflare Hyperdrive
 
-`withDrizzle(...)` wraps any `PgSingleTripSession` (or `openHyperdriveSession(...)`) with **official `drizzle-orm/node-postgres`** (`session.db`), typed CTE mutation builders (`session.step`), `DrizzleTableRepository`, and `primaryUuidV7()`—with **zero `.toSQL()` calls**:
+Use `withDrizzle(...)` to add Drizzle to a PostgreSQL or Hyperdrive session. Here a route needs a named membership check and a debit. The guard checks membership. The `UPDATE` itself checks the balance so two concurrent requests cannot both spend the last credit. The handler checks `RETURNING` before reporting success. This is a runtime mutation plan.
 
 ```ts
 import { and, eq, gt, sql } from "drizzle-orm";
@@ -161,41 +135,46 @@ const st = createHonoSingleTrip({
 
 app.use("*", st.middleware);
 
-app.post("/api/deals", async (c) => {
+app.post("/api/credits/spend", async (c) => {
   const session = st.getSession(c);
-
-  // 1-RTT atomic Guarded CTE: evaluates the quota guard, inserts deal, debits credit
+  // actorId and orgId come from the request's verified claims.
   const results = session.unwrap(
     await session.mutate({
       guards: {
-        "domain:has_credits": session.db
-          .select({ id: organizations.id })
-          .from(organizations)
-          .where(and(eq(organizations.id, orgId), gt(organizations.credits, 0))),
+        "auth:member": session.db
+          .select({ id: members.id })
+          .from(members)
+          .where(and(eq(members.id, actorId), eq(members.orgId, orgId))),
       },
       steps: {
-        deal: session.step
-          .insert(deals)
-          .values({ orgId, ownerId: actorId, title: "Enterprise", amountCents: 250_000 })
-          .returning(),
         debit: session.step
           .update(organizations)
           .set({ credits: sql`${organizations.credits} - 1` })
-          .where(eq(organizations.id, orgId))
+          .where(and(eq(organizations.id, orgId), gt(organizations.credits, 0)))
           .returning({ credits: organizations.credits }),
       },
     }),
   );
 
-  return c.json(results.deal[0], 201);
+  const debit = results.debit[0];
+  return debit ? c.json(debit) : c.json({ error: "No available credit" }, 409);
 });
 ```
 
+## Optional compiler for sequential queries
+
+When a later query depends on an earlier result, first consider a join, a subquery or a guarded runtime plan. If keeping the sequential JavaScript makes the workflow clearer, the [experimental `@fused` compiler](./docs/cross-await-fusion.md) can translate supported `await` calls and checks into one PostgreSQL statement.
+
+Opt in with `@fused` or `"use singletrip"` and run the transform. JavaScript in a stage can run twice during capture and replay. Unverified calls fail compilation. Keep external effects outside replay. Each reached database stage spends a trip, and separate stages have no shared rollback.
+
+<details>
+<summary>Compiler setup and examples with Kysely and raw SQL</summary>
+
 ### Style C — Compiler-assisted cross-`await` fusion (experimental)
 
-Here the organization lookup needs `deal.org_id` from a preceding `await`. Runtime batching alone cannot see that lookup before the first read finishes. The [compiler](./docs/cross-await-fusion.md) can turn this sequence into one SQL statement.
+Install `typescript@^5.7.2` as a development dependency for a build plugin or a runtime dependency for `node --import singletrip/register`. See [compiler setup](./docs/cross-await-fusion.md#2-compiler-setup-singletripcompiler).
 
-Use `singleTripVitePlugin()`, `singleTripEsbuildPlugin()`, `singleTripRollupPlugin()` or `node --import singletrip/register`. This example uses a Kysely instance bound to the session pool, as in Style A. The integration suite runs this function against PostgreSQL and checks the number of driver calls.
+Here the organization lookup needs `deal.org_id` from a preceding `await`. Use a Kysely instance bound to the session pool, as in Style A. The integration suite runs this function against PostgreSQL and checks the driver call count.
 
 ```ts
 import type { Kysely } from "kysely";
@@ -261,48 +240,35 @@ export async function loadProjectTeam(session: PgSingleTripSession, projectId: s
 }
 ```
 
-### When do I need a decorator?
+See [replay safety and helper annotations](./docs/cross-await-fusion.md#4-checking-calls-before-replay), [dynamic control flow](./docs/cross-await-fusion.md#dynamic-control-flow) and the [compilation report](./docs/debugging-and-sourcemaps.md#compilation-report) for advanced workflows.
 
-Runtime batching and explicit guards need no decorators. For compiler-assisted fusion, opt in with `@fused` or the `"use singletrip"` directive. SingleTrip captures session queries, executes their SQL once per stage and replays the surrounding JavaScript with real rows. That JavaScript can run twice. Import `replayable` and `barrier` from `singletrip` when declaring helpers.
+</details>
 
-| Inside a fused workflow                                                      | How the compiler handles it                                                                                                |
-| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| A typed session query or a repository with straight-line reads or one write  | Infers direct calls, delegation between visible methods, literal batches of reads and simple projections                   |
-| A deterministic helper or an audited repository lookup with additional logic | Use `@replayable` on the method                                                                                            |
-| A helper that captures writes                                                | Use `@replayable({ writes: true })` to apply guard, barrier and snapshot checks                                            |
-| A notification, log or external call                                         | Use `@barrier` on the method and invoke it in a separate statement. It runs once when reached, outside capture and replay. |
+## Documentation
 
-A class-level `@replayable` covers construction and eligible inherited repository lookups. Custom methods need their own contract unless the compiler can infer their query. See [the repository example and inference rules](./docs/cross-await-fusion.md#when-to-declare-a-method).
+### Using the runtime
 
-- Use `/* @singletrip-replayable */`, `/* @singletrip-replayable write */` or `/* @singletrip-barrier */` as a fallback for individual calls, including standalone functions. Unknown calls fail compilation with `UnfusableBarrierError`. A larger stage budget never authorizes replay.
-- A barrier between database stages requires `maxStages: 2`. A trailing barrier needs no extra trip. Check `RETURNING` results after writes to control subsequent work. An early return at that point cannot undo an earlier write. Capture rejects hidden writes in read-only stages, reads following writes and access through another session before dispatch. Helpers cannot submit an independent unified plan during capture or replay.
-- Import `PgSingleTripSession` from `singletrip/pg`, `DrizzlePgSession` from `singletrip/drizzle` or `Kysely` from `kysely` for typed query parameters. The compiler checks their declarations. A variable named `db`, a raw pool or a custom repository no longer grants permission to replay. Pass Kysely a pool bound to this session. TypeScript path aliases, re-exports, typed dependency objects, supported managed factories, Drizzle relational callbacks and Kysely expression builders are covered in the [fusion guide](./docs/cross-await-fusion.md).
-- Keep mutations local to a stage. Assignments to parameters, captured state, properties and array elements are rejected. Move effects into the outermost workflow. A compiled function with a barrier or multiple stages throws if invoked during capture or replay, even through a marked helper.
+- [Eliminating waterfalls at runtime](./docs/eliminating-waterfalls.md) — Five ways to organize reads and writes explicitly, plus scoped budgets for work that needs another trip.
+- [0-RTT & Eager Auth Middleware](./docs/auth-and-middleware.md) — Edge signature pre-filtering, lazy `addContextGuard` (accepting raw SQL, Drizzle, or Kysely queries), and eager `verifyContextGuards`.
+- [1-RTT Mutations & Guarded CTEs](./docs/mutations-and-guarded-ctes.md) — Replacing interactive transactions with atomic CTE plans, lazy `CASE WHEN` guard short-circuiting, and `One-Time Filter` write gating.
+- [Client-Side UUIDv7 IDs](./docs/client-side-ids.md) — Monotonic client-side UUIDv7 generation (`generateUuidV7` & `primaryUuidV7`).
+- [HTTP Framework Adapters (Hono, itty-router, Express)](./docs/http-frameworks.md) — First-class request lifecycle, lazy/eager auth middlewares, `GuardRejectedError` status mapping, and `Server-Timing` RTT headers.
+- [Cloudflare Workers & Hyperdrive Guide](./docs/cloudflare-hyperdrive.md) — Region placement, `openHyperdriveSession` / `withHyperdriveSession` (`poolMax: 1`), and `withAdditionalBudget`.
+- [Semantic contract](./docs/semantic-contract.md) — Session API, safety rules, and which behaviors are optional.
+- [Inspect a request](./docs/debugging-and-sourcemaps.md#inspect-a-request) — Read the execution plan and act on refusal hints.
 
-Keep authorization checks before the first write. The compiler can turn `const closed = account.state === "closed"; if (closed) return null` into a SQL guard. For a raw result `r`, both `r.rowCount < 1` and `r.rows.length === 0` test emptiness in SQL. For an exact count, project `COUNT(*)::int` or allow a separate stage. [Write guards and stage boundaries](./docs/cross-await-fusion.md#guards-before-writes) explains when another trip is necessary.
+### Advanced features and internals
 
-Place `"use singletrip"` first in an async block or module. A class or module opt-in also covers concise async arrows that return a recognized query directly. Import `fused` as a runtime value. The compiler reports misplaced directives, invalid options, unsupported explicit targets and unresolved local decorator imports with a file and line. Keep the transform enabled for those files. See [opt-in rules](./docs/cross-await-fusion.md#which-functions-are-compiled).
+- [Optional experimental compiler](./docs/cross-await-fusion.md) — Cross-`await` dependencies, annotations and replay.
+- [Debugging and source maps](./docs/debugging-and-sourcemaps.md) — Runtime diagnostics, compiler reports and SQL provenance.
+- [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, typed row transport, and DataLoader coalescing.
+- [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard sharing with proven predicates, primary-key coalescing and partition pruning for eligible reads.
+- [Complexity audit](./docs/complexity-audit.md) — Maintenance costs, refactoring decisions and how to repeat the audit.
+- [Contributor & Agent Rules](https://github.com/dvarnai/singletrip/blob/main/AGENTS.md) — Hard quality gates, 6-layer boundaries, and automated documentation sync rules.
 
-Use `analyzeSingleTripFusion(source, { fileName })` from `singletrip/compiler` to see which functions fused, were skipped or were rejected. The [compilation report](./docs/debugging-and-sourcemaps.md#compilation-report) estimates database trips and identifies the lines that require a fresh snapshot, a JavaScript decision or an external barrier. In a checkout, run `npm run --silent inspect:fusion -- src/service.ts`.
+### Agent skills
 
-The npm package includes two agent skills. Use [`singletrip-fusion`](./.agents/skills/singletrip-fusion/SKILL.md) to organize queries, select annotations and decide when to split a workflow. Use [`singletrip-debug`](./.agents/skills/singletrip-debug/SKILL.md) to inspect generated code and diagnose failures. Copy the desired folder from `node_modules/singletrip/.agents/skills/` into your project's `.agents/skills/` for discovery.
-
-The compiler recognizes supported query syntax, direct imports of common SQL helpers and a small set of built-ins. It cannot prove the behavior of arbitrary JavaScript. Keep the annotations in the source that reaches the transform. See [Cross-await fusion](./docs/cross-await-fusion.md) for the call rules and migration examples.
-
-### Can conditional queries and loops use one trip?
-
-**Runtime only.** Choose the query before dispatch, start independent reads together or express the decision in SQL. You can use `pgRelatedRows`, `pgAncestors` and `pgBulkInsert` directly. Use `pgProcedure` outside fusion for an existing audited procedure.
-
-**Compiler-assisted.** The compiler accepts the patterns below and rejects unsupported query paths. The 100-item limit applies to compiled input batches. Both approaches keep the default `maxRoundTrips: 1`.
-
-| Decision or repetition           | Supported shape                                                                                                                                          |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A request flag or mode           | Terminal `if`, ternary or non-fallthrough `switch`. Only the chosen query runs. Returning a literal can use zero trips.                                  |
-| Independent lookups by input key | A bounded `Promise.all(ids.map(...))` or `for...of` with one simple read per key. Up to 100 dense scalar inputs, in order. Prefer `ANY` for a large set. |
-| A row chooses a read             | A SQL-compatible test followed by two terminal plain PostgreSQL `SELECT` alternatives. Both must be safe to describe.                                    |
-| A row supplies a parameter       | A direct field, a choice between literals, a row count or supported numeric arithmetic in a raw query's values array.                                    |
-
-See [dynamic control flow](./docs/cross-await-fusion.md#dynamic-control-flow) and [bulk inserts and stored procedures](./docs/mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures). A replay annotation cannot make a row-dependent JavaScript loop, a dynamic SQL choice or an opaque conditional query safe during capture.
+Use [`singletrip-fusion`](./.agents/skills/singletrip-fusion/SKILL.md) to choose a runtime pattern and assess when compilation helps. Use [`singletrip-debug`](./.agents/skills/singletrip-debug/SKILL.md) to inspect a session and diagnose failures. Copy the desired folder from `node_modules/singletrip/.agents/skills/` into your project's `.agents/skills/` for discovery.
 
 ## Public Exports Summary
 

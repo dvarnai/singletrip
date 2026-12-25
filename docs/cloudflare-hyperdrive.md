@@ -28,7 +28,7 @@ Connection pooling, placement and query batching affect different parts of reque
 
 Cloudflare Workers forbid sharing open TCP sockets (`pg.Pool` / `pg.Client`) across distinct request invocations. `withHyperdriveSession` manages a strictly request-scoped pool and closes it in `finally`:
 
-- **Default `poolMax: 1`.** One fused statement needs one connection. Additional independent statements can queue. `npm run benchmark:reads` measures local PostgreSQL with optional timer delays. Check pool wait time, throughput, payload size and database CPU under real deployment load before choosing limits.
+- **Default `poolMax: 1`.** One runtime batch uses one statement and needs one connection. Additional independent statements can queue. `npm run benchmark:reads` measures local PostgreSQL with optional timer delays. Check pool wait time, throughput, payload size and database CPU under real deployment load before choosing limits.
   For long-lived Node.js servers, background workers, or Testcontainers suites where you manage your own `pg.Pool` outside Cloudflare, import from `singletrip/pg` (`createPgSession({ client: adaptNodePgPool(pool) })` or `withPgPoolSession`) or `singletrip/drizzle` (`createDrizzlePgSession` / `withDrizzlePgPoolSession`) without pulling in `singletrip/cloudflare`.
 
 ```ts
