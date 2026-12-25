@@ -30,7 +30,7 @@ export function registerAuthGuards(
   claims: { sessionId: string; userId: string; orgId: string },
   requiredRole?: "admin" | "editor",
 ): void {
-  // Evaluated first (_st_g0): if false, downstream guards & writes never execute
+  // A failed session check skips the remaining guards and prevents row changes.
   session.addContextGuard(
     "auth:session_active",
     session.db
@@ -92,13 +92,35 @@ The read callback runs while the guards are still being checked. With any contex
 
 ### Write Endpoints (`session.mutate`)
 
-[Opt-in write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) still rejects direct writes with pending context guards. Enabling `allowPreWriteSnapshotReads` cannot turn a read into an authorization check. A zero-row snapshot read still lets a sibling write run. Register checks before starting work. A guard added while writes are queued blocks dispatch. A verification already in flight cannot mark a newly registered or replaced guard as satisfied.
+**A write-only handler needs no preliminary `SELECT`.** Middleware can register auth guards with `session.addContextGuard` and the handler can go straight to `session.mutate({ steps })` on the same session. The session includes the pending checks even if the plan omits `guards`.
 
-Context guards registered via `session.addContextGuard` are automatically prepended ahead of `plan.guards` in `session.mutate({ guards, steps })`:
+For example, an administrator can rename the organization from the verified claims. The Drizzle step below limits the update to the organization checked by `registerAuthGuards`.
 
-- Context guards run **first** in the `CASE WHEN` chain (`_st_g0`, `_st_g1`, ...).
-- Route domain guards (e.g. `"domain:has_credits"`) run **only if** every auth guard succeeded.
-- All `INSERT` / `UPDATE` / `DELETE` steps run **only if** all auth + domain guards succeeded.
+```ts
+registerAuthGuards(session, claims, "admin"); // Middleware, 0 trips
+
+const outcome = await session.mutate({
+  steps: {
+    rename: session.step
+      .update(organizations)
+      .set({ name: newName })
+      .where(eq(organizations.id, claims.orgId))
+      .returning({ id: organizations.id }),
+  },
+});
+const { rename } = session.unwrap(outcome);
+```
+
+PostgreSQL checks the active session, then workspace access, then any route-specific `guards` in one statement. A failed check prevents the target row changes. The outcome contains `ok: false` and `failedGuards`, and `session.unwrap` throws `GuardRejectedError`. A successful check with no matching organization returns an empty `rename` array. Statement-level triggers can still run when zero rows change.
+
+| First operation after registering an auth guard                   | What happens                                                                                                                                                                                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Direct `session.db` write outside fusion                          | Rejected before dispatch, even with [both batching options](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads) enabled. No guard or write is sent.                                                                                              |
+| `session.mutate({ steps })`                                       | The session includes the auth guard and gates the write in one trip. For [raw steps](./mutations-and-guarded-ctes.md#orm-agnostic-raw--kysely-mutation-steps-pgrawstepfactory--pgsql), supply a `guarded` builder that applies the supplied predicate. |
+| Supported write in a [compiled workflow](./cross-await-fusion.md) | The compiler runtime includes the auth guard in the same trip. A failed context guard throws `GuardRejectedError`.                                                                                                                                     |
+| `session.verifyContextGuards()`                                   | The check spends one trip on its own. Check the outcome and budget another trip for a subsequent write.                                                                                                                                                |
+
+Register checks before starting work. A guard added while direct writes are queued blocks dispatch. A verification already in flight cannot mark a newly registered or replaced guard as satisfied.
 
 ### Mapping Failed Guards to HTTP Status Codes (`session.unwrap` & `defaultGuardFailureMapper`)
 

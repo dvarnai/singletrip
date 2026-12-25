@@ -2,39 +2,15 @@
 
 Batch small PostgreSQL queries from different services into one driver call. The default request budget is **one round trip**. A second unbudgeted call raises `RoundTripBudgetExceededError`, so a new sequential dependency is visible during development.
 
-## Do I need `session.mutate` or `@fused`?
-
-**For a check that must control a write in one round trip, use `session.mutate({ guards, steps })`.** It runs without a compiler and includes pending context guards. If the check fits directly in the write's `WHERE` clause and there are no pending guards, a single statement is enough. Experimental `@fused` can translate supported JavaScript checks into SQL guards, so `session.mutate` is optional inside a compiled workflow.
-
-| What you need                                                                 | What to use                                                                                                                                                                                   |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Independent reads with inputs already available                               | Start them together on one session, typically with `Promise.all`. Use `session.readWithGuards` if you also need named read checks.                                                            |
-| One write whose conditions fit in SQL                                         | Execute the statement directly, for example `UPDATE … WHERE … RETURNING …`. Pending context guards require a guarded plan or prior verification.                                              |
-| Independent writes that may commit or fail together                           | Opt in with `sessionOptions: { batchIndependentWrites: true }` and start eligible writes together on one session. By default each direct write uses its own trip.                             |
-| Independent reads of the pre-write state alongside writes                     | Set both `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions`. [See the one-trip example](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot). |
-| A read determines whether a write can run, or you need fixed group membership | Use `session.mutate({ guards, steps })` to declare the exact checks and writes together.                                                                                                      |
-| A later query depends on a previous result                                    | Use a join or subquery, or keep the sequential `await` calls with `@fused` or `"use singletrip"` and the compiler.                                                                            |
-
-**What does one snapshot mean?** Both [automatic write batches](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and `session.mutate` use one PostgreSQL statement. Sibling writes can run in either order. Use `UPDATE … RETURNING` to get the new value. A separate `SELECT` in the same statement would see the old table state. The write batching option alone rejects mixed windows. The separate snapshot opt-in lets you read that old state. An empty read result will still let the write run.
-
-The [runtime-only guide](./docs/eliminating-waterfalls.md) covers batching, joins and explicit mutation plans. These work without decorators or a compiler. Once a runtime read has returned, it has spent its trip. A later `session.mutate` call needs another.
-
-Choose [experimental compiler-assisted fusion](./docs/cross-await-fusion.md) when you want to keep supported **read → check → read or write** code. Use `@fused` or `"use singletrip"` and run the transform. It can turn checks into SQL guards and capture ordinary session writes in the same trip. Await the compiled workflow before starting unrelated queries on that session.
-
 ## Getting started
 
-Install `singletrip` as an ESM dependency. The package ships JavaScript and TypeScript declarations for all nine entrypoints. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
+Install `singletrip` in an ESM project. The PostgreSQL driver (`pg`) is included.
 
 ```sh
 npm install singletrip
-# Add the peers for the features you use
-npm install drizzle-orm@^0.45.0
-npm install --save-dev typescript@^5.7.2
 ```
 
-`pg` is included. Only `singletrip/drizzle` needs Drizzle. Install TypeScript wherever the compiler runs, including at runtime if you preload `singletrip/register`. The HTTP adapters work with your router and session factory.
-
-This **runtime-only** example starts both queries before awaiting either result. They can share one trip because they reach the same session in the same batching window.
+Reuse a connection pool across requests and create a SingleTrip session for each request. This example loads an organization and counts its deals. Both queries already have the ID they need, so they can start together.
 
 ```ts
 import pg from "pg";
@@ -60,6 +36,34 @@ export async function summary(orgId: string) {
   };
 }
 ```
+
+On success, `trips` is `1`. Both reads reached the same session before either result was awaited. Awaiting the organization first would spend the trip before the count started.
+
+### Optional dependencies
+
+```sh
+npm install drizzle-orm@^0.45.0  # For singletrip/drizzle
+npm install --save-dev typescript@^5.7.2  # For the experimental compiler
+```
+
+Install TypeScript as a runtime dependency if you preload `singletrip/register`. The package ships JavaScript and TypeScript declarations for all nine entrypoints. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
+
+## Choosing a query pattern
+
+| What you need                                                 | How to do it in one trip                                                                                                                               |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Independent reads                                             | Start them together on the same session. Use `session.readWithGuards` for named read checks.                                                           |
+| One write with no pending guards                              | Issue it directly. Put conditions in `WHERE` and use `RETURNING` for changed values.                                                                   |
+| An auth check that controls a write, or a fixed set of writes | Use `session.mutate({ steps })`. It includes pending context guards. Add `guards` for route-specific checks.                                           |
+| Independent writes that may commit or fail together           | Enable [`batchIndependentWrites`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.   |
+| Independent reads of the pre-write state alongside writes     | Also enable [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot). An empty read result still allows the write. |
+| A later query needs an earlier result                         | Use a join or subquery, or compile a supported sequence of `await` calls with experimental `@fused`.                                                   |
+
+**If middleware registered an auth guard and the handler only writes**, call `session.mutate({ steps })` on that session. The guard and write share one statement. No preliminary `SELECT` is needed. A direct write outside fusion fails before dispatch while the guard is pending, even with both batching options enabled. [See the write-only example](./docs/auth-and-middleware.md#write-endpoints-sessionmutate).
+
+The [runtime guide](./docs/eliminating-waterfalls.md) covers these patterns without a compiler. [Experimental fusion](./docs/cross-await-fusion.md) can translate supported JavaScript checks into SQL guards and capture ordinary session writes, so `session.mutate` is optional inside a compiled workflow. Await the workflow before starting unrelated queries on its session.
+
+Both automatic write batches and `session.mutate` use [one PostgreSQL snapshot](./docs/mutations-and-guarded-ctes.md#postgresql-cte-snapshot-rules). Sibling writes can run in either order. A sibling `SELECT` sees the old table state. Use `RETURNING` for the changed values.
 
 ## When batching pays off
 
