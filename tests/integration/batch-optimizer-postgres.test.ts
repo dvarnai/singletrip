@@ -412,6 +412,38 @@ describe("Batch & CTE Query Optimizer Integration (Docker PostgreSQL 16 + EXPLAI
     expect(unoptPartitionsScanned).toBe(4);
   });
 
+  it("omits unvalidated, deferred, and incompatible foreign keys from optimizer metadata", async () => {
+    const pool = requirePool();
+    await pool.query(`
+      CREATE SCHEMA metadata_cases;
+      CREATE TABLE metadata_cases.parent (
+        tenant bigint NOT NULL, id uuid PRIMARY KEY, UNIQUE (tenant, id)
+      );
+      CREATE TABLE metadata_cases.child (
+        tenant bigint NOT NULL, id uuid NOT NULL, optional text, region smallint NOT NULL,
+        FOREIGN KEY (region, id) REFERENCES metadata_cases.parent (tenant, id),
+        FOREIGN KEY (tenant, id) REFERENCES metadata_cases.parent (tenant, id) DEFERRABLE
+      );
+      ALTER TABLE metadata_cases.child ADD CONSTRAINT pending_check
+        FOREIGN KEY (tenant, id) REFERENCES metadata_cases.parent (tenant, id) NOT VALID;
+    `);
+    const introspect = () =>
+      introspectPgSchemaMetadata(adaptNodePgPool(pool), "metadata_cases");
+    const pending = await introspect();
+    expect(pending.child?.notNullColumns).toEqual(["tenant", "id", "region"]);
+    expect(pending.child?.compositeForeignKeys).toBeUndefined();
+    await pool.query(
+      "ALTER TABLE metadata_cases.child VALIDATE CONSTRAINT pending_check",
+    );
+    expect((await introspect()).child?.compositeForeignKeys).toEqual([
+      {
+        columns: ["tenant", "id"],
+        referencedTable: "parent",
+        referencedColumns: ["tenant", "id"],
+      },
+    ]);
+  });
+
   it("works 100% Drizzle-free for Kysely & raw pg via generic SchemaMetadataProvider / introspectPgSchemaMetadata(pool)", async () => {
     const catalogMeta = await introspectPgSchemaMetadata(adaptNodePgPool(requirePool()));
     expect(catalogMeta.organizations?.primaryKey).toEqual(["id"]);

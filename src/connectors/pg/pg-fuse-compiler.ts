@@ -3,6 +3,7 @@ import { validateCteParameter } from "../../core/nested-inputs.ts";
 import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
 import type { FuseGuardEntry } from "../../core/types/fuse-guard-entry.ts";
 import type { FuseStepEntry } from "../../core/types/fuse-step-entry.ts";
+import type { PlanReporter } from "../../core/types/plan-reporter.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import { propagateCompositeKeyPredicates } from "./pg-composite-fk-pushdown.ts";
 import { branchCte, PgFlowExpression } from "./pg-flow-expression.ts";
@@ -206,6 +207,34 @@ function projectStep(
 }
 
 export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPayload {
+  return buildPgFusePlan(plan);
+}
+
+function reportPushdown(
+  plan: UnifiedFusePlanSpec,
+  steps: readonly FuseStepEntry[],
+  report: PlanReporter,
+): void {
+  // The optimizer retains each original payload unless it actually added
+  // a predicate. Use step positions, independently of interleaved guards.
+  const emitted = new Set(
+    plan.sequence.filter((item) => item.type === "step").map((item) => item.id),
+  );
+  const targets: number[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (step.payload !== plan.steps[index]?.payload && emitted.has(step.id)) {
+      targets.push(index);
+    }
+  }
+  if (targets.length) {
+    report("predicate-pushdown", targets);
+  }
+}
+
+export function buildPgFusePlan(
+  plan: UnifiedFusePlanSpec,
+  reportPlan?: PlanReporter,
+): CompiledQueryPayload {
   const outParams: unknown[] = [];
   const optimizedSteps = propagateCompositeKeyPredicates(
     plan.steps,
@@ -302,6 +331,9 @@ export function compilePgFusePlan(plan: UnifiedFusePlanSpec): CompiledQueryPaylo
     ...stepSelects,
   ].join(", ");
 
+  if (reportPlan && optimizedSteps !== plan.steps) {
+    reportPushdown(plan, optimizedSteps, reportPlan);
+  }
   return {
     sql: `${commentPrefix}WITH ${ctes.join(", ")} SELECT ${selectTail}`,
     params: outParams,

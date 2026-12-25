@@ -7,7 +7,7 @@ import {
   RoundTripBudgetExceededError,
   unwrapGuardedOutcome,
 } from "singletrip";
-import type { ManagedSession, SessionMetrics } from "singletrip";
+import type { ExecutionAttempt, ManagedSession, SessionMetrics } from "singletrip";
 import { openHyperdriveSession, withHyperdriveSession } from "singletrip/cloudflare";
 import {
   createPgSession,
@@ -21,6 +21,7 @@ import type { PgDriverClient, PgQueryResult, PgSingleTripSession } from "singlet
 import { renameOrganization } from "./automaticGuard.mjs";
 import { loadWorkspace } from "./guardedReads.mjs";
 import { recordEvents } from "./independentWrites.mjs";
+import { inspectProjects } from "./inspector.mjs";
 import { summary } from "./quickstart.mjs";
 import { adjustStock } from "./snapshot.mjs";
 
@@ -31,6 +32,25 @@ const loadSummary: (orgId: string) => Promise<{
   trips: number;
 }> = summary;
 assert.equal(typeof loadSummary, "function");
+
+let observedQueries = 0;
+const inspected = createPgSession({
+  client: {
+    query() {
+      observedQueries++;
+      return Promise.resolve({ rows: [] });
+    },
+  },
+});
+const observed: ExecutionAttempt[] = [];
+await inspectProjects(inspected, generateUuidV7(), (plan) =>
+  observed.push(...plan.attempts),
+);
+assert.equal(observedQueries, 1);
+assert.deepEqual(observed[0]?.optimizations, [
+  { kind: "deduplication", operations: [0, 1] },
+]);
+assert.equal(observed[0]?.operations[0]?.label, "select:projects");
 
 let writeCalls = 0;
 const recorded = await recordEvents(
@@ -77,6 +97,7 @@ const workspace = createPgSession({
 });
 await assert.rejects(loadWorkspace(workspace, userId, id), GuardRejectedError);
 assert.equal(workspace.metrics().roundTripsUsed, 1);
+assert.equal(workspace.inspectPlan().attempts[0]?.diagnostic?.code, "guard_rejected");
 assert.deepEqual(workspace.metrics().history[0]?.labels, [
   "guard:auth:workspace_access",
   "select:organizations",

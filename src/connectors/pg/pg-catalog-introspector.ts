@@ -6,7 +6,11 @@ const INTROSPECT_COLUMNS_AND_CONSTRAINTS_SQL = `
   WITH table_cols AS (
     SELECT
       c.relname AS table_name,
-      array_agg(a.attname::text ORDER BY a.attnum) AS columns
+      array_agg(a.attname::text ORDER BY a.attnum) AS columns,
+      COALESCE(
+        array_agg(a.attname::text ORDER BY a.attnum) FILTER (WHERE a.attnotnull),
+        ARRAY[]::text[]
+      ) AS not_null_columns
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_attribute a ON a.attrelid = c.oid
@@ -42,10 +46,24 @@ const INTROSPECT_COLUMNS_AND_CONSTRAINTS_SQL = `
     LEFT JOIN pg_class ref_c ON ref_c.oid = con.confrelid
     WHERE n.nspname = $1
       AND con.contype IN ('p', 'u', 'f')
+      AND con.convalidated
+      AND NOT con.condeferrable
+      AND (NOT c.relhassubclass OR c.relkind = 'p')
+      AND (con.contype <> 'f' OR (
+        ref_c.relnamespace = c.relnamespace
+        AND NOT EXISTS (
+          SELECT 1
+          FROM unnest(con.conkey, con.confkey) AS k(local_num, ref_num)
+          JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.local_num
+          JOIN pg_attribute r ON r.attrelid = con.confrelid AND r.attnum = k.ref_num
+          WHERE a.atttypid <> r.atttypid OR a.attcollation <> r.attcollation
+        )
+      ))
   )
   SELECT
     tc.table_name,
     tc.columns,
+    tc.not_null_columns,
     COALESCE(
       json_agg(
         json_build_object(
@@ -59,7 +77,7 @@ const INTROSPECT_COLUMNS_AND_CONSTRAINTS_SQL = `
     ) AS constraints
   FROM table_cols tc
   LEFT JOIN table_constraints tcon ON tcon.table_name = tc.table_name
-  GROUP BY tc.table_name, tc.columns
+  GROUP BY tc.table_name, tc.columns, tc.not_null_columns
 `;
 
 export async function introspectPgSchemaMetadata(
@@ -77,6 +95,7 @@ export async function introspectPgSchemaMetadata(
     const row = rawRow as {
       readonly table_name: string;
       readonly columns: readonly string[];
+      readonly not_null_columns?: readonly string[];
       readonly constraints:
         | string
         | readonly {
@@ -124,6 +143,7 @@ export async function introspectPgSchemaMetadata(
       tableName: row.table_name,
       primaryKey,
       columns: row.columns,
+      ...(row.not_null_columns ? { notNullColumns: row.not_null_columns } : {}),
       ...(uniqueColumns.length > 0 ? { uniqueColumns } : {}),
       ...(compositeForeignKeys.length > 0 ? { compositeForeignKeys } : {}),
     };

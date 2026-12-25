@@ -1,10 +1,15 @@
 import type { RoundTripRecord } from "../types/round-trip-record.ts";
+import { budgetExceeded } from "./query-error-guidance.ts";
 
 export class RoundTripBudgetExceededError extends Error {
   public readonly maxRoundTrips: number;
   public readonly roundTripsUsed: number;
   public readonly attemptedLabels: readonly string[];
   public readonly history: readonly RoundTripRecord[];
+
+  public get hint(): string {
+    return budgetExceeded.hint;
+  }
 
   public constructor(options: {
     readonly maxRoundTrips: number;

@@ -1,9 +1,11 @@
 import { getBudgetScopes, runWithBudgetScope } from "./ambient-fuse-storage.ts";
 import { RoundTripBudgetExceededError } from "./errors/round-trip-budget-exceeded-error.ts";
+import { ExecutionHistory } from "./execution-history.ts";
 import type { RoundTripRecord } from "./types/round-trip-record.ts";
 import type { SessionMetrics } from "./types/session-metrics.ts";
 
 export class RoundTripBudgetTracker {
+  public readonly plans = new ExecutionHistory();
   private readonly history: RoundTripRecord[] = [];
   private remainingBaseTrips: number;
   private roundTripsUsed = 0;
@@ -92,7 +94,7 @@ export class RoundTripBudgetTracker {
     statementCount: number,
     labels: readonly string[],
     logicalCount?: number,
-  ): void {
+  ): number {
     const effectiveReason = this.claimTrip(labels);
     const effectiveLogical = logicalCount ?? statementCount;
     this.roundTripsUsed += 1;
@@ -108,6 +110,7 @@ export class RoundTripBudgetTracker {
       labels,
       ...(effectiveReason ? { allowanceReason: effectiveReason } : {}),
     });
+    return this.roundTripsUsed;
   }
 
   public recordDeduplicatedLogicalOnly(savedCount: number): void {

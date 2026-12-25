@@ -3,6 +3,7 @@ import type { BatchOptimizerOptions } from "../../core/types/batch-optimizer-opt
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
 import { quotePgIdent } from "./pg-fuse-guard-compiler.ts";
+import type { PgReadPlanReporter } from "./pg-read-plan-reporter.ts";
 import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
 import { pgTextTypes } from "./pg-text-rows.ts";
 import type { CoalescedPkBatchPlan } from "./types/coalesced-pk-batch-plan.ts";
@@ -278,6 +279,13 @@ function buildTableGroupDemuxer(
 export function planPkPointLookupCoalescing(
   items: readonly ReadBatchItem[],
 ): CoalescedPkBatchPlan | null {
+  return planPgLookups(items);
+}
+
+export function planPgLookups(
+  items: readonly ReadBatchItem[],
+  reporter?: PgReadPlanReporter,
+): CoalescedPkBatchPlan | null {
   if (items.length < 2) {
     return null;
   }
@@ -315,6 +323,7 @@ export function planPkPointLookupCoalescing(
         absorbedIndices.add(member.originalIndex);
       }
       reducedItems.push(built.mergedItem);
+      reporter?.addInput(grp.members.map((member) => member.originalIndex));
       savedPhysicalQueries += built.savedCount;
       groupDemuxers.push({
         reducedIndex: built.reducedIndex,
@@ -339,6 +348,7 @@ export function planPkPointLookupCoalescing(
         reducedIndex: reducedItems.length,
       });
       reducedItems.push(item);
+      reporter?.addInput([idx]);
     }
   }
 

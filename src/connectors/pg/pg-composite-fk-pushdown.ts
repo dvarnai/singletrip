@@ -1,234 +1,190 @@
 import { isCteColumnToken } from "../../core/symbolic-cte-proxy.ts";
-import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
 import type { CompositeForeignKeyMetadata } from "../../core/types/composite-foreign-key-metadata.ts";
 import type { FuseStepEntry } from "../../core/types/fuse-step-entry.ts";
 import type { TableOptimizerMetadata } from "../../core/types/table-optimizer-metadata.ts";
-import { camelToSnakeCase, quotePgIdent } from "./pg-fuse-guard-compiler.ts";
-import { stripPgCommentsAndLiterals } from "./pg-parameter-rewriter.ts";
+import { quotePgIdent, resolveStepSqlColumn } from "./pg-fuse-guard-compiler.ts";
 import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
-import { injectPgWriteGuardPredicate } from "./pg-write-guard-injector.ts";
+import { scanTopLevelKeywords } from "./pg-sql-scanner.ts";
 import type { SimplePgSelectAst } from "./types/simple-pg-select-ast.ts";
 
-function resolveSourceSqlColumn(
-  sourceStep: FuseStepEntry | undefined,
-  jsProp: string,
-  columnNameResolver: ((prop: string) => string) | undefined,
-): string {
-  const mapped = sourceStep?.fieldToColumnMap?.[jsProp];
-  if (mapped) {
-    return mapped;
-  }
-  if (columnNameResolver) {
-    return columnNameResolver(jsProp);
-  }
-  if (
-    sourceStep &&
-    /[A-Z]/u.test(jsProp) &&
-    !sourceStep.payload.sql.includes(`"${jsProp}"`)
-  ) {
-    const snake = camelToSnakeCase(jsProp);
-    if (
-      sourceStep.payload.sql.includes(snake) ||
-      /\bselect\s+\*/iu.test(sourceStep.payload.sql)
-    ) {
-      return snake;
-    }
-  }
-  return jsProp;
+// MATCH SIMPLE permits a child row to bypass the entire constraint if even
+// one component is NULL. All components must participate in the enforced FK.
+function isMandatory(fk: CompositeForeignKeyMetadata, child: TableOptimizerMetadata) {
+  return (
+    fk.columns.length >= 2 &&
+    fk.columns.length === fk.referencedColumns.length &&
+    new Set(fk.columns).size === fk.columns.length &&
+    new Set(fk.referencedColumns).size === fk.columns.length &&
+    fk.columns.every(
+      (column) =>
+        child.primaryKey.includes(column) || child.notNullColumns?.includes(column),
+    )
+  );
 }
 
-function appendEqualityPredicateToSelect(
-  sqlText: string,
-  tableAlias: string,
-  columnName: string,
-  paramSlot: number,
-): string {
-  const pred = `${quotePgIdent(tableAlias)}.${quotePgIdent(columnName)} = $${String(paramSlot)}`;
-  const limitMatch = /\s+LIMIT\s+(?:\$\d+|\d+)\s*;?\s*$/iu.exec(sqlText);
-  if (limitMatch) {
-    const head = sqlText.slice(0, limitMatch.index);
-    const tail = sqlText.slice(limitMatch.index);
-    return /\bWHERE\b/iu.test(head)
-      ? `${head} AND ${pred}${tail}`
-      : `${head} WHERE ${pred}${tail}`;
-  }
-  return /\bWHERE\b/iu.test(sqlText)
-    ? `${sqlText} AND ${pred}`
-    : `${sqlText} WHERE ${pred}`;
+function isConstant(value: unknown): value is string | number | boolean | bigint {
+  // Avoid rebinding arbitrary objects with driver-specific serialization hooks.
+  return (
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
 }
 
-function findMatchingReferencedStepId(options: {
-  readonly fk: CompositeForeignKeyMetadata;
-  readonly ast: SimplePgSelectAst;
-  readonly params: readonly unknown[];
-  readonly tableByStepId: ReadonlyMap<string, string>;
-  readonly stepById: ReadonlyMap<string, FuseStepEntry>;
-  readonly columnNameResolver: ((prop: string) => string) | undefined;
-}): string | undefined {
-  if (
-    options.fk.columns.length < 2 ||
-    options.fk.columns.length !== options.fk.referencedColumns.length
+function appendPredicates(
+  sql: string,
+  ast: SimplePgSelectAst,
+  predicates: readonly string[],
+): string {
+  // A matched scalar key already proves that the child has a WHERE clause.
+  const limit = ast.hasLimitOne
+    ? scanTopLevelKeywords(sql).find((token) => token.word === "LIMIT")?.start
+    : undefined;
+  const head = sql
+    .slice(0, limit)
+    .replace(/(?:;\s*)+$/u, "")
+    .trimEnd();
+  const tail = sql.slice(head.length);
+  const space = limit === head.length ? " " : "";
+  return `${head} AND ${predicates.join(" AND ")}${space}${tail}`;
+}
+
+class ReadConstraints {
+  public readonly step: FuseStepEntry;
+  public readonly ast: SimplePgSelectAst;
+  public readonly table: TableOptimizerMetadata;
+  public readonly bindings: Map<string, unknown>;
+
+  public constructor(
+    step: FuseStepEntry,
+    ast: SimplePgSelectAst,
+    table: TableOptimizerMetadata,
+    bindings: Map<string, unknown>,
   ) {
+    this.step = step;
+    this.ast = ast;
+    this.table = table;
+    this.bindings = bindings;
+  }
+
+  public projectedColumn(
+    property: string,
+    resolver: ((prop: string) => string) | undefined,
+  ): string | undefined {
+    // Match the exact output name used by the CTE compiler, then trace that
+    // output back to its physical column (e.g. related_id AS id is not id).
+    const alias = resolveStepSqlColumn(this.step, property, resolver);
+    return this.ast.selectAll
+      ? alias
+      : this.ast.columns.find((column) => column.outputAlias === alias)?.columnName;
+  }
+
+  public identifiesRow(columns: ReadonlySet<string>): boolean {
+    const keys = [this.table.primaryKey, ...(this.table.uniqueColumns ?? [])];
+    return keys.some(
+      (key) => key.length > 0 && key.every((column) => columns.has(column)),
+    );
+  }
+}
+
+function analyzeRead(
+  step: FuseStepEntry,
+  metadata: Readonly<Record<string, TableOptimizerMetadata>>,
+): ReadConstraints | undefined {
+  if (step.kind !== "read") {
+    // A parameter in SET, RETURNING, or an arbitrary expression says nothing
+    // about which rows the write targets. Leave all writes untouched.
     return undefined;
   }
-  for (const [colIdx, localCol] of options.fk.columns.entries()) {
-    const refCol = options.fk.referencedColumns[colIdx];
-    const conj = options.ast.conjuncts.find(
-      (c) => c.operator === "=" && c.columnName === localCol,
-    );
-    if (!conj || !refCol) {
+  const ast = parseOptimizablePgSelect(step.payload.sql, step.payload.params);
+  const table = ast && metadata[ast.tableName];
+  if (!ast || table?.tableName !== ast.tableName) {
+    return undefined;
+  }
+  const bindings = new Map<string, unknown>();
+  for (const predicate of ast.conjuncts) {
+    const slot = predicate.paramIndices[0];
+    if (predicate.operator !== "=" || !slot || bindings.has(predicate.columnName)) {
+      return undefined;
+    }
+    bindings.set(predicate.columnName, step.payload.params[slot - 1]);
+  }
+  return new ReadConstraints(step, ast, table, bindings);
+}
+
+function referencedRow(
+  fk: CompositeForeignKeyMetadata,
+  child: ReadConstraints,
+  reads: ReadonlyMap<string, ReadConstraints>,
+  resolver: ((prop: string) => string) | undefined,
+): ReadConstraints | undefined {
+  let parent: ReadConstraints | undefined;
+  const mappedColumns = new Set<string>();
+  for (const [index, column] of fk.columns.entries()) {
+    const token = child.bindings.get(column);
+    if (!isCteColumnToken(token)) {
       continue;
     }
-    const paramVal = options.params[(conj.paramIndices[0] ?? 1) - 1];
+    const source = reads.get(token.stepId);
+    const property = token.propertyPath[0];
+    const referenced = fk.referencedColumns[index];
     if (
-      isCteColumnToken(paramVal) &&
-      paramVal.__singletripCteToken === "scalar" &&
-      options.tableByStepId.get(paramVal.stepId) === options.fk.referencedTable
+      !source ||
+      (parent && parent !== source) ||
+      source.table.tableName !== fk.referencedTable ||
+      token.__singletripCteToken !== "scalar" ||
+      token.propertyPath.length !== 1 ||
+      !property ||
+      !referenced ||
+      source.projectedColumn(property, resolver) !== referenced
     ) {
-      const tokenSqlCol = resolveSourceSqlColumn(
-        options.stepById.get(paramVal.stepId),
-        paramVal.propertyPath[0] ?? "",
-        options.columnNameResolver,
-      );
-      if (tokenSqlCol === refCol) {
-        return paramVal.stepId;
-      }
+      return undefined;
     }
+    mappedColumns.add(referenced);
+    parent = source;
   }
-  return undefined;
+  // With only UNIQUE(tenant, sku), sku alone can point at a different
+  // tenant's parent. Require an independent key in the mapped columns.
+  return parent?.identifiesRow(mappedColumns) ? parent : undefined;
 }
 
-function propagateOntoReadStep(options: {
-  readonly step: FuseStepEntry;
-  readonly schemaMetadata: Readonly<Record<string, TableOptimizerMetadata>>;
-  readonly columnNameResolver: ((prop: string) => string) | undefined;
-  readonly stepById: ReadonlyMap<string, FuseStepEntry>;
-  readonly tableByStepId: Map<string, string>;
-  readonly knownEqualities: Map<string, unknown>;
-}): CompiledQueryPayload {
-  let payload = options.step.payload;
-  const ast = parseOptimizablePgSelect(payload.sql, payload.params);
-  if (!ast) {
-    return payload;
-  }
-
-  options.tableByStepId.set(options.step.id, ast.tableName);
-  const existingEqCols = new Set(ast.conjuncts.map((c) => c.columnName));
-
-  for (const conj of ast.conjuncts) {
-    if (conj.operator === "=") {
-      const val = payload.params[(conj.paramIndices[0] ?? 1) - 1];
-      if (!isCteColumnToken(val) && val !== undefined && val !== null) {
-        options.knownEqualities.set(`${options.step.id}.${conj.columnName}`, val);
-      }
-    }
-  }
-
-  const fks = options.schemaMetadata[ast.tableName]?.compositeForeignKeys;
-  if (!fks) {
-    return payload;
-  }
-
-  for (const fk of fks) {
-    const matchedRefStepId = findMatchingReferencedStepId({
-      fk,
-      ast,
-      params: payload.params,
-      tableByStepId: options.tableByStepId,
-      stepById: options.stepById,
-      columnNameResolver: options.columnNameResolver,
-    });
-    if (!matchedRefStepId) {
+function propagateOntoRead(
+  child: ReadConstraints,
+  reads: ReadonlyMap<string, ReadConstraints>,
+  resolver: ((prop: string) => string) | undefined,
+): FuseStepEntry {
+  const { step, ast, table } = child;
+  const predicates: string[] = [];
+  const values: unknown[] = [];
+  for (const fk of table.compositeForeignKeys ?? []) {
+    if (!isMandatory(fk, table)) {
       continue;
     }
-    for (const [colIdx, localCol] of fk.columns.entries()) {
-      const refCol = fk.referencedColumns[colIdx];
-      if (!localCol || !refCol || existingEqCols.has(localCol)) {
+    const parent = referencedRow(fk, child, reads, resolver);
+    if (!parent) {
+      continue;
+    }
+    for (const [index, column] of fk.columns.entries()) {
+      const referenced = fk.referencedColumns[index];
+      const value = referenced ? parent.bindings.get(referenced) : undefined;
+      if (!column || child.bindings.has(column) || !isConstant(value)) {
         continue;
       }
-      const propagatedValue = options.knownEqualities.get(
-        `${matchedRefStepId}.${refCol}`,
+      values.push(value);
+      const slot = step.payload.params.length + values.length;
+      predicates.push(
+        `${quotePgIdent(ast.tableAlias)}.${quotePgIdent(column)} = $${String(slot)}`,
       );
-      if (propagatedValue !== undefined) {
-        const newParams = [...payload.params, propagatedValue];
-        const newSql = appendEqualityPredicateToSelect(
-          payload.sql,
-          ast.tableAlias,
-          localCol,
-          newParams.length,
-        );
-        payload = { sql: newSql, params: newParams };
-        existingEqCols.add(localCol);
-        options.knownEqualities.set(`${options.step.id}.${localCol}`, propagatedValue);
-      }
+      child.bindings.set(column, value);
     }
   }
-  return payload;
-}
-
-function sqlAlreadyMentionsColumn(sqlWithoutLiterals: string, colName: string): boolean {
-  const escaped = colName.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const pattern = new RegExp(`(?:"${escaped}"|\\b${escaped}\\b)`, "iu");
-  return pattern.test(sqlWithoutLiterals);
-}
-
-function extractWriteTableAndAlias(
-  sqlText: string,
-): { readonly tableName: string; readonly tableAlias: string } | null {
-  const match =
-    /^\s*(?:update|delete\s+from)\s+(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|(?!(?:SET|WHERE|USING|FROM|RETURNING)\b)([A-Za-z_][A-Za-z0-9_]*)))?/iu.exec(
-      sqlText,
-    );
-  const tableName = match?.[1] ?? match?.[2]?.toLowerCase();
-  if (!tableName) {
-    return null;
+  if (!predicates.length) {
+    return step;
   }
-  const tableAlias = match?.[3] ?? match?.[4]?.toLowerCase() ?? tableName;
-  return { tableName, tableAlias };
-}
-
-function propagateOntoWriteStep(options: {
-  readonly step: FuseStepEntry;
-  readonly schemaMetadata: Readonly<Record<string, TableOptimizerMetadata>>;
-  readonly tableByStepId: ReadonlyMap<string, string>;
-  readonly knownEqualities: ReadonlyMap<string, unknown>;
-}): CompiledQueryPayload {
-  let payload = options.step.payload;
-  const target = extractWriteTableAndAlias(payload.sql);
-  const fks = target
-    ? options.schemaMetadata[target.tableName]?.compositeForeignKeys
-    : undefined;
-  if (!target || !fks) {
-    return payload;
-  }
-
-  for (const fk of fks) {
-    for (const paramVal of payload.params) {
-      if (
-        !isCteColumnToken(paramVal) ||
-        options.tableByStepId.get(paramVal.stepId) !== fk.referencedTable
-      ) {
-        continue;
-      }
-      for (const [colIdx, localCol] of fk.columns.entries()) {
-        const refCol = fk.referencedColumns[colIdx];
-        const stripped = stripPgCommentsAndLiterals(payload.sql);
-        if (!localCol || !refCol || sqlAlreadyMentionsColumn(stripped, localCol)) {
-          continue;
-        }
-        const propagated = options.knownEqualities.get(`${paramVal.stepId}.${refCol}`);
-        if (propagated !== undefined) {
-          const newParams = [...payload.params, propagated];
-          const newSql = injectPgWriteGuardPredicate(
-            payload.sql,
-            `${quotePgIdent(target.tableAlias)}.${quotePgIdent(localCol)} = $${String(newParams.length)}`,
-          );
-          payload = { sql: newSql, params: newParams };
-        }
-      }
-    }
-  }
-  return payload;
+  const sql = appendPredicates(step.payload.sql, ast, predicates);
+  const params = [...step.payload.params, ...values];
+  return { ...step, payload: { sql, params } };
 }
 
 export function propagateCompositeKeyPredicates(
@@ -240,31 +196,14 @@ export function propagateCompositeKeyPredicates(
   if (!enabled || !schemaMetadata || steps.length < 2) {
     return steps;
   }
-
-  const stepById = new Map<string, FuseStepEntry>();
-  const tableByStepId = new Map<string, string>();
-  const knownEqualities = new Map<string, unknown>();
-
+  const reads = new Map<string, ReadConstraints>();
   return steps.map((step) => {
-    const newPayload =
-      step.kind === "read"
-        ? propagateOntoReadStep({
-            step,
-            schemaMetadata,
-            columnNameResolver,
-            stepById,
-            tableByStepId,
-            knownEqualities,
-          })
-        : propagateOntoWriteStep({
-            step,
-            schemaMetadata,
-            tableByStepId,
-            knownEqualities,
-          });
-
-    const updated = newPayload === step.payload ? step : { ...step, payload: newPayload };
-    stepById.set(updated.id, updated);
-    return updated;
+    const read = analyzeRead(step, schemaMetadata);
+    if (!read) {
+      return step;
+    }
+    const result = propagateOntoRead(read, reads, columnNameResolver);
+    reads.set(step.id, read);
+    return result;
   });
 }

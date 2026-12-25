@@ -1,5 +1,16 @@
 # `singletrip` Error Resolution Playbook
 
+## Read the refusal
+
+Use the last relevant `session.inspectPlan().attempts` entry and the typed error's `hint`. A build rejection has a source location and may have no runtime attempt. A budget refusal has `trip: null`. Preserve the one-trip default. Avoid logging application labels, driver messages and parameters externally.
+
+- `budget_exceeded` means a new dispatch needs an allowance. Look for an earlier await or a different budget scope.
+- `guards_changed` calls for stable checks registered before work starts. `guard_rejected` requires checking access or business preconditions.
+- `mixed_read_write` and `guarded_callback_write` require a decision about dependencies. Checks that authorize a write must gate it in SQL.
+- `overlapping_writes` requires independent targets or a combined set-based statement. `batch_too_large` requires a smaller group or a set-based rewrite.
+- `query_failed` can follow a driver or decoder error. Verify write state before retrying.
+- A missing `guard-read-reuse` is expected with extra conditions and no full primary-key proof. `LIMIT 1` can pick the wrong candidate. A missing `predicate-pushdown` is expected for writes, nullable composite foreign keys or mappings that cannot uniquely identify a parent. Never invent metadata to enable a pass.
+
 ## Automatic read guards
 
 1. Confirm middleware and every ORM or repository use the same request session. Registration costs zero trips. One supported read or read batch automatically checks pending guards once in its statement. A new dispatch rechecks them unless eager verification has satisfied them.

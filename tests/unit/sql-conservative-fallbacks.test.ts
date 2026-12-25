@@ -343,6 +343,11 @@ describe("Conservative SQL Fallbacks: Parser, Pass 1-4 Optimizers, & Write-Guard
       const envelope = compilePgReadEnvelope([
         {
           label: "guard:aliased",
+          driverOptions: {
+            singletripSchemaMetadata: {
+              members: { tableName: "members", primaryKey: ["id"] },
+            },
+          },
           payload: {
             sql: 'SELECT 1 FROM "members" WHERE "id" = $1 AND "role" = $2',
             params: ["m-1", "admin"],
@@ -504,12 +509,17 @@ describe("Conservative SQL Fallbacks: Parser, Pass 1-4 Optimizers, & Write-Guard
   });
 
   describe("Pass 4 & Write-Guard Injector edge cases", () => {
-    it("pushes composite FK predicates before LIMIT 1 on aliased SELECTs and onto aliased UPDATEs while ignoring string literals", () => {
+    it("pushes before LIMIT 1 on aliased reads and leaves writes unchanged", () => {
       const schemaMeta: Record<string, TableOptimizerMetadata> = {
-        deals: { tableName: "deals", primaryKey: ["org_id", "id"] },
+        deals: {
+          tableName: "deals",
+          primaryKey: ["org_id", "id"],
+          uniqueColumns: [["id"]],
+        },
         deal_events: {
           tableName: "deal_events",
           primaryKey: ["org_id", "id"],
+          notNullColumns: ["deal_id"],
           compositeForeignKeys: [
             {
               columns: ["org_id", "deal_id"],
@@ -539,7 +549,7 @@ describe("Conservative SQL Fallbacks: Parser, Pass 1-4 Optimizers, & Write-Guard
             kind: "read",
             label: "read-event",
             payload: {
-              sql: 'SELECT "e"."id" FROM "deal_events" AS "e" WHERE "e"."deal_id" = $1 LIMIT 1',
+              sql: 'SELECT "e"."id" FROM "deal_events" AS "e" WHERE "e"."deal_id" = $1 LIMIT 1;',
               params: [createCteColumnToken("_st_r0", ["id"], "scalar")],
             },
             resultMode: "object",
@@ -566,15 +576,14 @@ describe("Conservative SQL Fallbacks: Parser, Pass 1-4 Optimizers, & Write-Guard
 
       // Inserted BEFORE `LIMIT 1` using alias `"e"`!
       expect(steps[1]?.payload.sql).toBe(
-        'SELECT "e"."id" FROM "deal_events" AS "e" WHERE "e"."deal_id" = $1 AND "e"."org_id" = $2 LIMIT 1',
+        'SELECT "e"."id" FROM "deal_events" AS "e" WHERE "e"."deal_id" = $1 AND "e"."org_id" = $2 LIMIT 1;',
       );
       expect(steps[1]?.payload.params[1]).toBe("org-9");
 
-      // Ignored '"org_id"' inside string literal and pushed `"ev"."org_id" = $2` BEFORE `RETURNING`!
-      expect(steps[2]?.payload.sql).toContain(
-        'WHERE ("ev"."deal_id" = $1) AND "ev"."org_id" = $2 RETURNING "ev"."id"',
+      expect(steps[2]?.payload.sql).toBe(
+        `UPDATE "deal_events" AS "ev" SET "note" = 'mentions "org_id" in literal' WHERE "ev"."deal_id" = $1 RETURNING "ev"."id"`,
       );
-      expect(steps[2]?.payload.params[1]).toBe("org-9");
+      expect(steps[2]?.payload.params).toHaveLength(1);
     });
 
     it("injects write guards safely across DEFAULT VALUES, all-DEFAULT tuples, multi-row VALUES, complex INSERT...SELECT, and tricky literals", () => {

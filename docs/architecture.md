@@ -31,6 +31,8 @@ The package gate installs a tarball into an independent consumer. It checks appl
 
 ## Following a request
 
+For the application-level rules see the [session contract](./semantic-contract.md). A repository can depend on `QuerySession<TSession>` without wrapping the session or creating a second coordinator. The [complexity audit](./complexity-audit.md) records why the dispatch paths are separate.
+
 | Path               | Where to start                                                                                                                             | What to verify                                                                        |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | Concurrent reads   | `SingleTripPgClient.query` → `SingleTripCoordinator.enqueueRead` → `executeOptimizedReadBatchFlush` → `PostgresConnector.executeReadBatch` | Compare rows and dispatch count in `pg-result-equivalence.test.ts`.                   |
@@ -41,9 +43,15 @@ The package gate installs a tarball into an independent consumer. It checks appl
 
 A connector may supply `canonicalizeRead` for semantic equivalence and `fingerprintReadSql` for normalized text. Return `null` to decline a match. Without either hook, callers keep separate SQL work in the same batch. The root fingerprint helpers retain PostgreSQL semantics for compatibility. A preparation error rejects the queued callers before the budget is consumed.
 
-For [automatic read guards](./auth-and-middleware.md#automatic-read-guards), the coordinator collects the pending checks once per dispatch. A connector implements `prepareGuardedReads(guards, items, originals?)` to validate the input and return a dispatch function. When deduplication removed followers, `originals` includes every submitted read so an unsupported query cannot hide behind an equivalent one. A missing hook or unsupported input fails before the budget charge. The dispatch function accepts the optional savings callback and returns one array of rows per physical item. It must enforce every check in the statement and throw `GuardRejectedError` on denial before decoding any rows.
+For [automatic read guards](./auth-and-middleware.md#automatic-read-guards), the coordinator collects the pending checks once per dispatch. A connector implements `prepareGuardedReads(guards, items, originals?, reportPlan?)` to validate the input and return a dispatch function. When deduplication removed followers, `originals` includes every submitted read so an unsupported query cannot hide behind an equivalent one. A missing hook or unsupported input fails before the budget charge. The dispatch function accepts the optional savings callback and returns one array of rows per physical item. It must enforce every check in the statement and throw `GuardRejectedError` on denial before decoding any rows.
 
 The coordinator supplies identity decoders to `executeReadBatch(items, reportSavings?)`. Return one row array per item in order, even when empty. A connector that combines more items can call `reportSavings(count)` to update metrics separately. The return type is `Promise<readonly (readonly unknown[])[]>`. The coordinator remaps columns and calls each original decoder. A failed driver dispatch rejects the whole batch and consumes one trip. A throwing decoder rejects only its caller. When a `KeyCoalescer` loader throws or returns a rejected promise, every waiter on that loader rejects and other buckets continue.
+
+### How execution plans are recorded
+
+`execution-history.ts` creates a request-local attempt at dispatch preparation. `RoundTripBudgetTracker.consume` assigns its trip only on a successful charge. The read path in `read-batch-execution.ts` records the original callers and maps deduplication leaders back to those positions. `canonical-row-remapper.ts` projects rows for each caller. `independent-write-queue.ts` records guarded writes and snapshot reads. `plan-execution.ts` handles explicit mutations and compiled stages.
+
+Connectors can accept an optional final `PlanReporter` in `executeReadBatch`, `prepareGuardedReads` and `executeUnifiedPlan`. Report the selected rewrite and zero-based indexes into the input items or unified steps, before connector reductions. Exclude separate guard arrays. The core accounts for their offset and any duplicate callers. `PostgresConnector` reports decisions from the optimizer itself. Connector authors need no SQL parsing for diagnostics. See [Inspect a request](./debugging-and-sourcemaps.md#inspect-a-request).
 
 ## Driver-Level Query Interception (`SingleTripPgClient`)
 

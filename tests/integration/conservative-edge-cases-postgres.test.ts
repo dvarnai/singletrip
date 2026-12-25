@@ -345,7 +345,10 @@ describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)
 
   it("Pass 2 conservatively falls back when guard checks an unprojected column, and reuses when projected under an alias", async () => {
     // 1. Unprojected `role` column -> Pass 2 bails out safely, still evaluates guard accurately in 1 RTT!
-    const fallbackSession = createPgSession({ client: spyClient });
+    const sessionOptions = {
+      schemaMetadata: new DrizzleSchemaMetadataProvider(crmSchema),
+    };
+    const fallbackSession = createPgSession({ client: spyClient, sessionOptions });
     const denied = await fallbackSession.readWithGuards(
       {
         mustBeAdmin: pgSql`SELECT 1 FROM "members" WHERE "id" = ${VIEWER_ID} AND "role" = ${"admin"}`,
@@ -364,7 +367,7 @@ describe("Conservative Fallbacks & Edge Cases Integration (Docker PostgreSQL 16)
 
     // 2. Projected as alias `"member_role"` with `SELECT 1` guard -> Pass 2 reuses 1-row CTE!
     spyClient.reset();
-    const reuseSession = createPgSession({ client: spyClient });
+    const reuseSession = createPgSession({ client: spyClient, sessionOptions });
     const allowed = await reuseSession.readWithGuards(
       {
         mustBeAdmin: pgSql`SELECT 1 FROM "members" WHERE "id" = ${ADMIN_ID} AND "role" = ${"admin"}`,

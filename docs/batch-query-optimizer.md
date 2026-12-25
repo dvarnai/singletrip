@@ -6,6 +6,10 @@ Four passes can reduce duplicate work within a batch. The examples below show th
 
 ### How to verify a rewrite
 
+Start with [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request). Each attempt reports the logical operation indexes involved in `deduplication`, `guard-read-reuse`, `primary-key-coalescing` or `predicate-pushdown`. A reported rewrite describes the selected SQL, while PostgreSQL chooses the physical scan.
+
+The seeded suite compares native `pg` with optimizer passes enabled and disabled on PostgreSQL 16. Twelve repeatable seeds vary projection order, result modes, aliases, parameter spelling, text keys, duplicate and missing keys, type parsers and guard outcomes. Run `npm test -- tests/integration/optimizer-seeded-equivalence.test.ts` with Docker. To replay a single seed add `-t seed=101`. The companion `optimizer-pushdown-equivalence.test.ts` covers nullable keys, partial uniqueness, aliases, writes and a positive pruning case.
+
 `tests/fixtures/compare-optimizer-pass.ts` runs the same fixture with plain `pg` and with a selected pass disabled and enabled. `tests/integration/optimizer-guard-equivalence.test.ts` checks returned data, persisted state, dispatch counts and evidence of the rewrite for all four passes. Its guard cases exercise every comparison operator through transformed methods and PostgreSQL, including boolean, null, membership and missing-row cases.
 
 ## The Four Optimizer Passes
@@ -58,7 +62,7 @@ where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
 
 [Automatic context guards](./auth-and-middleware.md#automatic-read-guards) use a separate ordered set of checks. Each data query runs behind a `CASE` condition, so it cannot supply the rows that authorize it. The session can still deduplicate equivalent reads and coalesce eligible primary-key lookups. Every original query must meet the guarded SQL rules, even if an optimization removes it.
 
-In an explicit-only `session.readWithGuards(...)` batch, `planReadEnvelopeGuardReuse` can share a read bounded to one row with a guard on the same table. The guard must include the read's equality conditions and matching parameter values. The read must also project the columns needed by the guard's remaining predicates. The optimizer skips this pass when there are no guards.
+In an explicit-only `session.readWithGuards(...)` batch, `planReadEnvelopeGuardReuse` can share a read bounded to one row with a guard on the same table. The guard must include the read's equality conditions and matching parameter values. The read must also project the columns needed by the guard's remaining predicates. If extra guard predicates remain, equality on the **entire primary key** must establish uniqueness through schema metadata. `LIMIT 1` alone suffices only when no extra predicates remain. An arbitrary member of a tenant can lack the required role even when a different member qualifies. In that case the guard keeps its own query. The example below assumes `members.id` is the primary key.
 
 **Separate lookups before reuse**
 
@@ -126,9 +130,14 @@ PostgreSQL chooses the scan type. [The routing tests](../tests/integration/pg-pk
 
 ### Pass 4: Cross-CTE Composite-Key & Tenant Predicate Pushdown (`propagateCompositeKeyPredicates`)
 
-- **Layer:** `singletrip/pg` (consuming generic `TableOptimizerMetadata.compositeForeignKeys`).
-- **Behavior:** PostgreSQL's `EquivalenceClass` engine cannot propagate predicates across `(SELECT "id" FROM "_st_r0" LIMIT 1)` CTE subqueries, breaking declarative partition pruning (`PARTITION BY HASH (org_id)`) and leading-column composite index scans (`(org_id, deal_id)`).
-- When `TableOptimizerMetadata.compositeForeignKeys` declares a composite FK (discovered automatically from `pg_catalog` via `introspectPgSchemaMetadata(pool)`, provided via a custom `SchemaMetadataProvider`, or extracted via `DrizzleSchemaMetadataProvider`), `compilePgFusePlan` propagates provably implied parent equalities (`AND "partitioned_deal_events"."org_id" = $k`) into downstream CTE `WHERE` clauses—restoring partition pruning (`1` partition scanned instead of all `N`).
+A compiled child read can benefit from a constant tenant filter for a partition key or leading index column. PostgreSQL may have no way to infer the constant through a scalar CTE reference. `compilePgFusePlan` adds the predicate only when the schema and the actual equality bindings establish all of the following.
+
+- Both steps are supported simple reads. An equality on a child foreign-key column refers to a scalar output of an earlier parent read. The selected alias must map to the referenced physical column.
+- Those mapped columns identify one parent by a full primary or unique key. For the example below, `deals.id` is independently unique. A constraint on `(org_id, id)` alone could allow two tenants to use the same ID.
+- The composite foreign key is enforced and all child components are non-null. A nullable component can exempt a row from PostgreSQL's ordinary foreign-key check. Provide `TableOptimizerMetadata.notNullColumns` for non-key columns. Primary-key columns already imply this property.
+- The parent has a non-null scalar equality for the missing child column. Both columns have compatible equality semantics. Missing evidence leaves the query unchanged.
+
+This pass never adds filters to writes. A parent value in `UPDATE SET` does not constrain the target rows. This restriction is separate from the compiler's required write guards. Partition counts below illustrate the tested four-partition setup.
 
 **Before Pass 4 (`EXPLAIN ANALYZE` scans all `4` hash partitions of `"partitioned_deal_events"` because `org_id` is hidden behind `"_st_r0"`):**
 
@@ -184,9 +193,11 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 
 Every optimizer pass is **100% ORM-agnostic**. `SessionOptions.schemaMetadata` (and `session.registerSchema(...)`) accepts either a plain `Record<string, TableOptimizerMetadata>` or any object implementing the generic `SchemaMetadataProvider` interface (`extractSchemaMetadata()`):
 
-- **Raw `pg`, Kysely, Knex (`singletrip/pg`):** Call `await introspectPgSchemaMetadata(pool)` **once at startup** to load all primary keys, columns, unique constraints, and composite foreign keys straight from PostgreSQL's `pg_catalog`.
+- **Raw `pg`, Kysely, Knex (`singletrip/pg`):** Call `await introspectPgSchemaMetadata(pool)` **once at startup** to load columns, nullability, eligible keys and composite foreign keys from `pg_catalog`. Introspection excludes unvalidated or deferrable constraints, ordinary inherited parents, and cross-schema or type/collation-incompatible foreign keys.
 - **Custom ORMs / Codegen (`singletrip`):** Implement `SchemaMetadataProvider` and pass it to `sessionOptions.schemaMetadata` or `session.registerSchema(provider)`.
 - **Drizzle (`singletrip/drizzle`):** `DrizzleSchemaMetadataProvider` implements `SchemaMetadataProvider` and is registered automatically when `{ schema }` is passed to `withDrizzle` / `createDrizzlePgSession`.
+
+Drizzle and custom metadata describe application assumptions. Keep declarations aligned with the actual schema, search path, compatible types and collations, enforced non-deferrable constraints and nullability. Refresh the metadata after migrations. Omit uncertain facts or disable the affected pass. A missing optimization must never change authorization.
 
 ```ts
 import {

@@ -5,12 +5,19 @@ description: >-
   AST compiler barriers, V3 source map mappings, and generated PostgreSQL CTE or JSON
   envelope SQL. Use whenever debugging UnfusableBarrierError, RoundTripBudgetExceededError,
   UntransformedFuseError, GuardRejectedError, unexpected query counts, or inspecting
-  compiled singletrip code and SQL plans.
+  session.inspectPlan() output, compiled singletrip code and SQL plans.
 ---
 
 # Debugging `singletrip` Fused Queries, Source Maps, & 1-RTT Budgets
 
 Follow this workflow to inspect what `singletrip/compiler` and `singletrip/pg` emit and resolve round-trip or fusion errors without weakening the 1-RTT architecture unnecessarily.
+
+## Inspect the request first
+
+1. After the relevant promises settle, read `session.inspectPlan()` on the original request session. It issues no SQL. Check `attempts`, `omittedAttempts` and the current allowance. At most 64 attempts are retained. The [runtime inspector](../../../docs/debugging-and-sourcemaps.md#inspect-a-request) explains the fields.
+2. For each attempt, map the zero-based `optimizations[].operations` indexes to its `operations` list, including guards. Check `source`, `status`, `failedGuards`, `trip` and `diagnostic.hint`. Null trips consumed no allowance. A failed operation may have committed before result decoding failed. Never blindly retry writes.
+3. Keep labels and snapshots private. Avoid recording bind values or rows. A plan records selected work and cannot establish which steps actually ran. Confirm persisted state, outcomes and wire counts on disposable PostgreSQL. For runtime-only calls skip the compiler section.
+4. For a suspected optimizer regression compare native, disabled and enabled behavior. In a checkout run `npm test -- tests/integration/optimizer-seeded-equivalence.test.ts tests/integration/optimizer-pushdown-equivalence.test.ts`. Keep a failing seed as a reproducer. Consult the [semantic contract](../../../docs/semantic-contract.md) before relying on batching details.
 
 ## 1. Inspect `@fused` / `"use singletrip"` Compilation & V3 Source Maps
 
@@ -34,7 +41,7 @@ node .agents/skills/singletrip-debug/scripts/inspect-fused.mjs <path/to/file.ts>
 
 ## 2. Capture & Inspect Generated PostgreSQL SQL + `EXPLAIN ANALYZE`
 
-1. Wrap the `pg` pool/client in a lightweight query recorder (recording `{ text, values }`) or check `session.metrics()` (`roundTripsUsed`, `statementsExecuted`, `logicalStatements`, `deduplicatedStatements`, `history[i].labels`).
+1. Compare `session.metrics()` with a dispatch counter. If exact SQL is needed, use a test-only recorder on a disposable database with synthetic inputs.
 2. Locate provenance markers in the captured SQL:
    - `/* singletrip:fuse <file>:<line> */` identifies the originating `@fused` method.
    - `"_st_g0_L<line>"` identifies the exact `if (...)` guard line in TypeScript.

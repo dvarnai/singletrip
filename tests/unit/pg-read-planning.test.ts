@@ -48,7 +48,17 @@ describe("PostgreSQL read planning", () => {
     "preserves residual checks with guard first %s",
     (guardFirst) => {
       const items = guardFirst ? [guard, member] : [member, guard];
-      const plan = planReadEnvelopeGuardReuse(items);
+      expect(planReadEnvelopeGuardReuse(items)).toBeNull();
+      const plan = planReadEnvelopeGuardReuse(
+        items.map((item) => ({
+          ...item,
+          driverOptions: {
+            singletripSchemaMetadata: {
+              members: { tableName: "members", primaryKey: ["id"] },
+            },
+          },
+        })),
+      );
       const readIndex = items.indexOf(member);
       const cteName = plan?.sharedReadIndices.get(readIndex);
       expect(cteName).toBeDefined();
@@ -60,6 +70,27 @@ describe("PostgreSQL read planning", () => {
       });
     },
   );
+
+  it("requires the key metadata to describe the actual queried table", () => {
+    const wrongKey = { tableName: "other", primaryKey: ["id"] };
+    expect(
+      planReadEnvelopeGuardReuse([
+        { ...guard, driverOptions: { singletripSchemaMetadata: { members: wrongKey } } },
+        member,
+      ]),
+    ).toBeNull();
+  });
+
+  it("can reuse a limited read without metadata when every predicate matches", () => {
+    const exists = {
+      ...guard,
+      payload: { sql: "SELECT 1 FROM members WHERE id=$1", params: ["m-1"] },
+    };
+    expect(
+      planReadEnvelopeGuardReuse([exists, member])?.guardRewrites.get(0)
+        ?.residualPredicates,
+    ).toEqual([]);
+  });
 
   it("skips volatility tokenization when a function call is impossible", () => {
     const scan = vi.spyOn(scanner, "scanQuotedOrCommentToken");

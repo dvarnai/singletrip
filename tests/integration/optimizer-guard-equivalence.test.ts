@@ -232,7 +232,7 @@ describe("Optimizer equivalence and compiled guards on PostgreSQL 16", () => {
     expect(comparison.enabled.sql).toContain("= ANY($1)");
   });
 
-  it("preserves dependent reads and write effects when propagating composite keys", async () => {
+  it("propagates composite keys only to reads and preserves the original write effects", async () => {
     const comparison = await compareOptimizerPass(requirePool(), {
       reset,
       snapshot,
@@ -259,8 +259,16 @@ describe("Optimizer equivalence and compiled guards on PostgreSQL 16", () => {
     });
     expect(comparison.disabled.sql).not.toContain('"observations"."group_id" =');
     expect(comparison.enabled.sql.match(/"observations"\."group_id" =/gu)).toHaveLength(
-      2,
+      1,
     );
+    expect(comparison.enabled.sql).toMatch(
+      /from "observations" where "observations"\."sample_id" = [^;]*? AND "observations"\."group_id" = \$\d+/iu,
+    );
+    expect(
+      comparison.enabled.sql.slice(
+        comparison.enabled.sql.search(/update "observations"/iu),
+      ),
+    ).not.toContain('"observations"."group_id" =');
   });
 
   async function checkGuard(

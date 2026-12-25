@@ -4,9 +4,11 @@ Use this experimental feature when you want to keep sequential `await` calls and
 
 If you can start independent reads together or express that lookup as a join, follow [Eliminating waterfalls at runtime](./eliminating-waterfalls.md). Those techniques work with an ordinary SingleTrip session and require no source transformation.
 
+Use the [compilation report](./debugging-and-sourcemaps.md#compilation-report) to check which functions transformed. Use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after running them to see actual dispatched stages. A `fused` attempt groups checks, unique steps and duplicate callers. Capture and replay share the dispatch. A rejected build or a zero-query branch creates no database trip. A completed dispatch does not rule out a later replay error.
+
 ## Do I need `session.mutate` inside `@fused`?
 
-**Without experimental fusion, use `session.mutate({ guards, steps })` for a check and a write in one trip.** If the read is independent of the write and should return the old table state, the [pre-write snapshot option](./eliminating-waterfalls.md#read-the-pre-write-snapshot) can batch them. That read never decides whether the write runs.
+At runtime, a pending context guard already gates a supported direct write. Use `session.mutate({ guards, steps })` for route-specific preconditions, named steps or an explicit outcome. If the read is independent of the write and should return the old table state, the [pre-write snapshot option](./eliminating-waterfalls.md#read-the-pre-write-snapshot) can batch them. That read never decides whether the write runs.
 
 [Automatic write batching](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) is a separate runtime option for independent, concurrent writes. It has no effect on capture, replay or compiler safety checks. The compiler can translate a supported **read → check → write** sequence into a SQL guard because it sees the control flow. A runtime queue sees individual queries. Neither approach gives a later table scan a fresh snapshot in the same statement.
 

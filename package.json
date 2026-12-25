@@ -68,6 +68,7 @@
     "benchmark:reads": "npm run build && node scripts/benchmark-reads.mjs",
     "prepack": "npm run build",
     "check": "tsc --noEmit",
+    "audit:complexity": "node scripts/quality/audit-complexity.mjs",
     "check:strict": "tsc --noEmit -p tsconfig.quality.json",
     "lint": "eslint . --max-warnings=0",
     "format": "prettier --write .",

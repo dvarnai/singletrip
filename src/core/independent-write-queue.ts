@@ -2,6 +2,7 @@ import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts"
 import type { ContextGuards } from "./context-guards.ts";
 import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
+import type { PlanAttempt } from "./execution-history.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
 import type { MutationPlanSpec } from "./types/mutation-plan-spec.ts";
@@ -74,10 +75,15 @@ function prepareDispatch(connector: DatabaseConnector, plan: MutationPlanSpec) {
 }
 
 // A custom decoder may fail after commit. Reject just that caller and never retry SQL.
-function deliver(entry: PendingWriteEntry | ScopedReadEntry, decode: () => unknown) {
+function deliver(
+  attempt: PlanAttempt,
+  entry: PendingWriteEntry | ScopedReadEntry,
+  decode: () => unknown,
+) {
   try {
     entry.resolve(runWithBudgetScopes(entry.scopes, decode));
   } catch (error: unknown) {
+    attempt.fail(error);
     entry.reject(error);
   }
 }
@@ -133,6 +139,7 @@ export class IndependentWriteQueue {
     const entries = this.pending;
     const guardVersion = this.guardVersion;
     this.pending = [];
+    const attempt = budget.plans.begin("writes");
     try {
       if (reads.length && !this.allowPreWriteSnapshotReads) {
         throw new Error(
@@ -151,6 +158,17 @@ export class IndependentWriteQueue {
           this.contextGuards.assertCurrent(read.guardVersion);
         }
         const guards = this.contextGuards.collectForBatch(guardVersion);
+        attempt.describe([
+          ...guards.map((guard) => ({ kind: "guard" as const, label: guard.name })),
+          ...steps.map((step) => ({
+            kind: "write" as const,
+            label: step.label.slice("mutate:".length),
+          })),
+          ...snapshotReads.map((item) => ({
+            kind: "snapshot" as const,
+            label: item.label,
+          })),
+        ]);
         const plan: MutationPlanSpec = {
           guards,
           steps,
@@ -162,7 +180,7 @@ export class IndependentWriteQueue {
           ...steps.map((step) => step.label),
           ...snapshotReads.map((item) => item.label),
         ];
-        budget.consume("mutation-plan", labels.length, labels);
+        attempt.trip = budget.consume("mutation-plan", labels.length, labels);
         return dispatch();
       });
       if (!response.ok) {
@@ -178,12 +196,27 @@ export class IndependentWriteQueue {
         if (!step) {
           throw new Error("Missing independent write step.");
         }
-        deliver(entry, () => step.decodeRows(response.stepRows[step.name] ?? []));
+        deliver(attempt, entry, () =>
+          step.decodeRows(response.stepRows[step.name] ?? []),
+        );
       }
       for (const [index, entry] of reads.entries()) {
-        deliver(entry, () => entry.item.decodeRows(response.snapshotRows?.[index] ?? []));
+        deliver(attempt, entry, () =>
+          entry.item.decodeRows(response.snapshotRows?.[index] ?? []),
+        );
       }
+      attempt.complete();
     } catch (error: unknown) {
+      if (!attempt.hasOperations) {
+        attempt.describe([
+          ...entries.map(({ step }) => ({
+            kind: "write" as const,
+            label: step instanceof Error ? "refused" : step.name,
+          })),
+          ...reads.map(({ item }) => ({ kind: "read" as const, label: item.label })),
+        ]);
+      }
+      attempt.fail(error);
       for (const read of reads) {
         read.reject(error);
       }

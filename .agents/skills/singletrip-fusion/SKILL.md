@@ -10,6 +10,8 @@ description: >-
 
 Start with the business outcome. Identify which rows authorize each write, which values depend on earlier results, and what must happen exactly once per invocation. Preserve those dependencies, error paths and the required consistency even if the workflow needs another trip.
 
+Start with `session.db` and share the request session. For an ordinary runtime repository, `QuerySession<PgSingleTripSession>` or `QuerySession<DrizzlePgSession<typeof schema>>` exposes only `db` and `coalesce` in TypeScript. This still permits writes through the handle. Use the full session at the request boundary and a recognized receiver type inside compiled code. Reserve explicit plans for named outcomes and checks. Keep the compiler experimental and opt-in.
+
 ## Choose a shape
 
 - **Independent reads** — Start them together on one request session. Use `Promise.all([a(), b()])` before awaiting either one. Runtime batching alone often suffices. Replace a loop of lookups with a bulk predicate or a repository batch.
@@ -97,6 +99,12 @@ Capture and replay can run JavaScript twice. Captured SQL executes once per reac
 - For an external decision between a lookup and an update, authorize the lookup, run the decision in a barrier, then check its result before writing. Recheck mutable permissions on the write because the first snapshot is no longer current. A SQL guard can consume a trip even when it prevents a write.
 - Stage limits only permit splits. They never authorize unsafe calls. Persisted work in an earlier stage survives a later failure. If partial success is unacceptable, redesign the operation as an atomic guarded statement or use an appropriate transaction boundary outside SingleTrip.
 - When a helper mixes reads and writes, expose the individual operations to the workflow before considering an audited contract. If a method cannot be audited or the transform cannot run, use explicit batching, a guarded plan or a named extra trip. Keep external effects outside replay.
+
+## Inspect runtime work
+
+Read `session.inspectPlan()` after settling the calls. Check the planned guards, operation labels, selected optimizer passes and charged trips. A rejected attempt can spend zero trips. Follow its `diagnostic.hint` while preserving the original guard and snapshot requirements. A planned write can be skipped. Verify the persisted data independently.
+
+Keep the [session contract](../../../docs/semantic-contract.md) distinct from implementation details. Never depend on a microtask count or a particular rewrite for correctness. For optimizer changes, compare plain PostgreSQL against enabled and disabled passes. In a checkout, run `npm run audit:complexity` before widening the compiler or scheduler. Review the [complexity audit](../../../docs/complexity-audit.md) for the decisions behind those boundaries.
 
 ## Verify the decision
 

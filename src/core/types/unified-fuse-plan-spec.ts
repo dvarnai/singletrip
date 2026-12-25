@@ -10,6 +10,11 @@ export type UnifiedFusePlanSpec = {
   readonly columnNameResolver?: (jsProperty: string) => string;
   readonly optimizer?: BatchOptimizerOptions;
   readonly schemaMetadata?: Readonly<Record<string, TableOptimizerMetadata>>;
+  /** Captured calls represented by an earlier physical step. Diagnostic only. */
+  readonly duplicateReads?: readonly {
+    readonly leaderId: string;
+    readonly label: string;
+  }[];
   readonly steps: readonly FuseStepEntry[];
   readonly guards: readonly FuseGuardEntry[];
   readonly sequence: readonly FuseSequenceItem[];

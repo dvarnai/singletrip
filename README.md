@@ -39,6 +39,8 @@ export async function summary(orgId: string) {
 
 On success, `trips` is `1`. Both reads reached the same session before either result was awaited. Awaiting the organization first would spend the trip before the count started.
 
+To see what ran, call [`session.inspectPlan()`](./docs/debugging-and-sourcemaps.md#inspect-a-request) after the queries settle. It shows which calls shared a trip, which guards applied and why a request was refused. Inspecting the session runs no SQL.
+
 ### Optional dependencies
 
 ```sh
@@ -49,6 +51,8 @@ npm install --save-dev typescript@^5.7.2  # For the experimental compiler
 Install TypeScript as a runtime dependency if you preload `singletrip/register`. The package ships JavaScript and TypeScript declarations for all nine entrypoints. Node support starts at 22.15 on the 22.x line and 23.5 on later lines. Workers need `nodejs_compat` for the PostgreSQL driver and async context.
 
 ## Choosing a query pattern
+
+Start with `session.db`. A repository that only issues ordinary queries can accept [`QuerySession<PgSingleTripSession>`](./docs/semantic-contract.md#the-session-api) and receive the same request session. Use explicit plans when a caller needs named outcomes or atomic steps. The compiler is experimental and optional.
 
 | What you need                                             | How to do it in one trip                                                                                                                               |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -76,6 +80,8 @@ Run `npm run benchmark:load` to measure concurrent requests, preparation and res
 
 ## Contracts and limits
 
+The [semantic contract](./docs/semantic-contract.md) explains what callers can rely on. A particular optimization, scheduling delay or SQL shape can change. Query correctness must hold with all optimizer passes disabled.
+
 - **Session lifetime.** Create one session per request. Concurrent reads can share a bounded microtask window. An idle pool lease cannot hold up the event loop. `withAdditionalBudget` grants expire on callback completion or failure. Each queued read keeps its caller’s scope. Once shared credits run out, only readers with a common live allowance can batch together. Eager verification can separately authorize a follow-up trip.
 - **Failures.** A failed batch loader rejects that loader’s waiters. Failed preparation leaves the budget untouched. A failed dispatch consumes a trip. A throwing custom field parser rejects only its caller.
 - **Results.** `SingleTripPgClient` preserves PostgreSQL text types and applies each caller's parsers after sharing rows. This includes `bigint` and `numeric` strings, dates, positional duplicates and custom `getTypeParser` callbacks. Mixed literal/parameter `IN` lists, explicit casts and qualified tables bypass semantic matching. Exact SQL can still share work. PostgreSQL matches coalesced keys by equality, so alternative spellings such as `007` and `7` reach the right callers. Aliases such as `__proto__` remain own data properties.
@@ -85,8 +91,11 @@ Run `npm run benchmark:load` to measure concurrent requests, preparation and res
 
 ## Documentation
 
+- [Semantic contract](./docs/semantic-contract.md) — Session API, safety rules, and which behaviors are optional.
+- [Inspect a request](./docs/debugging-and-sourcemaps.md#inspect-a-request) — Read the execution plan and act on refusal hints.
+- [Complexity audit](./docs/complexity-audit.md) — Maintenance costs, refactoring decisions and how to repeat the audit.
 - [Architecture & Read Fusion](./docs/architecture.md) — 6-layer ORM-agnostic DAG, `SingleTripPgClient` driver-level proxy, typed row transport, and DataLoader coalescing.
-- [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard-from-read 1-row CTE reuse, zero-repo PK auto-coalescing, and cross-CTE composite-key/partition pushdown.
+- [Batch & CTE Query Optimizer](./docs/batch-query-optimizer.md) — 4-pass batch deduplication, guard sharing with proven predicates, primary-key coalescing and partition pruning for eligible reads.
 - [Eliminating waterfalls at runtime](./docs/eliminating-waterfalls.md) — Five ways to organize reads and writes explicitly, plus scoped budgets for work that needs another trip.
 - [Compiler-assisted cross-`await` fusion](./docs/cross-await-fusion.md) — Setup, replay safety and supported control flow for `@fused` and `"use singletrip"`.
 - [Debugging, Source Maps, & SQL Provenance](./docs/debugging-and-sourcemaps.md) — Zero-dependency V3 VLQ source maps across Vite/Rollup/esbuild/`singletrip/register`, `/* singletrip:fuse file:line */` SQL markers, `Server-Timing` telemetry, and the [`singletrip-debug` Agent Skill](https://github.com/dvarnai/singletrip/blob/main/.agents/skills/singletrip-debug/SKILL.md).
@@ -297,6 +306,8 @@ See [dynamic control flow](./docs/cross-await-fusion.md#dynamic-control-flow) an
 
 ## Public Exports Summary
 
+This section is a reference for integrations. Application code can start with one session factory, its `db` property and `inspectPlan()`. `QuerySession`, `ExecutionPlan` and `ExecutionAttempt` are type-only exports from `singletrip`. Connector authors can implement the optional `PlanReporter` callback.
+
 **Application API.** Start with session factories, `session.db`, guards, mutation steps, UUID helpers, repositories, metrics, and HTTP or platform adapters. Changes to these contracts should include an installed-consumer check and a behavior test.
 
 **Advanced API.** The coordinator, connector hooks, fingerprint and SQL helpers, symbolic proxies, compiler and source-map utilities are for extensions or experimentation. Pin and test your integration when upgrading. Existing imports remain available. Custom connectors should type `executeReadBatch` as returning an array of row arrays and implement `fingerprintReadSql` or `canonicalizeRead` to opt in to sharing equivalent reads.
@@ -347,6 +358,7 @@ See [dynamic control flow](./docs/cross-await-fusion.md#dynamic-control-flow) an
 Use `npm ci` in a checkout with Docker available. CI checks Node 22.15 with the minimum Drizzle and TypeScript peers, and current Node with the locked development dependencies. `npm pack` runs the build automatically. The package gate installs that tarball in a separate consumer, checks the base imports before adding optional peers, and checks compiler loading, Drizzle and declarations. The Drizzle consumer uses `skipLibCheck` for unrelated optional drivers. The documentation gate compares Style C with the integration test source. The packed consumer verifies application, adapter and Drizzle contracts, type-checks published examples and checks the plans and reports for compiler-assisted examples. A separate consumer loads a decorated repository and workflow across TypeScript modules. All nine entrypoints have source aliases for a clean checkout. The package check also runs the bundled `singletrip-debug` inspector from `node_modules/singletrip/.agents/skills/singletrip-debug/scripts/inspect-fused.mjs`. PostgreSQL tests compare the four optimizer passes with ordinary queries, then exercise the guard operators through compiled methods.
 
 ```bash
+npm run audit:complexity   # Rank production modules and functions for review
 npm run build              # ESM JavaScript and declarations
 npm run test:package       # Packed-consumer smoke test
 npm run check:strict       # TypeScript strict + noUncheckedIndexedAccess + exactOptionalPropertyTypes

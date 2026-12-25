@@ -6,6 +6,7 @@ import type { ConnectorUnifiedPlanResponse } from "../types/connector-unified-pl
 import type { MutationGuardSpec } from "../types/mutation-guard-spec.ts";
 import type { MutationPlanSpec } from "../types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../types/mutation-step-spec.ts";
+import type { PlanReporter } from "../types/plan-reporter.ts";
 import type { ReadBatchItem } from "../types/read-batch-item.ts";
 import type { UnifiedFusePlanSpec } from "../types/unified-fuse-plan-spec.ts";
 
@@ -20,6 +21,7 @@ export interface DatabaseConnector {
   executeReadBatch(
     items: readonly ReadBatchItem<readonly unknown[]>[],
     reportSavings?: (savedPhysicalQueries: number) => void,
+    reportPlan?: PlanReporter,
   ): Promise<readonly (readonly unknown[])[]>;
   /** Validate all submitted reads, including any deduplicated originals, before
    * charging a trip. Dispatch must gate every result in SQL and reject with
@@ -28,6 +30,7 @@ export interface DatabaseConnector {
     guards: readonly MutationGuardSpec[],
     items: readonly ReadBatchItem<readonly unknown[]>[],
     originals?: readonly ReadBatchItem[],
+    reportPlan?: PlanReporter,
   ): (
     reportSavings?: (savedPhysicalQueries: number) => void,
   ) => Promise<readonly (readonly unknown[])[]>;
@@ -42,5 +45,8 @@ export interface DatabaseConnector {
    * enforces the pending guards on every operation in one atomic statement. */
   prepareGuardedWrites?(plan: MutationPlanSpec): () => Promise<ConnectorMutationResponse>;
   executeMutationPlan(plan: MutationPlanSpec): Promise<ConnectorMutationResponse>;
-  executeUnifiedPlan?(plan: UnifiedFusePlanSpec): Promise<ConnectorUnifiedPlanResponse>;
+  executeUnifiedPlan?(
+    plan: UnifiedFusePlanSpec,
+    reportPlan?: PlanReporter,
+  ): Promise<ConnectorUnifiedPlanResponse>;
 }

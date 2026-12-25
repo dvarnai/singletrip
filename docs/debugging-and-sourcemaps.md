@@ -1,6 +1,73 @@
 # Debugging, Source Maps, & SQL Provenance
 
-Because `singletrip` lowers `@fused` / `"use singletrip"` functions at build or import time and fuses multiple queries into single-RTT PostgreSQL JSON/CTE envelopes, first-class source maps and SQL provenance tags are built directly into `singletrip/compiler`, `singletrip/register`, and `singletrip/pg` with **zero external dependencies**.
+Start with the session's observed plan. For a compile-time rejection, jump to the [compilation report](#compilation-report). For database costs, use PostgreSQL's own planner.
+
+## Inspect a request
+
+`session.inspectPlan()` returns an isolated `ExecutionPlan` snapshot. Call it in a debugger or a `finally` block after the relevant promises settle. It never schedules a flush, spends a trip, runs `EXPLAIN` or repeats a write.
+
+```ts
+import type { ExecutionPlan, QuerySession } from "singletrip";
+import type { PgSingleTripSession } from "singletrip/pg";
+
+function findProject(session: QuerySession<PgSingleTripSession>, id: string) {
+  return session.db.query("SELECT id FROM projects WHERE id = $1", [id]);
+}
+
+export async function inspectProjects(
+  session: PgSingleTripSession,
+  id: string,
+  report: (plan: ExecutionPlan) => void,
+) {
+  try {
+    return await Promise.all([findProject(session, id), findProject(session, id)]);
+  } finally {
+    report(session.inspectPlan());
+  }
+}
+```
+
+With the default optimizer and no guards, the two identical calls above produce this abbreviated attempt.
+
+```json
+{
+  "source": "reads",
+  "status": "completed",
+  "trip": 1,
+  "operations": [
+    { "kind": "read", "label": "select:projects" },
+    { "kind": "read", "label": "select:projects" }
+  ],
+  "optimizations": [{ "kind": "deduplication", "operations": [0, 1] }],
+  "failedGuards": []
+}
+```
+
+### Read the evidence
+
+- `roundTripsUsed` and `maxRoundTrips` reflect the current budget scope. `coalescedLookups` counts extra callers sharing a loader. One loader may issue several queries. `session.metrics()` gives statement counters and the charged history.
+- `attempts` holds the latest 64 scheduling decisions in start order, including driver refusals. `omittedAttempts` counts older entries. Queued operations appear when their group starts flushing. A call rejected before it reaches scheduling, a compiler error or an application exception during replay may have no corresponding attempt.
+- Each `ExecutionAttempt` describes one `reads` or `writes` group, explicit `mutation`, compiled `fused` stage or `driver` refusal. `explanation` describes the grouping or failure. `trip` is the one-based budget charge. A null value means no trip has been charged. A charge alone cannot establish that PostgreSQL received or committed a statement.
+- `operations` contains guard names, query labels, named writes and explicit `snapshot` reads. It describes the plan, including steps that a guard may suppress. It gives no execution order for sibling writes. Compiled stages list checks, physical steps and duplicate callers. `optimizations[].operations` uses **zero-based** indexes into that same list. With a pending guard in slot 0, the same duplicate reads move to slots 1 and 2.
+- Look for `deduplication`, `primary-key-coalescing`, `guard-read-reuse` and `predicate-pushdown`. These are selected rewrites. A guard may still reject execution. A custom connector can omit optimizer reporting. Use [the optimizer guide](./batch-query-optimizer.md) to verify actual scans.
+- `pending` means dispatch is in progress. `completed` means the connector and result handling completed. Explicit read checks can complete with `failedGuards` and an `ok: false` outcome. `denied` identifies a blocked operation, including an explicit denied mutation. `rejected` occurs before a charge. `failed` follows a charge and can include a single caller's parser failure. A successful dispatch can still be followed by application or replay errors.
+
+**Logging.** Plans leave out SQL text, parameter lists, rows, free-form error messages and budget reasons. Labels outside a restricted 120-character identifier format become `[redacted]`. Table names, guard names and step labels can still disclose application information. Use fixed, non-sensitive names. Keep snapshots in trusted diagnostics. Do not send them to clients.
+
+### Act on a refusal
+
+Read `attempt.diagnostic.code`, `reason` and `hint`. Public SingleTrip error classes also expose `error.hint`, including build errors with a source location. Keep handling typed errors and explicit outcomes in application code. Messages and explanations are for people.
+
+| Code                                                                                          | First action                                                                                            |
+| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `budget_exceeded`                                                                             | Inspect the preceding trip. Start independent reads together or budget a genuine dependency explicitly. |
+| `guard_rejected`, `guards_changed`                                                            | Inspect `failedGuards`. Register stable checks before starting work. Preserve every required check.     |
+| `mixed_read_write`, `guarded_callback_write`                                                  | Move preconditions and writes into `mutate`. Snapshot reads cannot authorize writes.                    |
+| `overlapping_writes`, `batch_too_large`                                                       | Combine overlapping changes into one set-based statement or reduce the independent group.               |
+| `unsupported_guard_query`, `unsupported_query`, `invalid_parameters`, `unsupported_connector` | Check SQL shape, bind positions and connector capabilities. Keep guards in force.                       |
+| `interactive_transaction`                                                                     | Express the atomic work as one SQL statement or mutation plan.                                          |
+| `fusion_rejected`, `capture_failed`, `replay_mismatch`, `untransformed_fusion`                | Check the build report, session ownership and the order of replayed calls.                              |
+| `query_failed`                                                                                | Inspect the original driver or decoder error privately. Confirm the outcome before retrying any write.  |
 
 ---
 

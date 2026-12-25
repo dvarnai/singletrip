@@ -8,15 +8,15 @@ import { parseOptimizablePgSelect } from "./pg-simple-select-parser.ts";
 import type { GuardReusePlan } from "./types/guard-reuse-plan.ts";
 import type { SimplePgSelectAst } from "./types/simple-pg-select-ast.ts";
 
-function isBoundedToSingleRow(
+function matchesPrimaryKey(
   ast: SimplePgSelectAst,
   schemaMetadata: Readonly<Record<string, TableOptimizerMetadata>> | undefined,
 ): boolean {
-  if (ast.hasLimitOne) {
-    return true;
+  if (!schemaMetadata || !Object.hasOwn(schemaMetadata, ast.tableName)) {
+    return false;
   }
-  const tableMeta = schemaMetadata?.[ast.tableName];
-  if (!tableMeta || tableMeta.primaryKey.length === 0) {
+  const tableMeta = schemaMetadata[ast.tableName];
+  if (tableMeta?.tableName !== ast.tableName || tableMeta.primaryKey.length === 0) {
     return false;
   }
   const eqCols = new Set(
@@ -115,6 +115,34 @@ function isGuard(item: ReadBatchItem): boolean {
   return item.label.startsWith("guard:");
 }
 
+function findCandidates(
+  items: readonly ReadBatchItem[],
+  schemaMeta: Readonly<Record<string, TableOptimizerMetadata>> | undefined,
+) {
+  const candidateReads: {
+    readonly index: number;
+    readonly ast: SimplePgSelectAst;
+    readonly unique: boolean;
+    readonly params: readonly unknown[];
+  }[] = [];
+
+  for (const [idx, item] of items.entries()) {
+    if (isGuard(item) || item.columnCastModes?.length) {
+      continue;
+    }
+    const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
+    if (!ast) {
+      continue;
+    }
+    const unique = matchesPrimaryKey(ast, schemaMeta);
+    if (ast.hasLimitOne || unique) {
+      candidateReads.push({ index: idx, ast, unique, params: item.payload.params });
+    }
+  }
+
+  return candidateReads;
+}
+
 export function planReadEnvelopeGuardReuse(
   items: readonly ReadBatchItem[],
 ): GuardReusePlan | null {
@@ -127,22 +155,7 @@ export function planReadEnvelopeGuardReuse(
   const schemaMeta = singletripSchemaMetadata as
     Readonly<Record<string, TableOptimizerMetadata>> | undefined;
 
-  const candidateReads: {
-    readonly index: number;
-    readonly ast: SimplePgSelectAst;
-    readonly params: readonly unknown[];
-  }[] = [];
-
-  for (const [idx, item] of items.entries()) {
-    if (isGuard(item) || item.columnCastModes?.length) {
-      continue;
-    }
-    const ast = parseOptimizablePgSelect(item.payload.sql, item.payload.params);
-    if (ast && isBoundedToSingleRow(ast, schemaMeta)) {
-      candidateReads.push({ index: idx, ast, params: item.payload.params });
-    }
-  }
-
+  const candidateReads = findCandidates(items, schemaMeta);
   if (candidateReads.length === 0) {
     return null;
   }
@@ -174,7 +187,9 @@ export function planReadEnvelopeGuardReuse(
         readCand.ast,
         readCand.params,
       );
-      if (residual !== null) {
+      // LIMIT 1 chooses one candidate. A different matching row might
+      // satisfy an additional guard condition, unless the key is unique.
+      if (residual !== null && (!residual.length || readCand.unique)) {
         let cteName = sharedReadIndices.get(readCand.index);
         if (!cteName) {
           cteName = `_st_shared_r${String(readCand.index)}`;

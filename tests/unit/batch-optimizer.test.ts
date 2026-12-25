@@ -234,10 +234,15 @@ describe("Batch & CTE Query Optimizer unit suite", () => {
 
   it("Pass 4: propagates composite FK tenant predicates across dependent CTE steps", () => {
     const schemaMeta: Record<string, TableOptimizerMetadata> = {
-      deals: { tableName: "deals", primaryKey: ["org_id", "id"] },
+      deals: {
+        tableName: "deals",
+        primaryKey: ["org_id", "id"],
+        uniqueColumns: [["id"]],
+      },
       deal_events: {
         tableName: "deal_events",
         primaryKey: ["org_id", "id"],
+        notNullColumns: ["deal_id"],
         compositeForeignKeys: [
           {
             columns: ["org_id", "deal_id"],

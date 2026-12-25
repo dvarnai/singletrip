@@ -1,7 +1,13 @@
+import { guardRejected } from "./query-error-guidance.ts";
+
 export class GuardRejectedError extends Error {
   public readonly failedGuards: readonly string[];
   public readonly status: number;
   public readonly code: string;
+
+  public get hint(): string {
+    return guardRejected.hint;
+  }
 
   public constructor(failedGuards: readonly string[]) {
     const isUnauthenticated = failedGuards.some(

@@ -13,6 +13,7 @@ import {
 } from "./pg-guard-read-optimizer.ts";
 import { assertIndependentPgWrites } from "./pg-independent-writes.ts";
 import { offsetPgParameters, stripTrailingSemicolon } from "./pg-parameter-rewriter.ts";
+import type { PgReadPlanReporter } from "./pg-read-plan-reporter.ts";
 import { pgTextProjection, pgTextTypes } from "./pg-text-rows.ts";
 
 const JSON_ARRAY_CHUNK_SIZE = 50;
@@ -120,6 +121,13 @@ function appendReadProjection(
 export function compilePgReadEnvelope(
   items: readonly ReadBatchItem[],
 ): CompiledQueryPayload {
+  return buildPgReadEnvelope(items);
+}
+
+export function buildPgReadEnvelope(
+  items: readonly ReadBatchItem[],
+  reporter?: PgReadPlanReporter,
+): CompiledQueryPayload {
   const guardReuse = planReadEnvelopeGuardReuse(items);
   const params: unknown[] = [];
   const sharedCtes: string[] = [];
@@ -163,8 +171,10 @@ export function compilePgReadEnvelope(
   });
 
   const withPrefix = sharedCtes.length > 0 ? `WITH ${sharedCtes.join(", ")} ` : "";
+  const sql = `${withPrefix}SELECT ${projections.join(", ")}`;
+  reporter?.emit(guardReuse);
   return {
-    sql: `${withPrefix}SELECT ${projections.join(", ")}`,
+    sql,
     params,
   };
 }

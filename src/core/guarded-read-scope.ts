@@ -13,15 +13,21 @@ export class GuardedReadScope {
 
   // A concurrent direct read can turn the shared statement into a gated
   // one. Only translate denials issued by this session into explicit outcomes.
-  private readonly denials = new WeakSet<GuardRejectedError>();
+  private readonly denials = new WeakSet<object>();
   public readonly context: ContextGuards;
 
   public constructor(context: ContextGuards) {
     this.context = context;
   }
 
-  public recordDenial(error: GuardRejectedError): void {
-    this.denials.add(error);
+  public recordDenial(error: unknown): void {
+    try {
+      if (error instanceof GuardRejectedError) {
+        this.denials.add(error);
+      }
+    } catch {
+      // A revoked proxy can throw during instanceof. Keep the original error.
+    }
   }
 
   public async evaluate<T>(
@@ -41,7 +47,12 @@ export class GuardedReadScope {
       const failedGuards = outcomes.filter((g) => !g.passed).map((g) => g.name);
       return failedGuards.length > 0 ? { ok: false, failedGuards } : { ok: true, data };
     } catch (error: unknown) {
-      if (error instanceof GuardRejectedError && this.denials.has(error)) {
+      if (
+        typeof error === "object" &&
+        error &&
+        this.denials.has(error) &&
+        error instanceof GuardRejectedError
+      ) {
         return { ok: false, failedGuards: error.failedGuards };
       }
       throw error;

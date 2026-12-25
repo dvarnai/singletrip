@@ -1,13 +1,12 @@
 import { resolveFuseInterceptor } from "./ambient-fuse-storage.ts";
 import { computeReadItemDedupKey } from "./batch-read-deduplicator.ts";
 import { BudgetedReadQueue } from "./budgeted-read-queue.ts";
-import { executeOptimizedReadBatchFlush } from "./canonical-row-remapper.ts";
+import { executeOptimizedReadBatchFlush } from "./read-batch-execution.ts";
 import { ContextGuards } from "./context-guards.ts";
 import { FUSE_DISPATCH } from "./coordinator-symbol.ts";
 import { UnfusableBarrierError } from "./errors/unfusable-barrier-error.ts";
-import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import { GuardedReadScope } from "./guarded-read-scope.ts";
-import { usesFlowExpressions } from "./fuse-scalar.ts";
+import { executeMutation, executeStage } from "./plan-execution.ts";
 import { IndependentWriteQueue } from "./independent-write-queue.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { FuseInterceptor } from "./interfaces/fuse-interceptor.ts";
@@ -151,6 +150,15 @@ export class SingleTripCoordinator {
     return this.pendingWrites !== undefined;
   }
 
+  private assertWriteAllowed() {
+    try {
+      this.guardedReads.assertWriteAllowed();
+    } catch (error: unknown) {
+      this.budget.plans.begin("driver").fail(error);
+      throw error;
+    }
+  }
+
   public enqueueIndependentWrite<TResult>(
     step: MutationStepSpec<TResult> | Error,
   ): Promise<TResult> {
@@ -163,7 +171,7 @@ export class SingleTripCoordinator {
       );
     }
     if (!(step instanceof Error)) {
-      this.guardedReads.assertWriteAllowed();
+      this.assertWriteAllowed();
     }
     const queue = this.pendingWrites ?? new IndependentWriteQueue(this.contextGuards);
     const result = queue.enqueue<TResult>(step);
@@ -278,8 +286,9 @@ export class SingleTripCoordinator {
     >,
   >(
     planInput: MutationPlanInput<TGuards, TSteps>,
+    source: "mutation" | "writes" = "mutation",
   ): Promise<MutationOutcome<string, InferredStepResults<TSteps>>> {
-    this.guardedReads.assertWriteAllowed();
+    this.assertWriteAllowed();
     const activeFuse = this.activeFuseInterceptor;
     if (activeFuse) {
       const colMap = this.pendingFuseColumnMap;
@@ -288,39 +297,13 @@ export class SingleTripCoordinator {
       this.pendingFuseRawSymbolic = false;
       return activeFuse.onMutate(planInput, colMap, rawSymbolic);
     }
-    if (!this.connector.capabilities.supportsAtomicMutationPlan) {
-      throw new UnsupportedCapabilityError(
-        this.connector.dialectName,
-        "supportsAtomicMutationPlan",
-      );
-    }
-
-    const stepEntries = Object.entries(planInput.steps);
-    if (stepEntries.length === 0) {
-      throw new Error("session.mutate() requires at least one mutation step.");
-    }
-
-    const guards = this.contextGuards.collect(planInput.guards);
-    const steps = stepEntries.map(([name, descriptor]) =>
-      descriptor.toMutationStepSpec(name),
+    return executeMutation(
+      this.connector,
+      this.budget,
+      this.contextGuards,
+      planInput,
+      source,
     );
-    const labels = [
-      ...guards.map((guard) => `guard:${guard.name}`),
-      ...steps.map((step) => `mutate:${step.name}`),
-    ];
-
-    this.budget.consume("mutation-plan", guards.length + steps.length, labels);
-
-    const response = await this.connector.executeMutationPlan({ guards, steps });
-    if (!response.ok) {
-      return { ok: false, failedGuards: response.failedGuards };
-    }
-
-    const decodedResults: Record<string, unknown> = {};
-    for (const step of steps) {
-      decodedResults[step.name] = step.decodeRows(response.stepRows[step.name] ?? []);
-    }
-    return { ok: true, results: decodedResults as InferredStepResults<TSteps> };
   }
 
   public async executeUnifiedFusePlan(
@@ -333,39 +316,6 @@ export class SingleTripCoordinator {
         "A helper cannot dispatch a separate plan during capture or replay.",
       );
     }
-    if (
-      !this.connector.capabilities.supportsUnifiedFusePlan ||
-      !this.connector.executeUnifiedPlan
-    ) {
-      throw new UnsupportedCapabilityError(
-        this.connector.dialectName,
-        "supportsUnifiedFusePlan",
-      );
-    }
-    if (
-      !this.connector.capabilities.supportsFlowExpressions &&
-      usesFlowExpressions(plan)
-    ) {
-      throw new UnsupportedCapabilityError(
-        this.connector.dialectName,
-        "supportsFlowExpressions",
-      );
-    }
-    const labels = [
-      ...plan.guards.map((guard) => `guard:${guard.id}`),
-      ...plan.steps.map((step) => step.label),
-    ];
-    const hasWrites = plan.steps.some((step) => step.kind === "write");
-    if (hasWrites) {
-      this.guardedReads.assertWriteAllowed();
-    }
-    const kind = hasWrites
-      ? "mutation-plan"
-      : plan.steps.length + plan.guards.length > 1
-        ? "read-fused"
-        : "read-single";
-    this.budget.consume(kind, plan.guards.length + plan.steps.length, labels);
-
     const effectivePlan: UnifiedFusePlanSpec = {
       ...plan,
       ...(this.columnNameResolver && !plan.columnNameResolver
@@ -379,7 +329,7 @@ export class SingleTripCoordinator {
         : {}),
     };
 
-    return this.connector.executeUnifiedPlan(effectivePlan);
+    return executeStage(this.connector, this.budget, this.guardedReads, effectivePlan);
   }
 
   public withAdditionalBudget<TResult>(
@@ -388,6 +338,14 @@ export class SingleTripCoordinator {
     action: () => Promise<TResult>,
   ): Promise<TResult> {
     return this.budget.withAdditionalBudget(additionalTrips, reason, action);
+  }
+
+  public inspectPlan() {
+    return this.budget.plans.snapshot(this.metrics());
+  }
+
+  public recordDriverRejection(error: Error): void {
+    this.budget.plans.begin("driver").fail(error);
   }
 
   public metrics(): SessionMetrics {

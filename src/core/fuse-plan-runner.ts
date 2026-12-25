@@ -112,6 +112,9 @@ async function flushAndReplayFuseSession<TArgs extends readonly unknown[], TResu
         ...(plan.sourceLocation ? { sourceLocation: plan.sourceLocation } : {}),
         ...(fuseSession.branch.plan ? { readBranch: fuseSession.branch.plan } : {}),
         steps,
+        ...(fuseSession.duplicateReads.length
+          ? { duplicateReads: fuseSession.duplicateReads }
+          : {}),
         guards,
         sequence,
       },

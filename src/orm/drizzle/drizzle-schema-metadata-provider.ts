@@ -31,6 +31,20 @@ export class DrizzleSchemaMetadataProvider implements SchemaMetadataProvider {
         const ref = fk.reference();
         if (ref.columns.length >= 2) {
           const refTableCfg = getTableConfig(ref.foreignTable);
+          if (
+            refTableCfg.schema !== cfg.schema ||
+            ref.columns.some((column, i) => {
+              // FK declarations can contain extra-config proxies. Only the
+              // actual table columns implement the concrete SQL type.
+              const local = cfg.columns.find((c) => c.name === column.name);
+              const foreign = refTableCfg.columns.find(
+                (c) => c.name === ref.foreignColumns[i]?.name,
+              );
+              return !local || local.getSQLType() !== foreign?.getSQLType();
+            })
+          ) {
+            continue;
+          }
           compositeForeignKeys.push({
             columns: ref.columns.map((c) => c.name),
             referencedTable: refTableCfg.name,
@@ -48,6 +62,7 @@ export class DrizzleSchemaMetadataProvider implements SchemaMetadataProvider {
         tableName: cfg.name,
         primaryKey,
         columns: cfg.columns.map((c) => c.name),
+        notNullColumns: cfg.columns.filter((c) => c.notNull).map((c) => c.name),
         ...(uniqueSets.length > 0 ? { uniqueColumns: uniqueSets } : {}),
         ...(compositeForeignKeys.length > 0 ? { compositeForeignKeys } : {}),
       };

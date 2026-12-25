@@ -193,6 +193,7 @@ export class SingleTripPgClient {
     if (this.coordinator.batchesIndependentWrites && !this.coordinator.isInsideFusePlan) {
       return this.coordinator.enqueueIndependentWrite<never>(error);
     }
+    this.coordinator.recordDriverRejection(error);
     throw error;
   }
 
@@ -228,9 +229,11 @@ export class SingleTripPgClient {
 
     const fused = this.coordinator.isInsideFusePlan;
     if (topLevel && fused) {
-      throw new UnsupportedCapabilityError(
-        "postgresql",
-        "WITH writes, MERGE and CALL in a fused plan",
+      return this.refuseQuery(
+        new UnsupportedCapabilityError(
+          "postgresql",
+          "WITH writes, MERGE and CALL in a fused plan",
+        ),
       );
     }
     const automatic =
@@ -264,9 +267,12 @@ export class SingleTripPgClient {
     if (automatic) {
       return this.coordinator.enqueueIndependentWrite(step);
     }
-    const outcome = await this.coordinator.mutate({
-      steps: { [label]: { toMutationStepSpec: () => step } },
-    });
+    const outcome = await this.coordinator.mutate(
+      {
+        steps: { [label]: { toMutationStepSpec: () => step } },
+      },
+      "writes",
+    );
 
     if (!outcome.ok) {
       throw new Error(

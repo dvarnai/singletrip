@@ -14,7 +14,7 @@ export function quotePgIdent(identifier: string): string {
   return `"${identifier.replaceAll('"', '""')}"`;
 }
 
-function resolveStepSqlColumn(
+export function resolveStepSqlColumn(
   step: FuseStepEntry | undefined,
   jsProp: string,
   columnNameResolver: ((prop: string) => string) | undefined,

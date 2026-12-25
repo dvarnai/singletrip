@@ -27,6 +27,7 @@ import type { ReadBatchItem } from "./types/read-batch-item.ts";
 export class ActiveFusePlanSession implements FuseInterceptor {
   public replayOnlyGuard: string | undefined;
   public mode: "capture" | "replay" = "capture";
+  public readonly duplicateReads: { leaderId: string; label: string }[] = [];
   public readonly steps: FuseStepEntry[] = [];
   public readonly guards: FuseGuardEntry[] = [];
   public readonly sequence: FuseSequenceItem[] = [];
@@ -211,6 +212,7 @@ export class ActiveFusePlanSession implements FuseInterceptor {
         followerAst: ast,
         followerMode: itemMode,
       });
+      this.duplicateReads.push({ leaderId: existing.stepId, label: item.label });
       coordinator.recordExternalDeduplication(1);
       return Promise.resolve(
         item.decodeRows(

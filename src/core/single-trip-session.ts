@@ -6,6 +6,7 @@ import type { MutationStepDescriptor } from "./interfaces/mutation-step-descript
 import type { SchemaMetadataProvider } from "./interfaces/schema-metadata-provider.ts";
 import type { SingleTripCoordinator } from "./single-trip-coordinator.ts";
 import type { CoalescedBatchLoader } from "./types/coalesced-batch-loader.ts";
+import type { ExecutionPlan } from "./types/execution-plan.ts";
 import type { GuardedReadOutcome } from "./types/guarded-read-outcome.ts";
 import type { InferredStepResults } from "./types/inferred-step-results.ts";
 import type { MutationOutcome } from "./types/mutation-outcome.ts";
@@ -15,11 +16,15 @@ import type { SessionMetrics } from "./types/session-metrics.ts";
 import type { TableOptimizerMetadata } from "./types/table-optimizer-metadata.ts";
 import type { VerifyContextGuardsOptions } from "./types/verify-context-guards-options.ts";
 
+/** Request-scoped session. Start with db, then add guard and plan APIs as needed. */
 export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
   implements GuardCapableSession, CoalescingSessionLike
 {
+  /** Ordinary queries use the configured driver or ORM directly. @category Queries */
   public readonly db: TDbClient;
+  /** Build named writes for mutate(). @category Explicit plans */
   public readonly step: TMutationBuilder;
+  /** Scheduling internals for adapters and connectors. @category Advanced */
   public readonly coordinator: SingleTripCoordinator;
 
   public constructor(options: {
@@ -36,22 +41,26 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     }
   }
 
+  /** Supply trusted optimizer metadata. @category Advanced */
   public registerSchema(
     source: Readonly<Record<string, TableOptimizerMetadata>> | SchemaMetadataProvider,
   ): void {
     this.coordinator.registerSchemaMetadata(source);
   }
 
+  /** Register a pending request check without dispatching SQL. @category Guards */
   public addContextGuard(name: string, guard: QuerySource): void {
     this.coordinator.addContextGuard(name, guard);
   }
 
+  /** Verify eagerly before an external effect and inspect the outcome. @category Guards */
   public verifyContextGuards<TData = undefined>(
     options?: VerifyContextGuardsOptions<TData>,
   ): Promise<GuardedReadOutcome<string, TData>> {
     return this.coordinator.verifyContextGuards(options);
   }
 
+  /** Share one loader across keys in the same bucket and scope. @category Queries */
   public coalesce<TKey, TValue>(
     bucketKey: string,
     key: TKey,
@@ -60,6 +69,7 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     return this.coordinator.coalesce(bucketKey, key, loader);
   }
 
+  /** Return guard failures as data. The load callback runs concurrently. @category Explicit plans */
   public readWithGuards<TData>(
     guards: Readonly<Record<string, QuerySource>>,
     executeReads: () => Promise<TData>,
@@ -67,6 +77,7 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     return this.coordinator.readWithGuards(guards, executeReads);
   }
 
+  /** Run named atomic writes subject to their SQL preconditions. @category Explicit plans */
   public mutate<
     TGuards extends Readonly<Record<string, QuerySource>> = Readonly<
       Record<string, QuerySource>
@@ -80,6 +91,7 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     return this.coordinator.mutate(plan);
   }
 
+  /** Allow a necessary follow-up in this callback only. @category Advanced */
   public withAdditionalBudget<TResult>(
     additionalTrips: number,
     reason: string,
@@ -88,6 +100,7 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     return this.coordinator.withAdditionalBudget(additionalTrips, reason, action);
   }
 
+  /** Throw on denied outcomes. @category Explicit plans */
   public unwrap<TGuardName extends string, TData>(
     outcome: GuardedReadOutcome<TGuardName, TData>,
   ): TData;
@@ -104,6 +117,12 @@ export class SingleTripSession<TDbClient = unknown, TMutationBuilder = unknown>
     return unwrapGuardedOutcome(outcome);
   }
 
+  /** Inspect scheduling decisions so far without running or replaying a query. @category Diagnostics */
+  public inspectPlan(): ExecutionPlan {
+    return this.coordinator.inspectPlan();
+  }
+
+  /** Return budget and statement counters. @category Diagnostics */
   public metrics(): SessionMetrics {
     return this.coordinator.metrics();
   }

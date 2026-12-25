@@ -81,6 +81,8 @@ function prepareExamples() {
       "docs/eliminating-waterfalls.md",
       "function recordEvents(",
     ),
+    repository: example("docs/semantic-contract.md", "function findInvoice("),
+    inspector: example("docs/debugging-and-sourcemaps.md", "function inspectProjects("),
     quickstart: example("README.md", "export async function summary("),
     raw: example("README.md", "export async function loadProjectTeam("),
     reserve: example(

@@ -8,15 +8,16 @@ import type { ConnectorUnifiedPlanResponse } from "../../core/types/connector-un
 import type { MutationGuardSpec } from "../../core/types/mutation-guard-spec.ts";
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
+import type { PlanReporter } from "../../core/types/plan-reporter.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
 import type { UnifiedFusePlanSpec } from "../../core/types/unified-fuse-plan-spec.ts";
 import type { PgDriverClient } from "./interfaces/pg-driver-client.ts";
 import { canonicalizePgReadPayload } from "./pg-ast-canonicalizer.ts";
 import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
 import {
+  buildPgReadEnvelope,
   compilePgGuardedReadEnvelope,
   compilePgMutationPlan,
-  compilePgReadEnvelope,
 } from "./pg-envelope-compiler.ts";
 import {
   arrayModeTextTypeParser,
@@ -24,12 +25,13 @@ import {
   guardedReadItem,
   parseJsonRowsPayload,
 } from "./pg-envelope-rows.ts";
-import { compilePgFusePlan } from "./pg-fuse-compiler.ts";
+import { buildPgFusePlan } from "./pg-fuse-compiler.ts";
 import { firstFailedGuard } from "./pg-guard-ctes.ts";
 import { assertPgGuardedReads } from "./pg-guarded-reads.ts";
 import { assertIndependentPgWrites } from "./pg-independent-writes.ts";
-import { planPkPointLookupCoalescing } from "./pg-pk-coalesce-optimizer.ts";
+import { planPgLookups } from "./pg-pk-coalesce-optimizer.ts";
 import { fingerprintPgReadSql } from "./pg-read-fingerprint.ts";
+import { PgReadPlanReporter } from "./pg-read-plan-reporter.ts";
 import { parsePgReadRecords, pgTextTypes } from "./pg-text-rows.ts";
 import { PgTopLevelWrite } from "./pg-top-level-write.ts";
 
@@ -111,34 +113,40 @@ export class PostgresConnector implements DatabaseConnector {
   public executeReadBatch<TResult>(
     items: readonly ReadBatchItem<TResult>[],
     reportSavings?: (savedPhysicalQueries: number) => void,
+    reportPlan?: PlanReporter,
   ): Promise<readonly TResult[]>;
   public executeReadBatch(
     items: readonly ReadBatchItem[],
     reportSavings?: (savedPhysicalQueries: number) => void,
+    reportPlan?: PlanReporter,
   ): Promise<readonly unknown[]>;
   public async executeReadBatch(
     items: readonly ReadBatchItem[],
     reportSavings?: (savedPhysicalQueries: number) => void,
+    reportPlan?: PlanReporter,
   ): Promise<readonly unknown[]> {
     if (items.length === 0) {
       return [];
     }
 
-    const coalescedPlan = planPkPointLookupCoalescing(items);
+    const reporter = reportPlan ? new PgReadPlanReporter(reportPlan) : undefined;
+    const coalescedPlan = planPgLookups(items, reporter);
     if (coalescedPlan) {
       const reducedResults = await this.executePhysicalReadItems(
         coalescedPlan.reducedItems,
+        reporter,
       );
       const results = coalescedPlan.demultiplex(reducedResults);
       reportSavings?.(coalescedPlan.savedPhysicalQueries);
       return results;
     }
 
-    return this.executePhysicalReadItems(items);
+    return this.executePhysicalReadItems(items, reporter);
   }
 
   private async executePhysicalReadItems(
     items: readonly ReadBatchItem[],
+    reporter?: PgReadPlanReporter,
   ): Promise<readonly unknown[]> {
     if (items.length === 0) {
       return [];
@@ -160,6 +168,7 @@ export class PostgresConnector implements DatabaseConnector {
         | undefined;
       const isArrayMode = single.resultMode === "array";
 
+      reporter?.emit();
       const response = await this.client.query({
         text: single.payload.sql,
         values: single.payload.params,
@@ -173,7 +182,7 @@ export class PostgresConnector implements DatabaseConnector {
       return [single.decodeRows(response.rows)];
     }
 
-    const row = await this.executeEnvelope(compilePgReadEnvelope(items));
+    const row = await this.executeEnvelope(buildPgReadEnvelope(items, reporter));
     return decodeReadEnvelope(items, row);
   }
 
@@ -181,6 +190,7 @@ export class PostgresConnector implements DatabaseConnector {
     guards: readonly MutationGuardSpec[],
     items: readonly ReadBatchItem<readonly unknown[]>[],
     originals?: readonly ReadBatchItem[],
+    reportPlan?: PlanReporter,
   ): (
     reportSavings?: (savedPhysicalQueries: number) => void,
   ) => Promise<readonly (readonly unknown[])[]> {
@@ -196,12 +206,14 @@ export class PostgresConnector implements DatabaseConnector {
     }
 
     const typed = items.map(guardedReadItem);
+    const reporter = reportPlan ? new PgReadPlanReporter(reportPlan) : undefined;
     const grouped = typed.some((item) => item.driverOptions?.singletripForceJsonEnvelope)
       ? null
-      : planPkPointLookupCoalescing(typed);
+      : planPgLookups(typed, reporter);
     const physical = grouped?.reducedItems ?? typed;
     const compiled = compilePgGuardedReadEnvelope(guards, physical);
     return async (reportSavings) => {
+      reporter?.emit();
       const row = await this.executeEnvelope(compiled);
       const failed = firstFailedGuard(guards, row[1]);
       if (failed) {
@@ -331,8 +343,9 @@ export class PostgresConnector implements DatabaseConnector {
 
   public async executeUnifiedPlan(
     plan: UnifiedFusePlanSpec,
+    reportPlan?: PlanReporter,
   ): Promise<ConnectorUnifiedPlanResponse> {
-    const row = await this.executeEnvelope(compilePgFusePlan(plan));
+    const row = await this.executeEnvelope(buildPgFusePlan(plan, reportPlan));
     const ok = Boolean(row[0]);
     const rawGuards: unknown =
       typeof row[1] === "string" ? (JSON.parse(row[1]) as unknown) : row[1];

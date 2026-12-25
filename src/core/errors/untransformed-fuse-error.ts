@@ -1,5 +1,11 @@
+import { untransformedFusion } from "./query-error-guidance.ts";
+
 export class UntransformedFuseError extends Error {
   public readonly targetName: string;
+
+  public get hint(): string {
+    return untransformedFusion.hint;
+  }
 
   public constructor(targetName: string) {
     super(

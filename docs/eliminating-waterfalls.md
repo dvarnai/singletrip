@@ -6,6 +6,8 @@ Use these five techniques with an ordinary request-scoped SingleTrip session. Th
 
 Want to keep sequential `await` calls and JavaScript checks? See [experimental compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
 
+For a small repository surface, accept [`QuerySession<TSession>`](./semantic-contract.md#the-session-api) and pass the existing session. After calls settle, use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) at the request boundary. Two operations under one `trip` shared a dispatch. A subsequent `budget_exceeded` attempt with `trip: null` points to work that arrived too late or lacked a common allowance. Inspect its `diagnostic.hint` before changing the budget.
+
 ## Why sequential calls take separate trips
 
 ```ts
