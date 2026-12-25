@@ -34,6 +34,12 @@ export function describePgStatement(sqlText: string) {
   return {
     kind: statementKind(info),
     command: info.command,
+    // Utility commands and SELECT INTO can modify the database even though
+    // they use the historical read fallback on an unguarded session.
+    unsafeWithGuards:
+      info.intent === "unknown" ||
+      (info.intent === "read" &&
+        /\bINTO\b/iu.test(stripped.replace(/"(?:""|[^"])*"/gu, ""))),
     unsupported: info.multiple || (info.withClause && info.intent === "unknown"),
     requiresTopLevel: info.modifyingCte || standalone,
     topLevel: info.intent === "write" && (info.withClause || standalone),

@@ -6,6 +6,7 @@ import type { PgSingleTripSession } from "../../src/connectors/pg/index.ts";
 import {
   CoalescingRepository,
   InteractiveTransactionForbiddenError,
+  UnsupportedCapabilityError,
 } from "../../src/index.ts";
 import { withDrizzle } from "../../src/orm/drizzle/index.ts";
 import { CRM_DDL, crmSchema, organizations } from "../fixtures/crm-schema.ts";
@@ -131,7 +132,9 @@ describe("ORM-Agnostic singletrip/pg: Raw pg, Kysely, and Mixed Drizzle Fusion (
 
     await expect(
       pgSession.db.query("UPDATE organizations SET credits = 0"),
-    ).rejects.toThrow(/unverified context guards/iu);
+    ).rejects.toBeInstanceOf(UnsupportedCapabilityError);
+    expect(spyClient.queries).toHaveLength(1);
+    expect(pgSession.metrics().roundTripsUsed).toBe(1);
 
     const mutation = await pgSession.mutate({
       steps: {

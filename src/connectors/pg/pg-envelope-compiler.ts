@@ -2,6 +2,7 @@ import type { CompiledQueryPayload } from "../../core/types/compiled-query-paylo
 import type { MutationPlanSpec } from "../../core/types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "../../core/types/mutation-step-spec.ts";
 import type { ReadBatchItem } from "../../core/types/read-batch-item.ts";
+import { PG_MUTATION_GUARD, preparePgGuardedWrites } from "./pg-automatic-guards.ts";
 import { assertPgBatchShape, PgBatchWrite } from "./pg-batch-write.ts";
 import {
   buildGuardReusedQuery,
@@ -90,7 +91,12 @@ function buildCteRefReadProjection(
   return `COALESCE(to_json(ARRAY(${aggExpr} FROM "${cteName}" AS "${alias}")), '[]'::json)`;
 }
 
-function appendReadProjection(item: ReadBatchItem, index: number, params: unknown[]) {
+function appendReadProjection(
+  item: ReadBatchItem,
+  index: number,
+  params: unknown[],
+  guarded = false,
+) {
   const cleanSql = stripTrailingSemicolon(item.payload.sql);
   const shiftedSql = offsetPgParameters(cleanSql, params.length);
   params.push(...item.payload.params);
@@ -103,7 +109,10 @@ function appendReadProjection(item: ReadBatchItem, index: number, params: unknow
           item.resultMode,
           item.columnCastModes,
         );
-  return `${projection} AS "r${String(index)}"`;
+  const result = guarded
+    ? `CASE WHEN ${PG_MUTATION_GUARD} THEN ${projection} END`
+    : projection;
+  return `${result} AS "r${String(index)}"`;
 }
 
 export function compilePgReadEnvelope(
@@ -193,13 +202,29 @@ function buildStepOutputProjection(
   );
 }
 
-export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayload {
+function prepareAutomaticWrites(plan: MutationPlanSpec) {
+  // The public compiler can receive plans from outside the coordinator.
+  // Recheck every direct write before embedding a guard or a snapshot read.
+  if (
+    plan.guards.length &&
+    (plan.snapshotReads?.length ||
+      plan.steps.some(
+        (step) =>
+          step.driverOptions?.singletripBatch !== undefined ||
+          step.driverOptions?.singletripTopLevel !== undefined,
+      ))
+  ) {
+    return preparePgGuardedWrites(plan);
+  }
   if (plan.snapshotReads?.length) {
-    // This public compiler also accepts plans from outside the coordinator.
-    // Never trust a mixed plan to have passed the queue's preflight checks.
     assertPgBatchShape(plan);
     assertIndependentPgWrites(plan.steps);
   }
+  return undefined;
+}
+
+export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayload {
+  const automatic = prepareAutomaticWrites(plan);
   const params: unknown[] = [];
   const ctes: string[] = [];
   const hasGuards = plan.guards.length > 0;
@@ -220,19 +245,28 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
       }
     }
     const lastGuardCte = `_st_g${String(plan.guards.length - 1)}`;
+    // A null summary distinguishes a missing column privilege from a
+    // normal false context guard. Both gate every write and snapshot.
+    const gate = automatic?.privileges
+      ? `CASE WHEN "ok" THEN NULLIF(${automatic.privileges}, false) ELSE false END`
+      : '"ok"';
     ctes.push(
-      `"_st_guard_summary" AS (SELECT (SELECT "ok" FROM "${lastGuardCte}") AS "all_passed")`,
+      `"_st_guard_summary" AS (SELECT ${gate} AS "all_passed" FROM "${lastGuardCte}")`,
     );
   }
 
-  const guardPredicate = '(SELECT "all_passed" FROM "_st_guard_summary")';
   const stepProjections: string[] = [];
 
   for (const [index, step] of plan.steps.entries()) {
     const cteName = `_st_s${String(index)}`;
-    const sourcePayload = hasGuards
-      ? step.buildGuardedQuery(guardPredicate)
-      : step.unguardedQuery;
+    const sourcePayload = automatic
+      ? automatic.writes[index]
+      : hasGuards
+        ? step.buildGuardedQuery(PG_MUTATION_GUARD)
+        : step.unguardedQuery;
+    if (!sourcePayload) {
+      throw new Error("Missing guarded PostgreSQL write.");
+    }
     const cleanStep = stripTrailingSemicolon(sourcePayload.sql);
     const shiftedStep = offsetPgParameters(cleanStep, params.length);
     params.push(...sourcePayload.params);
@@ -257,11 +291,11 @@ export function compilePgMutationPlan(plan: MutationPlanSpec): CompiledQueryPayl
   // tables directly, without depending on the DML CTEs' RETURNING values.
   if (plan.snapshotReads) {
     for (const [index, item] of plan.snapshotReads.entries()) {
-      stepProjections.push(appendReadProjection(item, index, params));
+      stepProjections.push(appendReadProjection(item, index, params, hasGuards));
     }
   }
 
-  const okExpr = hasGuards ? guardPredicate : "true";
+  const okExpr = hasGuards ? PG_MUTATION_GUARD : "true";
   const guardsArrayExpr = hasGuards
     ? `json_build_array(${plan.guards.map((_, index) => `(SELECT "ok" FROM "_st_g${String(index)}")`).join(", ")})`
     : "'[]'::json";

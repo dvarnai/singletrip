@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { integer, numeric, pgTable, text, uuid } from "drizzle-orm/pg-core";
 import { Kysely, PostgresDialect } from "kysely";
-import { generateUuidV7 } from "singletrip";
+import { generateUuidV7, GuardRejectedError } from "singletrip";
 import { createDrizzlePgSession, withDrizzle } from "singletrip/drizzle";
 import { createPgSession, pgSql } from "singletrip/pg";
 import type { PgSingleTripSession } from "singletrip/pg";
@@ -294,15 +294,14 @@ describe("Independent write failures", () => {
     verifyBatch(client, session, 2);
   });
 
-  it("preserves direct-write restrictions for an unverified context guard", async () => {
+  it("applies a pending context guard to both direct inserts in one trip", async () => {
     const { client, session, db } = request();
     session.addContextGuard("admission", pgSql`SELECT 1 WHERE false`);
     const writes = [db.query(insert, [a, "one"]), db.query(insert, [b, "two"])];
     await Promise.all(
-      writes.map((write) => expect(write).rejects.toThrow(/unverified context guards/iu)),
+      writes.map((write) => expect(write).rejects.toBeInstanceOf(GuardRejectedError)),
     );
-    expect(client.queries).toHaveLength(0);
-    expect(session.metrics().roundTripsUsed).toBe(0);
+    verifyBatch(client, session, 3);
     expect(await state()).toEqual(unchanged);
   });
 

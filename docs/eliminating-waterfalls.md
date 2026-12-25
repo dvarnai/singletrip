@@ -2,7 +2,7 @@
 
 Use these five techniques with an ordinary request-scoped SingleTrip session. They need no decorators, directives, bundler plugins or Node.js import hooks. You decide which reads start together and which dependencies PostgreSQL resolves in one statement.
 
-**Need to check permission and write in 1 RTT?** Put the check and the write in [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). An ordinary `await` followed by a JavaScript check and a write needs another trip. A snapshot read in a batch cannot block the write.
+**Need to check permission and write in 1 RTT?** Register a [context guard](./auth-and-middleware.md#write-only-endpoints) and issue a supported write on the same session. For an explicit set of checks and steps, use [one `session.mutate` plan](#2-guard-writes-with-sessionmutate). Awaiting a read and checking its result in JavaScript before starting a write takes two trips.
 
 Want to keep sequential `await` calls and JavaScript checks? See [experimental compiler-assisted fusion with `@fused` or `"use singletrip"`](./cross-await-fusion.md).
 
@@ -32,7 +32,7 @@ The session can batch only queries that have already started. Here `getDeal` sta
 
 The runtime batches eligible **reads** by default. Each direct **write** normally takes its own trip, even inside `Promise.all`. For independent writes that can run in either order and commit together, opt in on the request session.
 
-A single conditional write can already do the job. For example, if you only need to spend one credit and learn the new balance, use the PostgreSQL session directly when there are no pending context guards.
+A single conditional write can already do the job. For example, if you only need to spend one credit and learn the new balance, issue the update directly. Any pending context guards run in the same trip.
 
 ```ts
 const { rows } = await session.db.query<{ credits: number }>(
@@ -42,7 +42,7 @@ const { rows } = await session.db.query<{ credits: number }>(
 const remainingCredits = rows[0]?.credits ?? null;
 ```
 
-Here `null` means no row matched, either because the organization was missing or because it had no credits. To distinguish failure reasons, apply pending context guards or name each write in a plan, use `session.mutate({ guards, steps })`. Pass the checks and write descriptors together. If you first `await` a separate database read, that read and the mutation take two trips.
+Here `null` means no row matched, either because the organization was missing or because it had no credits. If a context guard fails, the query rejects with `GuardRejectedError` instead of returning an empty result. Use `session.mutate({ guards, steps })` to name route-specific checks and inspect the failed guard in the outcome.
 
 ### Start independent writes together
 
@@ -77,7 +77,7 @@ export async function recordEvents(
 
 The two inserts share one trip. Each caller gets its own result. A database error rolls back both inserts. Awaiting the first write before starting the second costs two trips and exceeds the default budget. For many rows with the same shape, consider a single `pgBulkInsert`.
 
-The option applies to concurrent direct writes across the whole session, including calls through Drizzle or Kysely. Check the [accepted SQL and independence requirements](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) before enabling it. Unsupported groups fail before dispatch. The write option by itself also rejects a window containing reads.
+The option applies to concurrent direct writes across the whole session, including calls through Drizzle or Kysely. Check the [accepted SQL and independence requirements](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) before enabling it. Pending context guards run once per group and gate all its writes. Unsupported groups fail before dispatch. The write option by itself also rejects a window containing reads.
 
 ### Read the pre-write snapshot
 
@@ -107,7 +107,7 @@ export async function adjustStock(client: PgDriverClient, id: string, units: num
 
 With 7 units in stock and no concurrent changes, setting the quantity to 4 returns `{ before: 7, after: 4 }` in one trip, even if the update starts first. The `SELECT` sees the statement snapshot. `RETURNING` reports the actual update. A concurrent writer may change the row between the snapshot and the update, so use a predicate on the write itself for concurrency checks.
 
-**Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Use `session.mutate` for a permission check and a write in the same trip. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
+**Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Register a context guard or put the permission check in `session.mutate`. When a pending guard fails, every caller in that same mixed statement rejects. A read that reaches a separate window needs its own protection. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
 
 ## Five ways to use one round trip
 
@@ -130,7 +130,7 @@ This fetches the deal even when the member check fails. To check permissions in 
 
 ### 2. Guard writes with `session.mutate`
 
-Use `session.step` to describe each write and `session.mutate` to execute the entire plan once. In this Drizzle example, the guards check the caller's role and the organization's balance. The `UPDATE` also requires a positive balance because another request could spend the last credit concurrently. Check `RETURNING` to confirm that the debit actually happened.
+Choose an explicit plan when all these steps must run together or the route needs to distinguish named failures. Use `session.step` to describe each write and `session.mutate` to execute the entire plan once. In this Drizzle example, the guards check the caller's role and the organization's balance. The `UPDATE` also requires a positive balance because another request could spend the last credit concurrently. Check `RETURNING` to confirm that the debit actually happened.
 
 ```ts
 // The guards and the debit share one statement.

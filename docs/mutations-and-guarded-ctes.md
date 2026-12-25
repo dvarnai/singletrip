@@ -1,6 +1,6 @@
 # 1-RTT Mutations & Guarded CTEs
 
-**For one round trip without experimental `@fused`, use `session.mutate` when a check must gate a write or the plan must include an exact set of steps.** Supply the checks as `guards` with the write descriptors in `steps`. If a single conditional statement covers the operation, issue it directly. Concurrent independent writes and pre-write snapshot reads have separate runtime opt-ins below.
+**One supported write automatically includes pending context guards in its single round trip.** Use `session.mutate({ guards, steps })` when you need route-specific checks, named outcomes or an exact set of steps. Independent writes and pre-write snapshot reads have separate runtime opt-ins. All three approaches work without experimental `@fused`.
 
 ## Why Interactive Transactions Are Forbidden
 
@@ -11,7 +11,42 @@ Calling `session.db.transaction(...)` (or `kysely.transaction()` / `BEGIN` over 
 - **First-Party Drizzle (`singletrip/drizzle`):** `PgMutationStepFactory` (`session.step.insert`, `session.step.update`, `session.step.delete`) returns typed step builders (`PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder`).
 - **ORM-Agnostic Raw SQL & Kysely (`singletrip/pg`):** `PgRawStepFactory` (`pgSession.step.raw({ kind, unguarded, guarded })`) compiles parameterized `pgSql` fragments or Kysely write queries into guarded CTE steps with zero Drizzle dependency.
 - **Universal `guards` Input:** Every guard in `session.mutate({ guards, steps })` accepts a Drizzle query builder, a Kysely query builder, or a `pgSql` / `{ sql, params }` object directly via `normalizeQuerySource`—no `.toSQL()` or `.compile()` calls needed.
-- **Direct Driver Writes (`SingleTripPgClient`):** Single unguarded writes executed directly through `pgSession.db.query("INSERT ...")`, Drizzle `session.db.insert(...)`, or Kysely `kysely.insertInto(...).execute()` consume `1 RTT` from the session budget, and automatically reject if unverified context guards exist on the session (preventing accidental auth bypasses).
+- **Direct driver writes.** Raw pg, Drizzle and Kysely use the same guard handling when they send SQL through the session's `SingleTripPgClient`.
+
+## Automatic context guards
+
+Register a check and issue the write on the same request session. The check passes if its query **returns at least one row**. Use `SELECT 1 WHERE …`. A bare `SELECT false` returns a row and passes.
+
+```ts
+import { pgSql, type PgSingleTripSession } from "singletrip/pg";
+
+export async function renameOrganization(
+  session: PgSingleTripSession,
+  userId: string,
+  orgId: string,
+  name: string,
+) {
+  session.addContextGuard(
+    "auth:admin",
+    pgSql`SELECT 1 FROM members
+          WHERE id = ${userId} AND org_id = ${orgId} AND role = 'admin'`,
+  );
+  return session.db.query<{ id: string }>(
+    "UPDATE organizations SET name = $1 WHERE id = $2 RETURNING id",
+    [name, orgId],
+  );
+}
+```
+
+Registration costs zero trips. In one statement PostgreSQL checks the guards in order, stops at the first failure and gates every write on the combined result. An update or delete keeps its original `WHERE` predicate. An insert selects its input rows only if all checks pass. Scope the target rows to the same tenant as the guard.
+
+- **Allowed.** Each caller gets its own result, including `rowCount` and any `RETURNING` rows. A write matching zero rows still succeeds.
+- **Denied.** No target rows change. Every caller in the statement rejects with `GuardRejectedError` naming the first failed check. This spends one trip. Statement-level triggers can still run on zero rows. See [guard lifetimes and HTTP errors](./auth-and-middleware.md#write-only-endpoints).
+- **Unsupported.** The session rejects the whole window before spending a trip. It never removes the check, retries the write or runs a separate authorization query.
+
+While guards are pending, utility commands and `SELECT INTO` are rejected. Even a single guarded write must fit the [write grammar](#which-writes-can-share-a-trip). In guarded multi-row inserts, use uncast parameters, plain strings or `NULL`. A column can use `DEFAULT` if every row uses it. PostgreSQL resolves the omitted defaults. A missing `INSERT` privilege on one of those columns blocks the whole statement and rejects callers with `UnsupportedCapabilityError` after one trip. For more complex writes use an explicit [guarded raw step](#orm-agnostic-raw--kysely-mutation-steps-pgrawstepfactory--pgsql) where supported.
+
+Use trusted, read-only guard queries. Automatic guards accept one non-locking `SELECT` per check, including joins, `EXISTS` and expressions such as `now()`. Keep functions side-effect free. The validator rejects comments, `WITH`, `SELECT INTO`, locking clauses, reserved `_st_` identifiers and unsupported tokens. Bind data as parameters. Up to 100 guards can accompany up to 100 writes and snapshot reads combined. The 65,535 parameter limit includes every guard.
 
 ## Automatic batching of independent writes
 
@@ -32,7 +67,7 @@ Start calls together, for example with `Promise.all`. Raw pg calls, Drizzle buil
 
 Use bound parameters, plain literals or `DEFAULT` in values and assignments. Supported parameter casts are `uuid`, `text`, `int`, `integer`, `int4`, `bigint`, `int8`, `bool`, `boolean` and `numeric`. Predicates can use simple column comparisons to values or `IS [NOT] NULL` joined by `AND`, with up to 16 levels of parentheses. Use simple or double-quoted identifiers up to 63 UTF-8 bytes, optional schema qualification and no table aliases. The `_st_` prefix is reserved.
 
-A group can contain up to 100 statements including any snapshot reads and 65,535 parameters. Number each query's placeholders from `$1` without gaps. A trailing semicolon is fine. Comments, function calls, subqueries, `WITH`, `INSERT … SELECT`, `ON CONFLICT`, `UPDATE … FROM`, `DELETE … USING`, `MERGE` and `CALL` are outside the group grammar. A lone write still runs as a standalone driver command under the usual direct-write restrictions.
+A group can contain up to 100 statements including any snapshot reads and 65,535 parameters. Number each query's placeholders from `$1` without gaps. A trailing semicolon is fine. Comments, function calls, subqueries, `WITH`, `INSERT … SELECT`, `ON CONFLICT`, `UPDATE … FROM`, `DELETE … USING`, `MERGE` and `CALL` are outside the group grammar. With batching enabled, a lone write without pending context guards or snapshot reads uses a standalone driver command.
 
 ### Pre-write snapshot reads
 
@@ -40,13 +75,13 @@ Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: tru
 
 - A mixed window can select target columns, optionally with `AS` aliases, a standalone `*` or `table.*`, or `1` from one table. `SELECT 1` also works without a table. The same simple `WHERE` predicates as writes are supported, plus an optional integer or parameterized `LIMIT`. No joins, table aliases, ordering, aggregates, functions, subqueries, comments, `WITH` or locking clauses.
 - A read can reference a table that a sibling write changes. It sees the original table snapshot, even if the write was submitted first. `RETURNING` exposes changed rows. A fresh table read needs a later trip. See the [stock adjustment example](./eliminating-waterfalls.md#read-the-pre-write-snapshot).
-- A read returning zero rows cannot cancel a write. Use `session.mutate` for an authorization, existence or other prerequisite check. Pending context guards, explicit read guards and guarded read loaders cannot participate. A SQL error in any read or write rolls back the entire statement.
+- A read returning zero rows cannot cancel a write. Pending context guards gate both the writes and the snapshot reads in that statement. Use `session.mutate` for route-specific prerequisites. Explicit read guards and guarded read loaders cannot join. Protect standalone reads separately with `session.readWithGuards`. A SQL error in any read or write rolls back the entire statement.
 - The combined statement and parameter limits cover every call. Mixed batches preserve individual results without deduplication, and every write must pass the group checks even when only one write is present.
 
 ### Failure and timing
 
 - The batch covers calls that reach the same coordinator before eight quiet microtasks elapse. Awaiting a result, doing I/O, or preparing more work later can create another group. `Promise.all` cannot guarantee atomicity across windows. Use an explicit `session.mutate` when membership must be fixed in advance.
-- A mixed window without the snapshot opt-in, an unsupported group, a pending context guard or a missing common trip allowance rejects the group before dispatch. The runtime never splits or retries it. Writes inside guarded read callbacks remain forbidden. Explicit mutation plans and compiled stages dispatch separately.
+- A mixed window without the snapshot opt-in, an unsupported group or guard, or a missing common trip allowance rejects the group before dispatch. The runtime never splits or retries it. Writes inside guarded read callbacks remain forbidden. Explicit mutation plans and compiled stages dispatch separately.
 - A database error rejects every caller and rolls back the statement. A predicate matching zero rows is a successful write with `rowCount: 0`. Other writes still run. If that would be wrong, enforce the condition with a guard or a single SQL operation.
 - Result parsing happens after execution. A throwing custom field parser rejects that caller alone and the changes may already be committed. Check the outcome before retrying.
 
@@ -196,7 +231,7 @@ For explicit plans, keep these constraints in mind.
 
 - Avoid modifying the same row twice in a statement. PostgreSQL cannot guarantee which change wins.
 - Generate parent IDs upfront on the client with `generateUuidV7()` so parent and child steps share the UUID in memory before sending the 1-RTT CTE.
-- Upserts (`onConflictDoNothing` and `onConflictDoUpdate`) and partial/full `.returning()` projections are supported in both guarded and unguarded plans.
+- Upserts (`onConflictDoNothing` and `onConflictDoUpdate`) and partial/full `.returning()` projections are supported in explicit Drizzle mutation plans with or without guards. Automatic guarded writes reject upserts.
 
 ---
 

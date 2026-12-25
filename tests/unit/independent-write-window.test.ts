@@ -133,8 +133,8 @@ describe("Direct write windows", () => {
       expect(
         db.query("UPDATE stock SET units=2; DELETE FROM stock"),
       ).rejects.toBeInstanceOf(UnsupportedCapabilityError),
-      expect(db.query(insert, ["restricted"])).rejects.toThrow(
-        /unverified context guards/u,
+      expect(db.query(insert, ["restricted"])).rejects.toBeInstanceOf(
+        InteractiveTransactionForbiddenError,
       ),
     ]);
     expect(query).not.toHaveBeenCalled();
@@ -165,9 +165,15 @@ describe("Direct write windows", () => {
     const calls = [write("one"), write("two")];
     await Promise.resolve();
     session.addContextGuard("member", pgSql`SELECT 1 WHERE FALSE`);
-    await refused(calls, /unverified context guards/u);
-    expect(query).not.toHaveBeenCalled();
-    expect(session.metrics().roundTripsUsed).toBe(0);
+    query.mockResolvedValueOnce({ rows: [[false, [false], null, null]] });
+    await refused(calls, /guard check rejected request: \[member\]/iu);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(session.metrics().history).toMatchObject([
+      {
+        labels: ["guard:member", "mutate:insert:events", "mutate:insert:events"],
+        statementCount: 3,
+      },
+    ]);
   });
 
   it.each(["active", "another"])(
@@ -178,9 +184,18 @@ describe("Direct write windows", () => {
       const checking = session.verifyContextGuards();
       session.addContextGuard(name, pgSql`SELECT 1 WHERE FALSE`);
       await expect(checking).resolves.toMatchObject({ ok: true });
-      await refused([write("one"), write("two")], /unverified context guards/u);
-      expect(query).toHaveBeenCalledTimes(1);
+      query.mockResolvedValueOnce({ rows: [[false, [false], null, null]] });
+      await Promise.all(
+        [write("one"), write("two")].map((call) =>
+          expect(call).rejects.toMatchObject({
+            name: "GuardRejectedError",
+            failedGuards: [name],
+          }),
+        ),
+      );
+      expect(query).toHaveBeenCalledTimes(2);
       expect(query.mock.calls[0]?.[0].text).toBe("SELECT 1");
+      expect(query.mock.calls[1]?.[0].text).toContain("SELECT 1 WHERE FALSE");
     },
   );
 
@@ -341,7 +356,7 @@ it("retains a guard replaced while a fused operation is in flight", async () => 
   await compiledWrite(client);
   expect(coordinator.hasUnverifiedContextGuards).toBe(true);
   await expect(client.query(insert, ["protected"])).rejects.toThrow(
-    /unverified context guards/u,
+    /guarded direct writes/u,
   );
   expect(coordinator.metrics().roundTripsUsed).toBe(1);
 });

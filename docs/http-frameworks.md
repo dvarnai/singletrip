@@ -14,7 +14,7 @@ Each adapter factory (`createHonoSingleTrip`, `createIttySingleTrip`, `createExp
 
 1. **Strictly Request-Scoped Lifecycle & Teardown:** Binds one fresh `SingleTripSession` per HTTP request and closes per-invocation pools (such as Cloudflare Hyperdrive `pg.Pool`) automatically when the request completes.
 2. **Lazy Auth (`0 RTT`) & Eager Auth (`1 RTT`):** Pair `toolkit.lazyAuth(...)` for DB routes with `toolkit.eagerAuth(...)` for routes acting before any DB call (R2, LLMs, Stripe).
-3. **Ergonomic `session.unwrap(outcome)` & Automatic Status Mapping:** Throw `GuardRejectedError` via `session.unwrap(...)` (or `unwrapGuardedOutcome(...)`) and let the toolkit convert failed guards to JSON responses via `defaultGuardFailureMapper`:
+3. **Automatic status mapping.** A [direct write with pending context guards](./auth-and-middleware.md#write-only-endpoints) throws `GuardRejectedError` on denial. For `readWithGuards` and `mutate`, call `session.unwrap(outcome)` or `unwrapGuardedOutcome(outcome)` to throw the same error. The toolkit maps it to JSON responses via `defaultGuardFailureMapper`.
    - `auth:session*` / `auth:token*` / `unauthenticated` -> **`401 Unauthorized`**
    - `auth:*` / `role:*` / `permission:*` -> **`403 Forbidden`**
    - `domain:*` (or other guards) -> **`409 Conflict`**

@@ -8,6 +8,7 @@ import type { PgCursorLike } from "./interfaces/pg-cursor-like.ts";
 import type { PgPoolClientLike } from "./interfaces/pg-pool-client-like.ts";
 import type { PgPoolLike } from "./interfaces/pg-pool-like.ts";
 import { PgBatchWrite } from "./pg-batch-write.ts";
+import { guardPgDirectWrite } from "./pg-guarded-write.ts";
 import { describePgStatement } from "./pg-sql-classifier.ts";
 import { decodePgFields, pgTextTypes } from "./pg-text-rows.ts";
 import { PgTopLevelWrite } from "./pg-top-level-write.ts";
@@ -33,6 +34,7 @@ function normalizePgCommand(verb: string): PgQueryResult["command"] {
 function queryRestriction(
   statement: ReturnType<typeof describePgStatement>,
   pool: boolean,
+  coordinator: SingleTripCoordinator,
 ) {
   if (pool && statement.command === "CALL") {
     return new UnsupportedCapabilityError(
@@ -47,6 +49,12 @@ function queryRestriction(
     return new UnsupportedCapabilityError(
       "postgresql",
       "multiple statements or unsupported WITH syntax",
+    );
+  }
+  if (statement.unsafeWithGuards && coordinator.hasUnverifiedContextGuards) {
+    return new UnsupportedCapabilityError(
+      "postgresql",
+      "utility commands or SELECT INTO with pending context guards",
     );
   }
   return undefined;
@@ -198,7 +206,7 @@ export class SingleTripPgClient {
     pool = false,
   ): Promise<PgQueryResult<TRow>> {
     const statement = describePgStatement(config.text);
-    const refused = queryRestriction(statement, pool);
+    const refused = queryRestriction(statement, pool, this.coordinator);
     if (refused) {
       return this.refuseQuery(refused);
     }
@@ -225,24 +233,18 @@ export class SingleTripPgClient {
         "WITH writes, MERGE and CALL in a fused plan",
       );
     }
-    if (this.coordinator.hasUnverifiedContextGuards && !fused) {
-      return this.refuseQuery(
-        new Error(
-          "Direct driver writes cannot execute while unverified context guards exist on the session. " +
-            "Use session.mutate({ guards, steps }) or await session.verifyContextGuards() first.",
-        ),
-      );
-    }
-
-    const queued = this.coordinator.batchesIndependentWrites && !fused;
-    const payload = { sql: config.text, params: queued ? params.slice() : params };
+    const automatic =
+      !fused &&
+      (this.coordinator.batchesIndependentWrites ||
+        this.coordinator.hasUnverifiedContextGuards);
+    const payload = { sql: config.text, params: automatic ? params.slice() : params };
     const direct = topLevel ? new PgTopLevelWrite() : undefined;
-    const batch = queued && !topLevel ? new PgBatchWrite() : undefined;
+    const batch = automatic && !topLevel ? new PgBatchWrite() : undefined;
     const step: MutationStepSpec<PgQueryResult<TRow>> = {
       name: label,
       kind: verb === "DELETE" ? "delete" : verb === "UPDATE" ? "update" : "insert",
       unguardedQuery: payload,
-      buildGuardedQuery: () => payload,
+      buildGuardedQuery: (predicate) => guardPgDirectWrite(step, predicate),
       resultMode,
       driverOptions: {
         types: pgTextTypes,
@@ -259,7 +261,7 @@ export class SingleTripPgClient {
           direct?.rowCount ?? batch?.rowCount,
         ),
     };
-    if (queued) {
+    if (automatic) {
       return this.coordinator.enqueueIndependentWrite(step);
     }
     const outcome = await this.coordinator.mutate({

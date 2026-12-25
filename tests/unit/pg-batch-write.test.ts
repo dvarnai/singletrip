@@ -69,6 +69,235 @@ function snapshot(
   };
 }
 
+function guardQuery(sql: string, params: readonly unknown[] = [], name = "allow") {
+  return { name, query: { sql, params } };
+}
+
+describe("Automatic enforcement of context guards", () => {
+  it("uses validated SQL for a singleton even if a descriptor ignores its guard", async () => {
+    const { third } = writes();
+    const buildGuardedQuery = vi.fn(() => third.spec.unguardedQuery);
+    const params = [true];
+    const guard = guardQuery("SELECT 1 WHERE $1::boolean", params);
+    const plan = {
+      guards: [guard],
+      steps: [{ ...third.spec, buildGuardedQuery }],
+    };
+    const query = vi.fn<PgDriverClient["query"]>(() =>
+      Promise.resolve({ rows: [[true, [true], "1"]] }),
+    );
+    const connector = new PostgresConnector({ query });
+    const dispatch = connector.prepareGuardedWrites(plan);
+    expect(query).not.toHaveBeenCalled();
+    guard.query.sql = "SELECT 1 WHERE FALSE";
+    params[0] = false;
+    const result = await dispatch();
+    expect(result.ok).toBe(true);
+    expect(third.marker.rowCount).toBe(1);
+    expect(buildGuardedQuery).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledTimes(1);
+    const config = query.mock.calls[0]?.[0];
+    expect(config?.values).toStrictEqual([true, 8]);
+    expect(config?.text).toContain("EXISTS(SELECT 1 WHERE $1::boolean)");
+    expect(config?.text).toContain(
+      'DELETE FROM pending WHERE (id=$2) AND ((SELECT "all_passed" FROM "_st_guard_summary"))\nRETURNING 1',
+    );
+  });
+
+  it("orders joined and nested guard queries before all writes and gates every snapshot", async () => {
+    const { steps, first, third } = writes();
+    const guards = [
+      guardQuery(
+        'SELECT "s"."id" FROM "sessions" AS "s" INNER JOIN "users" AS "u" ON "s"."uid" = "u"."id" WHERE ("s"."id" = $1 AND "s"."revoked" IS NULL AND "s"."expires" > now()) LIMIT $2;',
+        [11, 1],
+        "active",
+      ),
+      guardQuery(
+        `SELECT 1 WHERE EXISTS (SELECT 1 FROM "members" m WHERE m.org=$2 AND m.id=$1 AND m.role IN ('owner', 'editor') AND m.role != '$1;UPDATE' AND m.removed_by <> $1)`,
+        [23, 24],
+        "member",
+      ),
+    ];
+    const snapshotReads = [
+      snapshot("SELECT label FROM events WHERE id=$1", [1]),
+      snapshot("SELECT 1"),
+    ];
+    const fields = {
+      names: ["x", "x"],
+      types: "0000000200000017ffffffff00000014ffffffff",
+      rows: ["(10,45)"],
+    };
+    const old = '{"names":["label"],"types":"0000000100000019ffffffff"}\n(ready)';
+    const one = '{"names":["?column?"],"types":"0000000100000017ffffffff"}\n(1)';
+    const query = vi.fn<PgDriverClient["query"]>(() =>
+      Promise.resolve({ rows: [[true, [true, true], "2", fields, "0", old, one]] }),
+    );
+    const connector = new PostgresConnector({ query });
+    const plan = { guards, steps, snapshotReads };
+    const dispatch = connector.prepareGuardedWrites(plan);
+    const result = await dispatch();
+    expect(query).toHaveBeenCalledTimes(1);
+    const config = query.mock.calls[0]?.[0];
+    expect(config?.values).toStrictEqual([11, 1, 23, 24, 1, 2, 45, 10, 8, 1]);
+    const sql = config?.text;
+    expect(sql).toContain('CASE WHEN "_st_g0"."ok" THEN EXISTS(SELECT 1 WHERE EXISTS');
+    expect(sql).toContain("m.org=$4 AND m.id=$3");
+    expect(sql).toContain("m.role != '$1;UPDATE' AND m.removed_by <> $3");
+    expect(sql).toContain("UPDATE stock SET amount=$7 WHERE (id=$8) AND");
+    expect(sql).toContain("DELETE FROM pending WHERE (id=$9) AND");
+    expect(sql).toContain("SELECT label FROM events WHERE id=$10");
+    expect(
+      sql?.match(
+        /CASE WHEN \(SELECT "all_passed" FROM "_st_guard_summary"\) THEN \(WITH/gu,
+      ),
+    ).toHaveLength(2);
+    expect(sql?.match(/SELECT "all_passed" FROM "_st_guard_summary"/gu)).toHaveLength(6);
+    expect([first.marker.rowCount, third.marker.rowCount]).toEqual([2, 0]);
+    expect(decodePgFields(result.stepRows.update ?? [], undefined)).toEqual([[10, "45"]]);
+    expect(decodePgFields(result.snapshotRows?.[0] ?? [], undefined)).toEqual([
+      { label: "ready" },
+    ]);
+    expect(decodePgFields(result.snapshotRows?.[1] ?? [], undefined)).toEqual([
+      { "?column?": 1 },
+    ]);
+  });
+
+  it.each([false, "f"])(
+    "reports only the first failed guard before decoding any results (status %s)",
+    async (status) => {
+      const { steps, first, third } = writes();
+      const guards = [
+        guardQuery("SELECT 1", [], "active"),
+        guardQuery("SELECT 1 WHERE FALSE", [], "denied"),
+        guardQuery("SELECT 1", [], "skipped"),
+      ];
+      const query = vi.fn(() =>
+        Promise.resolve({
+          rows: [[status, "[true,false,false]", null, null, null, null]],
+        }),
+      );
+      const result = await new PostgresConnector({ query }).executeMutationPlan({
+        guards,
+        steps,
+        snapshotReads: [snapshot("SELECT 1")],
+      });
+      expect(result).toStrictEqual({ ok: false, failedGuards: ["denied"], stepRows: {} });
+      expect(first.marker.rowCount).toBeUndefined();
+      expect(third.marker.rowCount).toBeUndefined();
+      expect(query).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["SELECT 1 WHERE $1 = $2", [1]],
+    ["SELECT 1 WHERE $2", [true, true]],
+    ["SELECT '$1'", [true]],
+    ['SELECT "$1"', [true]],
+    ["SELECT $1::int", new Array<number>(1)],
+    ["SELECT 1 WHERE $01", [true]],
+    ["SELECT 1 WHERE $0", [true]],
+    ["SELECT 1 WHERE $1bad", [true]],
+    ["SELECT 1; SELECT 1", []],
+    ["SELECT 1 WHERE TRUE); SELECT 1", []],
+    ["SELECT 1 WHERE (TRUE", []],
+    ["SELECT 1) OR EXISTS(SELECT 1", []],
+    ["SELECT 1 -- tail", []],
+    ["SELECT 1 /* tail */", []],
+    ["SELECT 1 FROM _st_g0", []],
+    ['SELECT * FROM "_st_guard_summary"', []],
+    ['SELECT 1 WHERE EXISTS (SELECT 1 FROM "_st_s0")', []],
+    ["SELECT 1 FROM stock FOR SHARE", []],
+    ["SELECT 1 INTO temp_table", []],
+    ["WITH edited AS (DELETE FROM jobs RETURNING *) SELECT * FROM edited", []],
+    ["DELETE FROM jobs RETURNING id", []],
+    ["CALL refresh()", []],
+  ] as const)("refuses an unsafe guard before dispatch, case %#", async (sql, params) => {
+    const { third } = writes();
+    const plan = {
+      steps: [third.spec],
+      guards: [guardQuery("SELECT 1"), guardQuery(sql, params, "second")],
+    };
+    const query = vi.fn(() => Promise.resolve({ rows: [] }));
+    const connector = new PostgresConnector({ query });
+    expect(() => connector.prepareGuardedWrites(plan)).toThrow(
+      UnsupportedCapabilityError,
+    );
+    expect(() => compilePgMutationPlan(plan)).toThrow(UnsupportedCapabilityError);
+    await expect(connector.executeMutationPlan(plan)).rejects.toBeInstanceOf(
+      UnsupportedCapabilityError,
+    );
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("refuses unsupported direct steps but preserves explicit plans' own guarded builders", async () => {
+    const { third } = writes();
+    const guards = [guardQuery("SELECT 1")];
+    const buildGuardedQuery = vi.fn(() => ({
+      sql: "DELETE FROM pending WHERE FALSE",
+      params: [],
+    }));
+    const explicit = { ...third.spec, driverOptions: {}, buildGuardedQuery };
+    const top = {
+      ...third.spec,
+      driverOptions: { types: pgTextTypes, singletripTopLevel: new PgTopLevelWrite() },
+    };
+    const unsupported = step("insert", "INSERT INTO t (id) VALUES (DEFAULT), ($1)", [2]);
+    const query = vi.fn(() => Promise.resolve({ rows: [] }));
+    const connector = new PostgresConnector({ query });
+    expect(() =>
+      connector.prepareGuardedWrites({ guards: [], steps: [third.spec] }),
+    ).toThrow(UnsupportedCapabilityError);
+    expect(() => connector.prepareGuardedWrites({ guards, steps: [explicit] })).toThrow(
+      UnsupportedCapabilityError,
+    );
+    for (const steps of [
+      [third.spec, explicit],
+      [top],
+      [unsupported.spec],
+      [third.spec, third.spec],
+    ]) {
+      const plan = { guards, steps };
+      expect(() => connector.prepareGuardedWrites(plan)).toThrow(
+        UnsupportedCapabilityError,
+      );
+      expect(() => compilePgMutationPlan(plan)).toThrow(UnsupportedCapabilityError);
+      await expect(connector.executeMutationPlan(plan)).rejects.toBeInstanceOf(
+        UnsupportedCapabilityError,
+      );
+    }
+    expect(query).not.toHaveBeenCalled();
+    expect(buildGuardedQuery).not.toHaveBeenCalled();
+    expect(compilePgMutationPlan({ guards, steps: [explicit] }).sql).toContain(
+      "DELETE FROM pending WHERE FALSE",
+    );
+    expect(buildGuardedQuery).toHaveBeenCalledOnce();
+  });
+
+  it("checks the guard count and combined bind count including snapshot reads", () => {
+    const { third } = writes();
+    const connector = new PostgresConnector({
+      query: () => Promise.resolve({ rows: [] }),
+    });
+    const steps = [third.spec];
+    const many = Array.from({ length: 101 }, () => guardQuery("SELECT 1"));
+    expect(() => connector.prepareGuardedWrites({ guards: many, steps })).toThrow(
+      /100 guards/u,
+    );
+    const params = Array.from({ length: 65_534 }, (_, i) => i + 1);
+    const sql =
+      "SELECT 1 WHERE 1 IN (" + params.map((i) => "$" + String(i)).join(",") + ")";
+    const guards = [guardQuery(sql, params)];
+    connector.prepareGuardedWrites({ guards, steps });
+    expect(() =>
+      connector.prepareGuardedWrites({
+        guards,
+        steps,
+        snapshotReads: [snapshot("SELECT * FROM stock WHERE id=$1", [42])],
+      }),
+    ).toThrow(/65535/u);
+  });
+});
+
 describe("PostgreSQL transport for independent driver writes", () => {
   it("counts affected rows separately, retaining positional values and type identifiers", async () => {
     const { first, second, third, steps } = writes();
@@ -139,7 +368,7 @@ describe("PostgreSQL transport for independent driver writes", () => {
     expect(sql).not.toContain("count(*)");
   });
 
-  it("blocks guards, mixed explicit plans and untyped driver markers before dispatch", async () => {
+  it("blocks malformed markers and mixed explicit plans with or without guards", async () => {
     const { first, third } = writes();
     const query = vi.fn(() => Promise.resolve({ rows: [] }));
     const connector = new PostgresConnector({ query });
@@ -147,8 +376,8 @@ describe("PostgreSQL transport for independent driver writes", () => {
     const explicit = { ...third.spec, driverOptions: {} };
     const malformed = { ...third.spec, driverOptions: { singletripBatch: third.marker } };
     for (const plan of [
-      { guards: [guard], steps: [first.spec] },
-      { guards: [guard], steps: [first.spec, third.spec] },
+      { guards: [guard], steps: [malformed] },
+      { guards: [guard], steps: [first.spec, explicit] },
       { guards: [], steps: [first.spec, explicit] },
       { guards: [], steps: [malformed] },
     ]) {
@@ -279,7 +508,7 @@ describe("PostgreSQL transport for pre-write snapshot reads", () => {
     const guard = { name: "deny", query: { sql: "SELECT 1 WHERE FALSE", params: [] } };
     const topLevel = { types: pgTextTypes, singletripTopLevel: new PgTopLevelWrite() };
     const plans: MutationPlanSpec[] = [
-      { ...plan, guards: [guard] },
+      { ...plan, guards: [guard], snapshotReads: [{ ...read, label: "guard:deny" }] },
       { ...plan, steps: [] },
       { ...plan, steps: [{ ...write, driverOptions: { types: pgTextTypes } }] },
       { ...plan, steps: [{ ...write, driverOptions: topLevel }] },

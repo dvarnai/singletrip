@@ -94,8 +94,9 @@ function distinctColumn(tokens: PgWriteTokens, seen: Set<string>) {
   return name;
 }
 
-function insertValues(tokens: PgWriteTokens) {
+function insertValues(tokens: PgWriteTokens, sql: string, collect: boolean) {
   const columns = new Set<string>();
+  const rows: (string | null)[][] = [];
   tokens.require("(");
   do {
     distinctColumn(tokens, columns);
@@ -105,17 +106,25 @@ function insertValues(tokens: PgWriteTokens) {
   do {
     tokens.require("(");
     let count = 0;
+    const row: (string | null)[] | undefined = collect ? [] : undefined;
     do {
-      if (!tokens.take("default") && !scalar(tokens)) {
+      const start = tokens.position;
+      const useDefault = tokens.take("default");
+      if (!useDefault && !scalar(tokens)) {
         rejectIndependentWrite("VALUES requires parameters, literals or DEFAULT");
       }
+      row?.push(useDefault ? null : sql.slice(start, tokens.position).trimEnd());
       count++;
     } while (tokens.take(","));
     tokens.require(")");
     if (count !== columns.size) {
       rejectIndependentWrite("each VALUES row must match the column count");
     }
+    if (row) {
+      rows.push(row);
+    }
   } while (tokens.take(","));
+  return { columns, rows };
 }
 
 function assignments(tokens: PgWriteTokens, target: ReturnType<typeof targetName>) {
@@ -194,38 +203,54 @@ function projection(tokens: PgWriteTokens) {
   return { qualifier, singleLiteral: literal && count === 1 };
 }
 
-function parseStep(step: MutationStepSpec) {
-  const tokens = new PgWriteTokens(step.unguardedQuery);
-  if (!writeKinds.has(tokens.current) || !tokens.take(step.kind)) {
+function parseStep(step: MutationStepSpec, collect: boolean, previousCount = 0) {
+  const {
+    kind,
+    hasReturning,
+    unguardedQuery: { sql, params },
+  } = step;
+  const count = addPgParameters(previousCount, params);
+  const tokens = new PgWriteTokens({ sql, params });
+  if (!writeKinds.has(tokens.current) || !tokens.take(kind)) {
     rejectIndependentWrite("expected a matching INSERT, UPDATE or DELETE");
   }
-  if (step.kind === "insert") {
+  if (kind === "insert") {
     tokens.require("into");
-  } else if (step.kind === "delete") {
+  } else if (kind === "delete") {
     tokens.require("from");
   }
   const target = targetName(tokens);
-  if (step.kind === "insert") {
-    insertValues(tokens);
+  let conditionStart = 0;
+  let insert: ReturnType<typeof insertValues> | undefined;
+  if (kind === "insert") {
+    insert = insertValues(tokens, sql, collect);
   } else {
-    if (step.kind === "update") {
+    if (kind === "update") {
       assignments(tokens, target);
     }
     tokens.require("where");
+    conditionStart = tokens.position;
     conditions(tokens, target);
   }
+  const tail = tokens.position;
   const returning = tokens.take("returning");
-  if (returning !== step.hasReturning) {
+  if (returning !== hasReturning) {
     rejectIndependentWrite("RETURNING must match the result mode");
   }
   if (returning) {
     checkQualifier(projection(tokens).qualifier, target);
   }
+  const end = tokens.position;
   tokens.finish();
-  return target;
+  return { sql, params, count, target, insert, conditionStart, tail, end };
 }
 
-function addParameters(total: number, params: readonly unknown[]): number {
+/** Only the direct guard path needs to retain validated value expressions. */
+export function parseGuardedWrite(step: MutationStepSpec) {
+  return parseStep(step, true);
+}
+
+export function addPgParameters(total: number, params: readonly unknown[]): number {
   const count = total + params.length;
   if (count > 65_535) {
     rejectIndependentWrite("at most 65535 parameters across all statements");
@@ -268,29 +293,32 @@ export function assertPgSnapshotReads(
 ): void {
   let count = 0;
   for (const step of steps) {
-    count = addParameters(count, step.unguardedQuery.params);
+    count = addPgParameters(count, step.unguardedQuery.params);
   }
   for (const read of reads) {
-    count = addParameters(count, read.payload.params);
+    count = addPgParameters(count, read.payload.params);
     parseSnapshotRead(read);
   }
 }
 
-/** Validate direct unguarded driver writes only. The caller still owns schema
- * effects such as triggers, defaults, partitions and foreign keys. */
-export function assertIndependentPgWrites(steps: readonly MutationStepSpec[]): void {
+function validateWrites(steps: readonly MutationStepSpec[], collect: boolean) {
+  const parsed: ReturnType<typeof parseStep>[] = [];
   const targets = new Map<
     string,
     { allInserts: boolean; schemas: Map<string, boolean> }
   >();
   let count = 0;
   for (const step of steps) {
-    count = addParameters(count, step.unguardedQuery.params);
-    const target = parseStep(step);
+    const write = parseStep(step, collect, count);
+    count = write.count;
+    if (collect) {
+      parsed.push(write);
+    }
+    const { target } = write;
     // search_path can bind an unqualified reference to any schema. pg_temp
     // is an alias for the connection's actual temporary schema.
     const schema = target.schema === "pg_temp" ? "" : target.schema;
-    const insert = step.kind === "insert";
+    const insert = write.insert !== undefined;
     const previous = targets.get(target.table);
     if (!previous) {
       targets.set(target.table, {
@@ -309,4 +337,16 @@ export function assertIndependentPgWrites(steps: readonly MutationStepSpec[]): v
     previous.schemas.set(schema, insert);
     previous.allInserts &&= insert;
   }
+  return parsed;
+}
+
+/** Reuse the validated target and value spans when guarding an entire group. */
+export function parseGuardedWrites(steps: readonly MutationStepSpec[]) {
+  return validateWrites(steps, true);
+}
+
+/** The caller still owns schema effects such as triggers, defaults,
+ * partitions and foreign keys. */
+export function assertIndependentPgWrites(steps: readonly MutationStepSpec[]): void {
+  validateWrites(steps, false);
 }

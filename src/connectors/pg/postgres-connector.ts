@@ -1,6 +1,7 @@
 import pg from "pg";
 import { UnsupportedCapabilityError } from "../../core/errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "../../core/interfaces/database-connector.ts";
+import type { CompiledQueryPayload } from "../../core/types/compiled-query-payload.ts";
 import type { ConnectorCapabilities } from "../../core/types/connector-capabilities.ts";
 import type { ConnectorMutationResponse } from "../../core/types/connector-mutation-response.ts";
 import type { ConnectorUnifiedPlanResponse } from "../../core/types/connector-unified-plan-response.ts";
@@ -65,8 +66,9 @@ function parseJsonRowsPayload(
 }
 
 function directWriteStep(plan: MutationPlanSpec) {
-  // Even a single write needs the envelope when a read shares its snapshot.
-  if (plan.snapshotReads?.length) {
+  // Even a single write needs the envelope to enforce its guards or to
+  // include reads from the same statement snapshot.
+  if (plan.guards.length || plan.snapshotReads?.length) {
     return undefined;
   }
   const queued = plan.steps.some(
@@ -87,7 +89,6 @@ function directWriteStep(plan: MutationPlanSpec) {
   const write =
     step.driverOptions?.singletripTopLevel ?? step.driverOptions?.singletripBatch;
   if (
-    plan.guards.length > 0 ||
     plan.steps.length !== 1 ||
     !(write instanceof PgTopLevelWrite) ||
     step.driverOptions?.types !== pgTextTypes
@@ -227,6 +228,27 @@ export class PostgresConnector implements DatabaseConnector {
     assertIndependentPgWrites(steps);
   }
 
+  public prepareGuardedWrites(
+    plan: MutationPlanSpec,
+  ): () => Promise<ConnectorMutationResponse> {
+    // The public compiler also supports explicit mutation builders. Require
+    // direct markers here so an explicit builder can never supply the gate.
+    if (
+      !plan.guards.length ||
+      !plan.steps.length ||
+      !plan.steps.every(
+        (step) => step.driverOptions?.singletripBatch instanceof PgBatchWrite,
+      )
+    ) {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "unmarked or unguarded direct writes",
+      );
+    }
+    const compiled = compilePgMutationPlan(plan);
+    return () => this.executeCompiledMutation(plan, compiled);
+  }
+
   public assertSnapshotReads(
     reads: readonly ReadBatchItem[],
     steps: readonly MutationStepSpec[],
@@ -249,7 +271,13 @@ export class PostgresConnector implements DatabaseConnector {
         stepRows: { [step.name]: rows as readonly (readonly unknown[])[] },
       };
     }
-    const compiled = compilePgMutationPlan(plan);
+    return this.executeCompiledMutation(plan, compilePgMutationPlan(plan));
+  }
+
+  private async executeCompiledMutation(
+    plan: MutationPlanSpec,
+    compiled: CompiledQueryPayload,
+  ): Promise<ConnectorMutationResponse> {
     const response = await this.client.query({
       text: compiled.sql,
       values: compiled.params,
@@ -258,22 +286,24 @@ export class PostgresConnector implements DatabaseConnector {
     });
 
     const row = (response.rows[0] as readonly unknown[] | undefined) ?? [];
+    if (row[0] === null) {
+      throw new UnsupportedCapabilityError(
+        "postgresql",
+        "automatic guarded INSERT requires INSERT privileges on DEFAULT columns",
+      );
+    }
     const ok = Boolean(row[0]);
     const rawGuards: unknown =
       typeof row[1] === "string" ? (JSON.parse(row[1]) as unknown) : row[1];
     const guardFlags = Array.isArray(rawGuards) ? (rawGuards as readonly unknown[]) : [];
 
-    if (!ok) {
-      const failedGuards: string[] = [];
-      for (const [index, guard] of plan.guards.entries()) {
-        if (!guardFlags[index]) {
-          failedGuards.push(guard.name);
-          break;
-        }
-      }
+    // A custom driver parser can expose the PostgreSQL boolean as text.
+    // Check the individual flags before touching counts, rows or snapshots.
+    const failed = plan.guards.find((_, index) => guardFlags[index] !== true);
+    if (!ok || failed) {
       return {
         ok: false,
-        failedGuards,
+        failedGuards: failed ? [failed.name] : [],
         stepRows: {},
       };
     }

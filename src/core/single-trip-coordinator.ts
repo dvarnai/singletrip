@@ -53,16 +53,7 @@ export class SingleTripCoordinator {
   public constructor(connector: DatabaseConnector, options?: SessionOptions) {
     this.connector = connector;
     this.budget = new RoundTripBudgetTracker(options?.maxRoundTrips ?? 1);
-    const snapshotReads = options?.allowPreWriteSnapshotReads === true;
-    if (snapshotReads && options.batchIndependentWrites !== true) {
-      throw new Error(
-        "allowPreWriteSnapshotReads requires batchIndependentWrites: true.",
-      );
-    }
-    this.pendingWrites =
-      options?.batchIndependentWrites === true
-        ? new IndependentWriteQueue(snapshotReads)
-        : undefined;
+    this.pendingWrites = IndependentWriteQueue.forSession(this.contextGuards, options);
     this.columnNameResolver = options?.columnNameResolver;
     this.optimizerOptions = options?.optimizer;
     this.schemaMetadata = {};
@@ -163,16 +154,24 @@ export class SingleTripCoordinator {
   public enqueueIndependentWrite<TResult>(
     step: MutationStepSpec<TResult> | Error,
   ): Promise<TResult> {
-    if (!this.pendingWrites || this.isInsideFusePlan) {
+    if (
+      this.isInsideFusePlan ||
+      (!this.pendingWrites && !this.hasUnverifiedContextGuards)
+    ) {
       throw new Error(
-        "Independent write batching requires an opted-in session outside fusion.",
+        "Expected a guarded direct write or an opted-in batch outside fusion.",
       );
     }
     if (!(step instanceof Error)) {
       this.guardedReads.assertWriteAllowed();
     }
-    const result = this.pendingWrites.enqueue<TResult>(step);
-    this.scheduler.schedule();
+    const queue = this.pendingWrites ?? new IndependentWriteQueue(this.contextGuards);
+    const result = queue.enqueue<TResult>(step);
+    if (this.pendingWrites) {
+      this.scheduler.schedule();
+    } else {
+      void queue.flush(this.connector, this.budget, []);
+    }
     return result;
   }
 
@@ -189,7 +188,6 @@ export class SingleTripCoordinator {
       const canJoinWrites =
         this.pendingWrites?.allowPreWriteSnapshotReads === true &&
         !this.guardedReads.isActive &&
-        !this.hasUnverifiedContextGuards &&
         !item.label.startsWith("guard:");
       this.pendingReads.enqueue(
         {
@@ -418,7 +416,6 @@ export class SingleTripCoordinator {
         this.connector,
         this.budget,
         this.pendingReads.takePending(),
-        this.hasUnverifiedContextGuards,
       );
       return;
     }

@@ -48,6 +48,7 @@ export class PgWriteTokens {
   private readonly token =
     /[a-zA-Z_][a-zA-Z_0-9]*|\$[1-9][0-9]*|[0-9]+(?:\.[0-9]+)?|<=|>=|<>|!=|::|[(),.;*+=<>-]/uy;
   private index = 0;
+  private start = 0;
   private next: string;
 
   public constructor(payload: CompiledQueryPayload) {
@@ -64,6 +65,7 @@ export class PgWriteTokens {
       this.index++;
     }
     const start = this.index;
+    this.start = start;
     if (start === this.sql.length) {
       return "";
     }
@@ -96,6 +98,10 @@ export class PgWriteTokens {
 
   public get current(): string {
     return this.next;
+  }
+
+  public get position(): number {
+    return this.start;
   }
 
   public take(token: string): boolean {

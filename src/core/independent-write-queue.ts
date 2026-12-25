@@ -1,10 +1,14 @@
 import { getBudgetScopes, runWithBudgetScopes } from "./ambient-fuse-storage.ts";
+import type { ContextGuards } from "./context-guards.ts";
+import { GuardRejectedError } from "./errors/guard-rejected-error.ts";
 import { UnsupportedCapabilityError } from "./errors/unsupported-capability-error.ts";
 import type { DatabaseConnector } from "./interfaces/database-connector.ts";
 import type { RoundTripBudgetTracker } from "./round-trip-budget-tracker.ts";
+import type { MutationPlanSpec } from "./types/mutation-plan-spec.ts";
 import type { MutationStepSpec } from "./types/mutation-step-spec.ts";
 import type { PendingWriteEntry } from "./types/pending-write-entry.ts";
 import type { ScopedReadEntry } from "./types/scoped-read-entry.ts";
+import type { SessionOptions } from "./types/session-options.ts";
 
 function commonScopes(
   entries: readonly (PendingWriteEntry | ScopedReadEntry)[],
@@ -37,13 +41,26 @@ function prepareSteps(
     // Labels repeat for the same table. Each caller needs its own result slot.
     return { ...step, name: `write_${String(index)}`, label: `mutate:${step.name}` };
   });
-  if (steps.length > 1 || reads.length > 0) {
+  return { steps, snapshotReads: reads.map((entry) => entry.item) };
+}
+
+function prepareDispatch(connector: DatabaseConnector, plan: MutationPlanSpec) {
+  const { guards, steps, snapshotReads = [] } = plan;
+  if (guards.length) {
+    if (!connector.prepareGuardedWrites) {
+      throw new UnsupportedCapabilityError(
+        connector.dialectName,
+        "guarded direct writes",
+      );
+    }
+    return connector.prepareGuardedWrites(plan);
+  }
+  if (steps.length > 1 || snapshotReads.length > 0) {
     if (!connector.assertIndependentWrites) {
       throw new UnsupportedCapabilityError(connector.dialectName, "independent writes");
     }
     connector.assertIndependentWrites(steps);
   }
-  const snapshotReads = reads.map((entry) => entry.item);
   if (snapshotReads.length) {
     if (!connector.assertSnapshotReads) {
       throw new UnsupportedCapabilityError(
@@ -53,7 +70,7 @@ function prepareSteps(
     }
     connector.assertSnapshotReads(snapshotReads, steps);
   }
-  return { steps, snapshotReads };
+  return () => connector.executeMutationPlan(plan);
 }
 
 // A custom decoder may fail after commit. Reject just that caller and never retry SQL.
@@ -69,9 +86,24 @@ function deliver(entry: PendingWriteEntry | ScopedReadEntry, decode: () => unkno
 export class IndependentWriteQueue {
   private pending: PendingWriteEntry[] = [];
 
+  private readonly contextGuards: ContextGuards;
+  private guardVersion = 0;
   public readonly allowPreWriteSnapshotReads: boolean;
 
-  public constructor(allowPreWriteSnapshotReads: boolean) {
+  public static forSession(contextGuards: ContextGuards, options?: SessionOptions) {
+    const snapshotReads = options?.allowPreWriteSnapshotReads === true;
+    if (snapshotReads && options.batchIndependentWrites !== true) {
+      throw new Error(
+        "allowPreWriteSnapshotReads requires batchIndependentWrites: true.",
+      );
+    }
+    return options?.batchIndependentWrites === true
+      ? new IndependentWriteQueue(contextGuards, snapshotReads)
+      : undefined;
+  }
+
+  public constructor(contextGuards: ContextGuards, allowPreWriteSnapshotReads = false) {
+    this.contextGuards = contextGuards;
     this.allowPreWriteSnapshotReads = allowPreWriteSnapshotReads;
   }
 
@@ -80,6 +112,9 @@ export class IndependentWriteQueue {
   }
 
   public enqueue<TResult>(step: MutationStepSpec<TResult> | Error): Promise<TResult> {
+    if (!this.pending.length) {
+      this.guardVersion = this.contextGuards.pendingVersion;
+    }
     return new Promise<TResult>((resolve, reject) => {
       this.pending.push({
         step,
@@ -94,16 +129,11 @@ export class IndependentWriteQueue {
     connector: DatabaseConnector,
     budget: RoundTripBudgetTracker,
     reads: readonly ScopedReadEntry[],
-    pendingGuards: boolean,
   ): Promise<void> {
     const entries = this.pending;
+    const guardVersion = this.guardVersion;
     this.pending = [];
     try {
-      if (pendingGuards) {
-        throw new Error(
-          "Direct driver writes cannot execute with unverified context guards. Use session.mutate with explicit guards instead.",
-        );
-      }
       if (reads.length && !this.allowPreWriteSnapshotReads) {
         throw new Error(
           "Independent writes cannot share a batch with reads by default. Use session.mutate for guards or allowPreWriteSnapshotReads for independent reads of the old state.",
@@ -117,18 +147,25 @@ export class IndependentWriteQueue {
       const { steps, snapshotReads } = prepareSteps(entries, reads, connector);
       const scopes = commonScopes(reads.length ? [...entries, ...reads] : entries);
       const response = await runWithBudgetScopes(scopes, () => {
+        const guards = this.contextGuards.collectForWrites(guardVersion);
+        const plan: MutationPlanSpec = {
+          guards,
+          steps,
+          ...(reads.length ? { snapshotReads } : {}),
+        };
+        const dispatch = prepareDispatch(connector, plan);
         const labels = [
+          ...guards.map((guard) => `guard:${guard.name}`),
           ...steps.map((step) => step.label),
           ...snapshotReads.map((item) => item.label),
         ];
         budget.consume("mutation-plan", labels.length, labels);
-        return connector.executeMutationPlan({
-          guards: [],
-          steps,
-          ...(reads.length ? { snapshotReads } : {}),
-        });
+        return dispatch();
       });
-      if (!response.ok || (response.snapshotRows?.length ?? 0) !== reads.length) {
+      if (!response.ok) {
+        throw new GuardRejectedError(response.failedGuards);
+      }
+      if ((response.snapshotRows?.length ?? 0) !== reads.length) {
         throw new Error(
           "The connector did not return a complete independent write batch.",
         );

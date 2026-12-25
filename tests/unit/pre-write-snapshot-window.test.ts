@@ -120,8 +120,21 @@ describe("Pre-write snapshot opt-in", () => {
     const { session, read, write, query } = setup();
     const both = [read(), write()];
     session.addContextGuard("blocked", pgSql`SELECT 1 WHERE FALSE`);
-    await refused(both, /unverified context guards/u);
-    expect(query).not.toHaveBeenCalled();
+    query.mockResolvedValueOnce({ rows: [[false, [false], null, null]] });
+    await Promise.all(
+      both.map((call) =>
+        expect(call).rejects.toMatchObject({
+          name: "GuardRejectedError",
+          failedGuards: ["blocked"],
+        }),
+      ),
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(session.metrics().history[0]?.labels).toEqual([
+      "guard:blocked",
+      "mutate:update:accounts",
+      "select:accounts",
+    ]);
   });
 
   it("counts snapshot reads before any deduplication toward the 100-statement limit", async () => {

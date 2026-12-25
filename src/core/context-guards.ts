@@ -11,10 +11,21 @@ export class ContextGuards {
   >();
   private readonly owners = new WeakMap<MutationGuardSpec, { verified: boolean }>();
 
+  private invalidations = 0;
+  private registrations = 0;
+
+  public get pendingVersion(): number {
+    return this.invalidations;
+  }
+
   public add(name: string, source: QuerySource): void {
     if (!name.trim()) {
       throw new Error("Context guard name cannot be empty.");
     }
+    if (this.registered.get(name)?.verified === false) {
+      this.invalidations++;
+    }
+    this.registrations++;
     this.registered.set(name, { source, verified: false });
   }
 
@@ -44,16 +55,33 @@ export class ContextGuards {
     return specs;
   }
 
+  /** Include late registrations. An already queued write cannot silently
+   * lose an earlier check to replacement or concurrent eager verification. */
+  public collectForWrites(version: number): readonly MutationGuardSpec[] {
+    const registrations = this.registrations;
+    const guards = this.collect();
+    if (version !== this.invalidations || registrations !== this.registrations) {
+      throw new Error(
+        "Context guards changed while preparing direct writes. Register them before starting the writes.",
+      );
+    }
+    return guards;
+  }
+
   public markVerified(checked?: readonly MutationGuardSpec[]): void {
     if (!checked) {
       for (const guard of this.registered.values()) {
+        if (!guard.verified) {
+          this.invalidations++;
+        }
         guard.verified = true;
       }
       return;
     }
     for (const spec of checked) {
       const guard = this.owners.get(spec);
-      if (guard) {
+      if (guard && !guard.verified && guard === this.registered.get(spec.name)) {
+        this.invalidations++;
         guard.verified = true;
       }
     }

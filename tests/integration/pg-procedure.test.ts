@@ -66,13 +66,14 @@ describe("Explicit standalone server-side procedures", () => {
     expect(s.metrics().roundTripsUsed).toBe(0);
   });
 
-  it("rejects unverified guards and dynamic capture before dispatch", async () => {
+  it("rejects CALL with pending guards or during dynamic capture before dispatch", async () => {
     const { client, s } = make();
     s.addContextGuard("deny", pgSql`SELECT 1 WHERE FALSE`);
-    await expect(s.db.query(call)).rejects.toThrow("unverified context guards");
+    await expect(s.db.query(call)).rejects.toBeInstanceOf(UnsupportedCapabilityError);
     await expect(hidden(s, call.text)).rejects.toBeInstanceOf(UnsupportedCapabilityError);
     expect(client.queries).toHaveLength(0);
     expect(s.metrics().roundTripsUsed).toBe(0);
+    expect((await requirePool().query("SELECT n FROM totals")).rows).toEqual([{ n: 2 }]);
   });
 
   it("forbids CALL inside mutation steps and guarded read callbacks", async () => {

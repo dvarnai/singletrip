@@ -18,6 +18,7 @@ import {
   withPgPoolSession,
 } from "singletrip/pg";
 import type { PgDriverClient, PgQueryResult, PgSingleTripSession } from "singletrip/pg";
+import { renameOrganization } from "./automaticGuard.mjs";
 import { recordEvents } from "./independentWrites.mjs";
 import { summary } from "./quickstart.mjs";
 import { adjustStock } from "./snapshot.mjs";
@@ -49,6 +50,21 @@ assert.deepEqual(recorded, { counts: [1, 1], trips: 1 });
 assert.equal(writeCalls, 1);
 
 const id: string = generateUuidV7();
+const userId = generateUuidV7();
+const protectedSession = createPgSession({
+  client: {
+    query({ text, values }) {
+      assert.match(text, /^WITH /u);
+      assert.deepEqual(values, [userId, id, "New name", id]);
+      return Promise.resolve({ rows: [[false, [false], null]] });
+    },
+  },
+});
+await assert.rejects(
+  renameOrganization(protectedSession, userId, id, "New name"),
+  GuardRejectedError,
+);
+assert.equal(protectedSession.metrics().roundTripsUsed, 1);
 let snapshotCalls = 0;
 const adjusted = await adjustStock(
   {

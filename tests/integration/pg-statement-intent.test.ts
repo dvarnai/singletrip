@@ -120,8 +120,8 @@ describe("PostgreSQL locking reads and top-level WITH writes", () => {
   it("blocks standalone CTE writes behind pending guards without consuming a trip", async () => {
     const { client, session, db } = setup();
     session.addContextGuard("deny", pgSql`SELECT 1 WHERE false`);
-    await expect(db.query(returningCte, [4])).rejects.toThrow(
-      "unverified context guards",
+    await expect(db.query(returningCte, [4])).rejects.toBeInstanceOf(
+      UnsupportedCapabilityError,
     );
     expect(client.queries).toHaveLength(0);
     expect(session.metrics().roundTripsUsed).toBe(0);

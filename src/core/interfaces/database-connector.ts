@@ -27,6 +27,9 @@ export interface DatabaseConnector {
     reads: readonly ReadBatchItem[],
     steps: readonly MutationStepSpec[],
   ): void;
+  /** Validate direct writes and snapshot reads, then return a dispatch that
+   * enforces the pending guards on every operation in one atomic statement. */
+  prepareGuardedWrites?(plan: MutationPlanSpec): () => Promise<ConnectorMutationResponse>;
   executeMutationPlan(plan: MutationPlanSpec): Promise<ConnectorMutationResponse>;
   executeUnifiedPlan?(plan: UnifiedFusePlanSpec): Promise<ConnectorUnifiedPlanResponse>;
 }

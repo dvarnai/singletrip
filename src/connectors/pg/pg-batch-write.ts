@@ -19,11 +19,10 @@ export class PgBatchWrite extends PgTopLevelWrite {
   }
 }
 
-/** Automatic writes have no guarded builder. Only ordinary typed driver
- * reads may observe their snapshot, never a guard or explicit plan step. */
+/** Only ordinary typed driver reads can join a direct write as snapshot
+ * reads. Context guards have their own ordered slots in the plan. */
 export function assertPgBatchShape(plan: MutationPlanSpec): void {
   if (
-    plan.guards.length ||
     !plan.steps.length ||
     !plan.steps.every(
       (step) =>
@@ -34,7 +33,7 @@ export function assertPgBatchShape(plan: MutationPlanSpec): void {
   ) {
     throw new UnsupportedCapabilityError(
       "postgresql",
-      "guarded or mixed independent writes",
+      "top-level or mixed independent writes",
     );
   }
   if (plan.snapshotReads?.length) {
