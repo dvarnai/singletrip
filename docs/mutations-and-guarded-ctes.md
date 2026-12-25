@@ -1,27 +1,32 @@
-# 1-RTT Mutations & Guarded CTEs
+# Write data in one PostgreSQL round trip
 
-**Start with a direct write.** One supported ORM or SQL write automatically includes pending context guards in its single round trip. Put a condition that must hold at update time in `WHERE` and check `RETURNING`.
+Start with the value the caller needs back. If a route spends a credit and returns the new balance, a separate balance check, update and reload would take three trips. A conditional update does all three in one. This example assumes the caller has access to the organization. For a live permission check, [register a guard](#automatic-context-guards) before issuing the update.
 
-- **The group or its checks matter.** Use `session.mutate({ guards, steps })` for route-specific checks, named outcomes or an exact set of atomic steps.
-- **The writes are independent.** [Opt into batching](#automatic-batching-of-independent-writes) only if the writes may run in either order and commit together. `Promise.all` alone leaves them separate.
-- **The response needs an independent read of the old state.** Enable the [second opt-in](#pre-write-snapshot-reads) as well. If the read decides whether a write runs, use a predicate or a guard.
+```ts
+const result = await session.db.query<{ credits: number }>(
+  "UPDATE organizations SET credits = credits - 1 WHERE id = $1 AND credits > 0 RETURNING credits",
+  [orgId],
+);
+const balance = result.rows[0]?.credits;
+```
 
-These are [runtime choices](./semantic-contract.md#the-session-api). The runtime builds the SQL for `session.mutate` directly. It needs no TypeScript transform or `@fused`.
+An empty result means the organization is missing or the balance no longer qualifies. A returned `0` means the update spent the last credit. Keep `credits > 0` on the update so that a concurrent request cannot spend that same credit.
 
-## Why Interactive Transactions Are Forbidden
+Use the [same request session](./eliminating-waterfalls.md) throughout. The following patterns all work at runtime with the default one-trip budget.
 
-In serverless edge environments (Cloudflare Workers -> Hyperdrive -> PlanetScale), an interactive `db.transaction(async (tx) => { ... })` requires **`2 + N` sequential round trips** (`BEGIN` -> `SELECT` -> `INSERT` -> `UPDATE` -> `COMMIT`) and holds row locks open across network hops.
-
-Calling `session.db.transaction(...)` (or `kysely.transaction()` / `BEGIN` over `SingleTripPgClient`) in `singletrip` immediately rejects with `InteractiveTransactionForbiddenError`. Instead, multi-step writes and preconditions compile into a **1-RTT atomic CTE plan** via `session.mutate({ guards, steps })`:
-
-- **First-Party Drizzle (`singletrip/drizzle`):** `PgMutationStepFactory` (`session.step.insert`, `session.step.update`, `session.step.delete`) returns typed step builders (`PgInsertStepBuilder`, `PgUpdateStepBuilder`, `PgDeleteStepBuilder`).
-- **ORM-Agnostic Raw SQL & Kysely (`singletrip/pg`):** `PgRawStepFactory` (`pgSession.step.raw({ kind, unguarded, guarded })`) compiles parameterized `pgSql` fragments or Kysely write queries into guarded CTE steps with zero Drizzle dependency.
-- **Universal `guards` Input:** Every guard in `session.mutate({ guards, steps })` accepts a Drizzle query builder, a Kysely query builder, or a `pgSql` / `{ sql, params }` object directly via `normalizeQuerySource`—no `.toSQL()` or `.compile()` calls needed.
-- **Direct driver writes.** Raw pg, Drizzle and Kysely use the same guard handling when they send SQL through the session's `SingleTripPgClient`.
+| What the request needs                                 | How to organize the write                                                                                                              |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| One update, insert or delete                           | Issue it directly through `session.db`. Register any [context guards](#automatic-context-guards) first.                                |
+| A specific group of writes or a named precondition     | Build steps in the repositories and [call `session.mutate` once](#plan-the-writes-together) in the service.                            |
+| A parent and its children                              | [Generate IDs up front](./client-side-ids.md#insert-a-parent-and-child-in-one-trip) and pass them to the steps.                        |
+| Many rows with the same shape                          | Use [one bulk insert](#bulk-inserts-and-stored-procedures).                                                                            |
+| Independent writes from separate callers               | [Opt into batching](#automatic-batching-of-independent-writes) if they can commit together in any order.                               |
+| Data alongside a write                                 | Get changed values from `RETURNING`. Only opt into [snapshot reads](#pre-write-snapshot-reads) for independent reads of the old state. |
+| A write must actually change a row before another runs | [Read the first write's `RETURNING` rows in SQL](#when-one-write-depends-on-another).                                                  |
 
 ## Automatic context guards
 
-Register a check and issue the write on the same request session. The check passes if its query **returns at least one row**. Use `SELECT 1 WHERE …`. A bare `SELECT false` returns a row and passes.
+Register checks before starting work. A guard passes if it returns **at least one row**. Use `SELECT 1 WHERE …`. A bare `SELECT false` returns a row and passes.
 
 ```ts
 import { pgSql, type PgSingleTripSession } from "singletrip/pg";
@@ -44,25 +49,100 @@ export async function renameOrganization(
 }
 ```
 
-Registration costs zero trips. In one statement PostgreSQL checks the guards in order, stops at the first failure and gates every write on the combined result. An update or delete keeps its original `WHERE` predicate. An insert selects its input rows only if all checks pass. Scope the target rows to the same tenant as the guard.
+Registration costs zero trips. The supported write and its checks take one, including on a write-only endpoint. This applies to raw pg, Drizzle and Kysely queries routed through the session. Scope the write to the same tenant as the check.
 
-- **Allowed.** Each caller gets its own result, including `rowCount` and any `RETURNING` rows. A write matching zero rows still succeeds.
-- **Denied.** No target rows change. Every caller in the statement rejects with `GuardRejectedError` naming the first failed check. This spends one trip. Statement-level triggers can still run on zero rows. See [guard lifetimes and HTTP errors](./auth-and-middleware.md#write-only-endpoints).
-- **Unsupported.** The session rejects the whole window before spending a trip. It never removes the check, retries the write or runs a separate authorization query.
+- **Allowed.** The driver returns the write result. Use `RETURNING` to check which rows changed. A write matching zero rows still succeeds.
+- **Denied.** Every caller in the statement receives `GuardRejectedError` naming the first failed guard. No target rows pass the guard. Statement-level triggers can still run. See [guard lifetimes and HTTP errors](./auth-and-middleware.md#write-only-endpoints).
+- **Unsupported SQL.** The session refuses the automatic group before dispatch. It never removes the check or retries the write. For a more complex operation, consider an [explicit guarded step](#raw-sql-and-kysely-steps).
 
-While guards are pending, utility commands and `SELECT INTO` are rejected. Even a single guarded write must fit the [write grammar](#which-writes-can-share-a-trip). In guarded multi-row inserts, use uncast parameters, plain strings or `NULL`. A column can use `DEFAULT` if every row uses it. PostgreSQL resolves the omitted defaults. A missing `INSERT` privilege on one of those columns blocks the whole statement and rejects callers with `UnsupportedCapabilityError` after one trip. For more complex writes use an explicit [guarded raw step](#orm-agnostic-raw--kysely-mutation-steps-pgrawstepfactory--pgsql) where supported.
+Even one protected write must fit the [automatic write rules](#which-writes-can-share-a-trip). Pending guards also rule out utility commands and `SELECT INTO`. Use trusted, read-only, non-locking `SELECT` guards. Joins, `EXISTS` and expressions such as `now()` work. Avoid comments, `WITH`, reserved `_st_` identifiers and side effects.
 
-Use trusted, read-only guard queries. Automatic guards accept one non-locking `SELECT` per check, including joins, `EXISTS` and expressions such as `now()`. Keep functions side-effect free. The validator rejects comments, `WITH`, `SELECT INTO`, locking clauses, reserved `_st_` identifiers and unsupported tokens. Bind data as parameters. Up to 100 guards can accompany up to 100 writes and snapshot reads combined. The 65,535 parameter limit includes every guard.
+## Plan the writes together
+
+Use `session.mutate({ guards, steps })` when a route needs named checks or the exact set of writes matters. An explicit plan has one dispatch, regardless of how many repositories contributed steps.
+
+1. Work out the IDs and values in the service. Pass the session to each repository and have it return a `session.step` builder. An ordinary `session.db` write would spend a trip when executed.
+2. Collect at least one step. Pass the guard queries as builders without awaiting them. SingleTrip checks pending context guards first, then the named route guards.
+3. Await `session.mutate` once. If `outcome.ok` is false, inspect `outcome.failedGuards` or use `session.unwrap(outcome)` to throw `GuardRejectedError`. On success, check each required `RETURNING` result in `outcome.results`.
+
+This Drizzle example gives the debit two named checks. It assumes `members` and `organizations` from your schema, the verified actor ID and the target organization ID. The admin check and balance check cost no separate trips.
+
+```ts
+import { and, eq, gt, sql } from "drizzle-orm";
+
+const admin = session.db
+  .select({ id: members.id })
+  .from(members)
+  .where(
+    and(eq(members.id, actorId), eq(members.orgId, orgId), eq(members.role, "admin")),
+  );
+const canSpend = and(eq(organizations.id, orgId), gt(organizations.credits, 0));
+const hasCredits = session.db
+  .select({ id: organizations.id })
+  .from(organizations)
+  .where(canSpend);
+const debit = session.step
+  .update(organizations)
+  .set({ credits: sql`${organizations.credits} - 1` })
+  .where(canSpend)
+  .returning({ credits: organizations.credits });
+
+const outcome = await session.mutate({
+  guards: { "auth:is_admin": admin, "domain:has_credits": hasCredits },
+  steps: { debit },
+});
+const balance = session.unwrap(outcome).debit[0]?.credits;
+```
+
+**Why test the balance twice?** The guard gives the caller a named reason for denial at the start of the statement. A concurrent debit can still take the last credit. The condition on the update protects the balance at write time. If `balance` is `undefined`, the debit changed no rows.
+
+A successful plan means the guards passed and PostgreSQL completed the statement. A step that affected zero rows does **not** cancel its siblings. A thrown application error after `mutate` returns cannot undo committed writes. For a plan with several required inserts, see [creating a project with its first task](./client-side-ids.md#insert-a-parent-and-child-in-one-trip).
+
+### Drizzle steps
+
+`PgMutationStepFactory` in `singletrip/drizzle` exposes `session.step.insert`, `session.step.update` and `session.step.delete`. The typed builders `PgInsertStepBuilder`, `PgUpdateStepBuilder` and `PgDeleteStepBuilder` support full or partial `.returning()` projections. Insert steps support `onConflictDoNothing` and `onConflictDoUpdate`. Automatic guarded writes reject upserts.
+
+### Raw SQL and Kysely steps
+
+Use `PgRawStepFactory` through `pgSession.step.raw` on a [PostgreSQL session](./api.md#postgresql). For example, with request authorization already registered and an organization ID in scope, build the same conditional debit in SQL.
+
+```ts
+import { pgSql } from "singletrip/pg";
+
+const update = pgSql`
+  UPDATE organizations SET credits = credits - 1
+  WHERE id = ${orgId} AND credits > 0
+`;
+const outcome = await pgSession.mutate({
+  guards: {
+    "domain:has_credits": pgSql`
+      SELECT 1 FROM organizations WHERE id = ${orgId} AND credits > 0
+    `,
+  },
+  steps: {
+    debit: pgSession.step.raw<{ id: string; credits: number }>({
+      kind: "update",
+      unguarded: pgSql`${update} RETURNING id, credits`,
+      guarded: (gate) => pgSql`${update} AND ${pgSql.raw(gate)} RETURNING id, credits`,
+    }),
+  },
+});
+const balance = pgSession.unwrap(outcome).debit[0]?.credits;
+```
+
+**Apply the supplied predicate in every raw step.** The factory uses `unguarded` only when the plan has no guards. Otherwise it requires a `guarded` builder and trusts it to enforce the gate. Keep the same conditions and projection in both versions. Parenthesize existing `OR` conditions before appending `AND`. For an insert, gate the input rows with `INSERT … SELECT … WHERE …`.
+
+`pgSql` binds ordinary values as parameters. Only pass trusted SQL such as the supplied predicate to `pgSql.raw`. Guards and raw steps accept `pgSql` fragments, `{ sql, params }`, Drizzle builders and Kysely builders. `normalizeQuerySource` calls `.toSQL()` or `.compile()` as needed. Raw steps can supply a `mapRows` decoder.
 
 ## Automatic batching of independent writes
 
-By default, each direct write dispatches separately. Set `sessionOptions: { batchIndependentWrites: true }` on a request session to batch concurrent writes automatically. See the [complete runtime example](./eliminating-waterfalls.md#start-independent-writes-together). No compiler, annotations or mutation descriptors are needed.
+By default, each direct write needs a separate trip, even inside `Promise.all`. The first can commit and the budget can reject the next. If every concurrent write on this session can run in either order and commit together, enable `sessionOptions: { batchIndependentWrites: true }` and [start the calls together](./eliminating-waterfalls.md#start-independent-writes-together). Neither batching flag increases the budget.
 
-Enable this only when **every concurrent direct write on this session can run in either order, use the same snapshot and succeed or fail together**. Check any effects of triggers, defaults, partitions, inheritance, views, custom types or operators, row policies and cascading constraints. SQL text alone cannot establish those facts. The option leaves the default `maxRoundTrips: 1` unchanged.
+Two independent event inserts can share one statement. A debit and its receipt cannot safely use this pattern if a zero-row debit must suppress the receipt. Consider the effects of triggers, defaults, partitions, inheritance, views, custom types and operators, row policies and cascading constraints. SingleTrip can inspect the SQL, but only the application knows those dependencies.
 
 ### Which writes can share a trip?
 
-Start calls together, for example with `Promise.all`. Raw pg calls, Drizzle builders and Kysely queries using the same session's pool can share the window. SingleTrip checks the SQL each builder emits. It copies the bound parameter list at submission. Keep individual values such as objects, arrays, dates and buffers unchanged until the calls settle.
+The rules below apply to concurrent automatic groups and to individual writes with pending context guards. Check the actual SQL emitted by the ORM. Each caller gets its own results. Keep mutable parameter values such as arrays, dates and buffers unchanged until the calls settle.
 
 | Shape                                                               | Accepted in an automatic group                                                                                                                              |
 | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -73,59 +153,104 @@ Start calls together, for example with `Promise.all`. Raw pg calls, Drizzle buil
 
 Use bound parameters, plain literals or `DEFAULT` in values and assignments. Supported parameter casts are `uuid`, `text`, `int`, `integer`, `int4`, `bigint`, `int8`, `bool`, `boolean` and `numeric`. Predicates can use simple column comparisons to values or `IS [NOT] NULL` joined by `AND`, with up to 16 levels of parentheses. Use simple or double-quoted identifiers up to 63 UTF-8 bytes, optional schema qualification and no table aliases. The `_st_` prefix is reserved.
 
-A group can contain up to 100 statements including any snapshot reads and 65,535 parameters. Number each query's placeholders from `$1` without gaps. A trailing semicolon is fine. Comments, function calls, subqueries, `WITH`, `INSERT … SELECT`, `ON CONFLICT`, `UPDATE … FROM`, `DELETE … USING`, `MERGE` and `CALL` are outside the group grammar. With batching enabled, a lone write without pending context guards or snapshot reads uses a standalone driver command.
+A group can include up to 100 guards and up to 100 writes and snapshot reads combined. The 65,535 parameter limit includes every guard. Number each query's placeholders from `$1` without gaps. A trailing semicolon is fine. Comments, function calls, subqueries, `WITH`, `INSERT … SELECT`, `ON CONFLICT`, `UPDATE … FROM`, `DELETE … USING`, `MERGE` and `CALL` are outside the group grammar. With batching enabled, a lone write without pending context guards or snapshot reads uses a standalone driver command.
+
+For a guarded multi-row insert, use bare parameters, string literals or `NULL`. A column may use `DEFAULT` if every row uses it. PostgreSQL resolves the omitted defaults. A missing `INSERT` privilege on one of those columns blocks the whole statement and rejects callers with `UnsupportedCapabilityError` after one trip.
 
 ### Pre-write snapshot reads
 
-Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions` to include simple, independent reads in the write statement. The second flag alone is a configuration error. Both flags default to off. A read-only window still uses the read optimizer and automatically includes any pending context guards.
+Set **both** `batchIndependentWrites: true` and `allowPreWriteSnapshotReads: true` in `sessionOptions` only if the read may see the **old** data and can never decide whether a write runs. Both flags default to off. Setting the second flag alone is a configuration error.
 
-- A mixed window can select target columns, optionally with `AS` aliases, a standalone `*` or `table.*`, or `1` from one table. `SELECT 1` also works without a table. The same simple `WHERE` predicates as writes are supported, plus an optional integer or parameterized `LIMIT`. No joins, table aliases, ordering, aggregates, functions, subqueries, comments, `WITH` or locking clauses.
-- A read can reference a table that a sibling write changes. It sees the original table snapshot, even if the write was submitted first. `RETURNING` exposes changed rows. A fresh table read needs a later trip. See the [stock adjustment example](./eliminating-waterfalls.md#read-the-pre-write-snapshot).
-- A read returning zero rows cannot cancel a write. Pending context guards gate both the writes and the snapshot reads in that statement. Use `session.mutate` for route-specific prerequisites. Explicit read guards and guarded read loaders cannot join. [Standalone reads](./auth-and-middleware.md#automatic-read-guards) also apply pending context guards automatically. A SQL error in any read or write rolls back the entire statement.
-- The combined statement and parameter limits cover every call. Mixed batches preserve individual results without deduplication, and every write must pass the group checks even when only one write is present.
+For example, a [stock adjustment](./eliminating-waterfalls.md#read-the-pre-write-snapshot) can return a snapshot of the original stock and the new quantity from `UPDATE … RETURNING`. Submitting the update first does not make the sibling read see the new quantity. A missing row in the read does not stop the update.
+
+- Select columns, `1` or a single wildcard (`*` or `table.*`) from one table. Column aliases using `AS`, the simple predicates above and an integer or parameterized `LIMIT` are supported. `SELECT 1` can omit the table.
+- Keep joins, table aliases, ordering, aggregates, functions, subqueries, comments, `WITH` and locking clauses outside mixed batches. Calls from explicit guarded read loaders cannot join either.
+- Pending context guards gate the entire statement. Every write must fit the rules even when the group contains just one write. Mixed batches preserve individual results without deduplication. [Read-only batches](./auth-and-middleware.md#automatic-read-guards) still use the read optimizer.
 
 ### Failure and timing
 
-- The batch covers calls that reach the same coordinator before eight quiet microtasks elapse. Awaiting a result, doing I/O, or preparing more work later can create another group. `Promise.all` cannot guarantee atomicity across windows. Use an explicit `session.mutate` when membership must be fixed in advance.
-- A mixed window without the snapshot opt-in, an unsupported group or guard, or a missing common trip allowance rejects the group before dispatch. The runtime never splits or retries it. Writes inside guarded read callbacks remain forbidden. Explicit mutation plans and compiled stages dispatch separately.
-- A database error rejects every caller and rolls back the statement. A predicate matching zero rows is a successful write with `rowCount: 0`. Other writes still run. If that would be wrong, enforce the condition with a guard or a single SQL operation.
-- Result parsing happens after execution. A throwing custom field parser rejects that caller alone and the changes may already be committed. Check the outcome before retrying.
+SingleTrip groups calls that reach the same request session before dispatch. `Promise.all` cannot guarantee that two writes reach the session together if either repository awaits other work first. For fixed membership, use [one explicit plan](#plan-the-writes-together).
 
-## Choosing how to run a `WITH` statement
+| Event                                                                                          | Result                                                                                    |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Unsupported automatic group, mixed batch without the second opt-in or no shared trip allowance | The group is rejected before dispatch. The runtime never splits or retries it.            |
+| PostgreSQL rejects a statement                                                                 | The entire statement rolls back. Every caller in that batch receives an error.            |
+| A predicate matches zero rows                                                                  | That write succeeds with zero changed rows. Other writes still run.                       |
+| A caller's custom field parser throws                                                          | That caller can reject after the database commits. Check persisted state before retrying. |
 
-`classifyPgStatement` checks the command that starts each CTE body and the outer command. Leading comments, string literals and quoted identifiers do not count as commands. Without pending context guards, a `SELECT` with `FOR UPDATE OF … SKIP LOCKED`, `NOWAIT` or `FOR NO KEY UPDATE` remains a read. It can share a batch and returns its rows. The lock ends with the PostgreSQL statement, so a later driver call cannot rely on it.
+## PostgreSQL CTE snapshot rules
 
-| SQL shape                                                          | Execution                                                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| Read-only CTEs with an outer `SELECT`                              | Without pending context guards, use `session.db.query` in a read batch. Automatic read guards reject `WITH`.              |
-| A CTE containing a write, even if the outer query is a `SELECT`    | Use a standalone `db.query`. PostgreSQL requires the data-changing CTE at the top level.                                  |
-| Read-only CTEs followed by an outer `INSERT`, `UPDATE` or `DELETE` | Use a standalone `db.query`, or supply an explicit guarded raw mutation step. Put the guard predicate on the outer write. |
-| `MERGE`                                                            | Use a standalone `db.query`. PostgreSQL 16 cannot nest it in a generated CTE.                                             |
+PostgreSQL gives sibling writes in a single `WITH` statement a [shared table snapshot](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-MODIFYING). Each common table expression (CTE) sees the state before its siblings' changes. PostgreSQL may run the steps in any order, regardless of their position in `steps`. This applies to explicit plans, automatic batches and individual compiled stages. Avoid modifying the same row twice in one statement.
 
-For example, this statement debits credits and projects only the changed rows. It costs one mutation trip. The returned command is `SELECT`.
+- To receive changed values, request `RETURNING` on the original write.
+- To pass changed values to another operation, refer to the first write's returned rows in SQL. `session.mutate` does not pass a previous step's results into the next builder.
+- For a fresh base-table snapshot after a write, [authorize another trip](./eliminating-waterfalls.md#when-another-trip-is-necessary) with `session.withAdditionalBudget(1, reason, action)`. Concurrent changes may be visible on that trip. The first statement remains committed if the follow-up fails.
+
+### When one write depends on another
+
+Suppose an audit event must exist only when a debit updates a row. A sibling insert in a mutation plan could run even if the update changes nothing. Make the returned rows from `debited` the only input to the insert.
+
+This example uses a standalone PostgreSQL statement with its authorization check in SQL. It assumes verified actor and organization IDs, a UUID primary key on `credit_events` and **no pending context guards**.
 
 ```ts
-const result = await pgSession.db.query(
+import { generateUuidV7 } from "singletrip";
+
+const result = await pgSession.db.query<{ id: string }>(
   `WITH debited AS (
      UPDATE organizations
      SET credits = credits - 1
      WHERE id = $1 AND credits > 0
-     RETURNING id, credits
+       AND EXISTS (
+         SELECT 1 FROM members
+         WHERE id = $2 AND org_id = $1 AND role = 'admin'
+       )
+     RETURNING id
    )
-   SELECT id, credits FROM debited`,
-  [orgId],
+   INSERT INTO credit_events (id, org_id)
+   SELECT $3, id FROM debited
+   RETURNING id`,
+  [orgId, actorId, generateUuidV7()],
 );
 ```
 
-These standalone writes preserve the driver's row count, column order in array mode, and per-query parsers. They require a free trip and no pending context guards. If a separate authorization check is appropriate, [verify guards eagerly](./auth-and-middleware.md) and explicitly authorize the follow-up trip. For an atomic check and write, use `session.mutate` with the guarded steps below.
+An empty `result.rows` means no event was inserted. An insert error rolls back the debit. Both writes use one trip. If the route already has pending guards, keep them and choose a supported guarded operation. SingleTrip rejects a standalone modifying CTE with pending guards.
 
-`SingleTripPgClient` rejects `WITH` writes and `MERGE` during fusion before dispatch. It also rejects multiple statements in one query and `WITH` syntax it cannot classify. The raw step factory rejects data-changing CTE bodies and `MERGE` in either builder because both builders must produce nestable SQL. `injectPgWriteGuardPredicate` raises `UnsupportedCapabilityError` when it cannot insert a guard. Supply a guarded builder for a supported outer write, or split the work into ordinary guarded steps.
+### Choosing how to run a `WITH` statement
 
----
+`classifyPgStatement` checks the command in each CTE and the outer command. Leading comments, string literals and quoted identifiers do not count as commands.
+
+| SQL shape                                                          | Execution                                                                                        |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| Read-only CTEs with an outer `SELECT`                              | Eligible for a read batch without pending guards. Automatic read guards reject `WITH`.           |
+| A CTE containing a write, even if the outer query is a `SELECT`    | Run a standalone `db.query`. PostgreSQL requires the modifying CTE at the top level.             |
+| Read-only CTEs followed by an outer `INSERT`, `UPDATE` or `DELETE` | Use a standalone `db.query` or an explicit raw step. Put the guard predicate on the outer write. |
+| `MERGE`                                                            | Use a standalone `db.query`. PostgreSQL 16 cannot nest it in a generated CTE.                    |
+
+Standalone writes preserve the outer command's row count, column order in array mode and per-query parsers. They require a free trip and no pending context guards. An unguarded locking `SELECT` with `FOR UPDATE OF … SKIP LOCKED`, `NOWAIT` or `FOR NO KEY UPDATE` remains a read. Its locks end with the statement.
+
+`SingleTripPgClient` rejects multiple statements, unrecognized `WITH` syntax and, inside the [optional compiler](./cross-await-fusion.md), `WITH` writes and `MERGE`. The raw step factory rejects data-changing CTE bodies and `MERGE` in either builder. `injectPgWriteGuardPredicate` throws `UnsupportedCapabilityError` when it cannot insert a guard.
 
 ## Bulk inserts and stored procedures
 
-Use `pgBulkInsert` from `singletrip/pg` for one parameterized `INSERT`. Generate UUIDv7 keys before assembling the rows. At runtime, check any request flag before calling `session.db.query(pgBulkInsert(...))`. The same helper also works inside the optional [experimental compiler](./cross-await-fusion.md). The directive in this example opts the function into compilation. Omit it for ordinary runtime use.
+### Insert a set of rows
+
+Prefer one `pgBulkInsert` from `singletrip/pg` over a loop of awaited inserts. Prepare all rows first. If the list of titles is empty, skip the insert and spend zero trips.
+
+```ts
+import { generateUuidV7 } from "singletrip";
+import { pgBulkInsert } from "singletrip/pg";
+
+const rows = titles.map((title) => [generateUuidV7(), title]);
+if (rows.length > 0) {
+  await session.db.query(
+    pgBulkInsert({ table: "tasks", columns: ["id", "title"], rows, returning: ["id"] }),
+  );
+}
+```
+
+Use fixed table and column names, an optional schema and distinct columns. Supply 1–1,000 dense rows and at most 65,000 values. Each row needs one value per column. Allowed inputs are strings, finite numbers, booleans, bigints and null. Include a nonempty `returning` list when the caller needs results. Check the trigger, conflict and error behavior of one multi-row statement.
+
+The [optional compiler](./cross-await-fusion.md) also supports this helper. It requires an explicit bulk insert for this pattern. In this example the caller decides whether to issue the statement before any SQL runs.
 
 ```ts
 import { pgBulkInsert, type PgSingleTripSession } from "singletrip/pg";
@@ -150,122 +275,18 @@ export async function insertTasks(
 }
 ```
 
-Supply a fixed table, optional schema, distinct columns, 1–1,000 dense positional rows and at most 65,000 values. Each row has one value per column. Allowed inputs are strings, finite numbers, booleans, bigints and null. Skip empty batches in application code. Choose a nonempty `returning` list to observe affected rows. A single insert statement can have different trigger, conflict and error behavior from a sequence of inserts. The compiler never combines a variable write loop automatically.
+### Call a deployed procedure
 
-For a decision that needs database data, use a guard or a conditional write predicate. Put concurrency-sensitive checks on the mutation itself. A guarded statement can still run statement-level triggers when it changes zero rows. Use a pre-capture input decision if the statement itself must be absent. For a database-dependent decision requiring different writes or imperative read-after-write logic, consider an audited stored procedure.
+For imperative work that must stay in the database, an existing procedure can expose one operation. For example, call `app.advance_total(steps integer, INOUT result integer)` with `await session.db.query(pgProcedure({ schema: "app", name: "advance_total", values: [3, 0] }))`. The response has command `CALL` and includes the output row if the procedure produces one.
 
-Use `pgProcedure` only with the direct `PgSingleTripSession.db.query` API outside a compiled workflow. For an existing `app.advance_total(steps integer, INOUT result integer)` procedure, call `await s.db.query(pgProcedure({ schema: "app", name: "advance_total", values: [3, 0] }))`. The response has command `CALL` and includes the output row where the procedure produces one.
+- Deploy and audit the procedure separately. Review its authorization, concurrency, error handling, transaction behavior, triggers, runtime bounds and permissions.
+- Use `pgProcedure` from `singletrip/pg` with fixed schema and procedure names (1–63 UTF-8 bytes each) and up to 100 positional parameters. Use `null` for an `OUT` placeholder. Values are bound separately.
+- A top-level `CALL` costs one mutation trip through `PgSingleTripSession.db.query`. It cannot run via `asPgPool()`, a mutation step, a guarded read, capture or replay, or with pending context guards. For same-trip authorization, enforce access in the audited operation. [Eager verification](./auth-and-middleware.md) followed by a procedure requires a separate trip and can observe a different snapshot.
 
-- The application deploys and audits the procedure separately. Review authorization, concurrency, error handling, transaction behavior, triggers, runtime bounds and permissions in its body. SingleTrip supplies no generated procedure or client-side transaction.
-- Supply fixed schema and procedure names (1–63 UTF-8 bytes each), with up to 100 positional parameters. Use `null` for an `OUT` placeholder. Values are bound separately.
-- A top-level `CALL` consumes one mutation trip. It cannot run via `asPgPool()`, a mutation step, a guarded read, capture or replay, or with pending context guards. If authorization must happen in that same trip, enforce it inside the audited operation. Eager verification followed by a procedure requires a separately budgeted trip.
+## How a guarded plan runs
 
-## Anatomy of a Compiled Guarded CTE
+`compilePgMutationPlan` builds one atomic `WITH` statement. Each guard uses `EXISTS`. Later checks use `CASE WHEN` to skip their query if the preceding check failed. The combined result gates each write's target rows. An insert selects input rows only if all checks pass. An update or delete keeps its own conditions.
 
-`compilePgMutationPlan` compiles context guards, route guards, and write steps into one atomic PostgreSQL `WITH` statement:
+`PostgresConnector` reports the first failing guard. Use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after settlement to check the guard names, steps and charged trips. For a guarded debit, test denial, no credit, spending the final credit and competing requests. Check persisted balances and audit rows independently. A planned step is no guarantee that a row changed.
 
-```sql
-WITH
-  -- Guards chain lazily via CASE WHEN in declaration order
-  "_st_g0" AS (
-    SELECT EXISTS(<auth session query>) AS "ok"
-  ),
-  "_st_g1" AS (
-    SELECT CASE
-      WHEN "_st_g0"."ok" THEN EXISTS(<workspace role query>)
-      ELSE false
-    END AS "ok"
-    FROM "_st_g0"
-  ),
-  "_st_g2" AS (
-    SELECT CASE
-      WHEN "_st_g1"."ok" THEN EXISTS(<domain quota query>)
-      ELSE false
-    END AS "ok"
-    FROM "_st_g1"
-  ),
-  "_st_guard_summary" AS (
-    SELECT (SELECT "ok" FROM "_st_g2") AS "all_passed"
-  ),
-
-  -- Write steps gate execution on _st_guard_summary.all_passed
-  "_st_s0" AS (
-    INSERT INTO "deals" ("id", "org_id", "owner_id", "title", "amount_cents")
-    SELECT $5, $6, $7, $8, $9
-    WHERE (SELECT "all_passed" FROM "_st_guard_summary")
-    RETURNING "id", "org_id", "owner_id", "title", "amount_cents", "created_at"
-  ),
-  "_st_s1" AS (
-    UPDATE "organizations"
-    SET "credits" = "organizations"."credits" - 1
-    WHERE "organizations"."id" = $10
-      AND (SELECT "all_passed" FROM "_st_guard_summary")
-    RETURNING "credits"
-  )
-SELECT
-  (SELECT "all_passed" FROM "_st_guard_summary") AS "ok",
-  json_build_array(
-    (SELECT "ok" FROM "_st_g0"),
-    (SELECT "ok" FROM "_st_g1"),
-    (SELECT "ok" FROM "_st_g2")
-  ) AS "guards",
-  ...
-```
-
----
-
-## Short-Circuit Execution Guarantees
-
-When an early guard fails (for example `"_st_g0"` session validation returns `false`):
-
-1. **Downstream Guards Short-Circuit (`CASE WHEN`):** Because PostgreSQL evaluates `CASE WHEN` lazily, `"_st_g1"` and `"_st_g2"` jump straight to `ELSE false`—their `EXISTS(...)` subqueries are **never executed** (an unauthenticated request never probes tenant or quota tables). `PostgresConnector` reports the exact guard that tripped (`failedGuards: ["auth:session_active"]`).
-2. **Write Steps Short-Circuit (`One-Time Filter`):** PostgreSQL plans `(SELECT "all_passed" FROM "_st_guard_summary")` as an `InitPlan` inside a gating `Result` node (`One-Time Filter`) above every `INSERT`, `UPDATE`, and `DELETE` scan:
-   - No target rows pass the guard. Statement-level triggers may still run and produce their own effects.
-   - Target `UPDATE` / `DELETE` index scans show `Actual Loops: 0` (`never executed` in `EXPLAIN ANALYZE`) and acquire **zero row locks**.
-
----
-
-For raw `SingleTripPgClient` writes with `RETURNING`, proxied results preserve the same PostgreSQL text parsers as proxied reads. This also applies to the returned steps in a transformed plan. Low-level step factories retain their explicit projection and decoder settings.
-
-## PostgreSQL CTE Snapshot Rules
-
-`session.mutate` emits one `WITH` statement. PostgreSQL gives the sibling steps the **same pre-statement table snapshot** automatically. There is no snapshot option or guaranteed step order. The same rule applies to automatic write batches and each compiled stage. [PostgreSQL documents how data-modifying CTEs share results](https://www.postgresql.org/docs/16/queries-with.html#QUERIES-WITH-MODIFYING).
-
-For example, after `UPDATE accounts SET balance = balance - $1 … RETURNING balance`, read the new balance from that write's result. A sibling `SELECT balance FROM accounts …` sees the old balance. An explicit SQL statement can read from a write's `RETURNING` CTE directly, as in the debit example above. `session.mutate` does not feed one named step's returned rows into another step automatically. A fresh base-table read requires another statement and a budgeted trip.
-
-For explicit plans, keep these constraints in mind.
-
-- Avoid modifying the same row twice in a statement. PostgreSQL cannot guarantee which change wins.
-- Generate parent IDs upfront on the client with `generateUuidV7()` so parent and child steps share the UUID in memory before sending the 1-RTT CTE.
-- Upserts (`onConflictDoNothing` and `onConflictDoUpdate`) and partial/full `.returning()` projections are supported in explicit Drizzle mutation plans with or without guards. Automatic guarded writes reject upserts.
-
----
-
-## ORM-Agnostic Raw & Kysely Mutation Steps (`PgRawStepFactory` + `pgSql`)
-
-When using `singletrip/pg` without Drizzle, construct atomic guarded mutation steps via `pgSession.step.raw(...)` and `pgSql`:
-
-```ts
-import { pgSql } from "singletrip/pg";
-
-const outcome = await pgSession.mutate({
-  guards: {
-    "domain:has_credits": pgSql`
-      SELECT 1 FROM "organizations" WHERE "id" = ${orgId} AND "credits" > 0
-    `,
-  },
-  steps: {
-    debit: pgSession.step.raw<{ id: string; credits: number }>({
-      kind: "update",
-      unguarded: pgSql`
-        UPDATE "organizations"
-        SET "credits" = "credits" - 1
-        WHERE "id" = ${orgId}
-        RETURNING "id", "credits"
-      `,
-      guarded: (guardSql) =>
-        pgSql`UPDATE "organizations" SET "credits" = "credits" - 1 WHERE "id" = ${orgId} AND ${pgSql.raw(guardSql)} RETURNING "id", "credits"`,
-    }),
-  },
-});
-```
+Interactive transactions require separate trips for `BEGIN`, each operation and `COMMIT`, and can hold locks across network calls. SingleTrip rejects `BEGIN` and interactive Drizzle and Kysely transactions with `InteractiveTransactionForbiddenError`. When all changes must commit together, keep them in one statement or choose a transaction boundary outside SingleTrip.

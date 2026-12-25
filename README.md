@@ -51,19 +51,19 @@ Batching works best for small reads when network latency accounts for much of th
 
 **Start with `session.db`.** The default budget is one database round trip per request session. If you await the first result before starting the second query, the first trip is already spent. SingleTrip raises `RoundTripBudgetExceededError` before sending an unbudgeted second query.
 
-| What you want                            | What you do                                                                                                                                                                                 |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Independent reads                        | Start ordinary queries together on the same session with [`Promise.all`](./docs/eliminating-waterfalls.md#1-start-independent-reads-together).                                              |
-| Authentication                           | Register a [context guard](./docs/auth-and-middleware.md) with `session.addContextGuard(...)` before starting work.                                                                         |
-| A single write                           | Issue a supported [ORM or SQL write](./docs/auth-and-middleware.md#write-only-endpoints) directly through the session.                                                                      |
-| Atomic writes with preconditions         | Use [`session.mutate({ guards, steps })`](./docs/eliminating-waterfalls.md#2-guard-writes-with-sessionmutate) for a fixed set of checks and writes.                                         |
-| Automatic batching of independent writes | Opt in with [`batchIndependentWrites: true`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.                             |
-| Mixed reads and writes                   | Enable `batchIndependentWrites` and [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot) only for independent reads of the old state.               |
-| A query needs a previous result          | Use a [join or subquery](./docs/eliminating-waterfalls.md#3-dependent-lookups). To keep supported sequential `await` calls, consider experimental [`@fused`](./docs/cross-await-fusion.md). |
-| An unavoidable additional trip           | Authorize just that work with [`session.withAdditionalBudget(1, reason, action)`](./docs/eliminating-waterfalls.md#when-another-trip-is-necessary).                                         |
-| Understand what happened                 | Call [`session.inspectPlan()`](./docs/debugging-and-sourcemaps.md#inspect-a-request) after the calls settle.                                                                                |
+| What you want                            | What you do                                                                                                                                                                               |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Independent reads                        | Start ordinary queries together on the same session with [`Promise.all`](./docs/eliminating-waterfalls.md#start-independent-reads-together).                                              |
+| Authentication                           | Register a [context guard](./docs/auth-and-middleware.md) with `session.addContextGuard(...)` before starting work.                                                                       |
+| A single write                           | Issue a supported [ORM or SQL write](./docs/auth-and-middleware.md#write-only-endpoints) directly through the session.                                                                    |
+| Atomic writes with preconditions         | Use [`session.mutate({ guards, steps })`](./docs/eliminating-waterfalls.md#guard-writes-with-sessionmutate) for a fixed set of checks and writes.                                         |
+| Automatic batching of independent writes | Opt in with [`batchIndependentWrites: true`](./docs/mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) and start eligible writes together.                           |
+| Mixed reads and writes                   | Enable `batchIndependentWrites` and [`allowPreWriteSnapshotReads`](./docs/eliminating-waterfalls.md#read-the-pre-write-snapshot) only for independent reads of the old state.             |
+| A query needs a previous result          | Use a [join or subquery](./docs/eliminating-waterfalls.md#dependent-lookups). To keep supported sequential `await` calls, consider experimental [`@fused`](./docs/cross-await-fusion.md). |
+| An unavoidable additional trip           | Authorize just that work with [`session.withAdditionalBudget(1, reason, action)`](./docs/eliminating-waterfalls.md#when-another-trip-is-necessary).                                       |
+| Understand what happened                 | Call [`session.inspectPlan()`](./docs/debugging-and-sourcemaps.md#inspect-a-request) after the calls settle.                                                                              |
 
-See [Eliminating waterfalls at runtime](./docs/eliminating-waterfalls.md) for worked examples.
+See [how to organize a request across repositories](./docs/eliminating-waterfalls.md#organize-a-request) for worked examples.
 
 ## Guards and writes
 
@@ -102,6 +102,8 @@ Direct writes normally dispatch separately. Only batch writes that can run in ei
 - **Hono, itty-router and Express** — [HTTP adapters](./docs/http-frameworks.md) manage the request session, guard errors and timing headers.
 
 ## Documentation
+
+Browse the [guides by task](./docs/README.md) or go straight to a reference.
 
 - [API reference](./docs/api.md) and [session guarantees](./docs/semantic-contract.md)
 - [Authentication and middleware](./docs/auth-and-middleware.md), [guarded writes](./docs/mutations-and-guarded-ctes.md) and [client-generated IDs](./docs/client-side-ids.md)

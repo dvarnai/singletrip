@@ -63,7 +63,7 @@ function example(doc, marker) {
 }
 
 function prepareExamples() {
-  // Compile the actual published snippets. Supply just the surrounding application
+  // Compile the packaged snippets. Supply just the surrounding application
   // bindings for examples that assume an existing database or schema.
   const modules = {
     inputChoice: example("docs/cross-await-fusion.md", "function listTasks("),
@@ -77,6 +77,10 @@ function prepareExamples() {
       "function renameOrganization(",
     ),
     snapshot: example("docs/eliminating-waterfalls.md", "function adjustStock("),
+    dealPage: example("docs/eliminating-waterfalls.md", "function loadDealPage("),
+    dealTitles: example("docs/eliminating-waterfalls.md", "function dealTitles("),
+    closeDeal: example("docs/eliminating-waterfalls.md", "function closeDeal("),
+    reviewDeal: example("docs/eliminating-waterfalls.md", "function reviewDeal("),
     independentWrites: example(
       "docs/eliminating-waterfalls.md",
       "function recordEvents(",
@@ -92,7 +96,7 @@ function prepareExamples() {
     allowance: [
       'declare const session: import("singletrip/pg").PgSingleTripSession;',
       "declare const id: string;",
-      example("docs/eliminating-waterfalls.md", "const [approved, unrelated]"),
+      example("docs/semantic-contract.md", "const [approved, unrelated]"),
     ].join("\n"),
     auth: example("docs/auth-and-middleware.md", "export function guardFailureResponse("),
     projects: example("docs/client-side-ids.md", "export const projects ="),
@@ -235,6 +239,10 @@ function checkConsumer() {
     ...tsc,
     "application.mts",
     "routers.mts",
+    "dealPage.mts",
+    "dealTitles.mts",
+    "closeDeal.mts",
+    "reviewDeal.mts",
     "debit.mts",
     "allowance.mts",
     "raw.mts",

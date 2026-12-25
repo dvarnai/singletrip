@@ -1,73 +1,21 @@
-# 0-RTT & Eager Auth Middleware
+# Authorization in middleware and handlers
 
-## Register once on the request session
+A common request makes three trips to PostgreSQL to check a session, look up membership and fetch data. Register the two checks in middleware and let the handler submit its query on the same session. PostgreSQL can do all three jobs in **one trip**.
 
-Use `session.addContextGuard(...)` before starting database work. Registration alone costs zero round trips and does not establish that the check passed. Choose when to verify it based on the first protected action.
+Registering a guard costs zero trips. Until it runs, access is undecided. Choose when to check it based on the first protected action.
 
-1. **The handler queries the database first.** Pending checks automatically protect supported [reads](#automatic-read-guards) and [writes](#write-only-endpoints) on that session, including batches. Verification and the protected work share one runtime trip. Use `session.readWithGuards` or `session.mutate` for route-specific checks or an explicit outcome.
-2. **The handler performs an external effect first.** Before streaming a protected object or charging a customer, await [`session.verifyContextGuards(...)`](#non-lazy-eager-auth-acting-before-any-database-call) and check `outcome.ok`. Verification uses one runtime trip. If later database work is necessary, authorize a follow-up explicitly.
+| First protected action                                                     | What to do                                                                | Database trips |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------- |
+| [Read data](#automatic-read-guards)                                        | Start independent reads together on the request session.                  | 1              |
+| [Change data](#write-only-endpoints)                                       | Issue a supported write directly, or use a plan for several fixed steps.  | 1              |
+| [Fetch a private object or call another service](#external-actions)        | Verify access first. Include any independent reads needed for the action. | 1              |
+| [Call another service and persist its result](#persist-an-external-result) | Verify access, call the service and authorize one follow-up write.        | 2 on success   |
 
-Both paths work without a compiler. See the [decision table](./semantic-contract.md#the-session-api) for how guards interact with other runtime calls.
+See [how to organize a request](./eliminating-waterfalls.md) and [where to install middleware](./http-frameworks.md). All these patterns work at runtime.
 
----
+## Automatic read guards
 
-## Recommended Pattern: Signed Claims + Live DB Revocation/RBAC Guard
-
-Store `{ sessionId, userId, orgId }` in an HMAC/Ed25519-signed cookie or token:
-
-1. **Edge Pre-Check (0 DB RTTs):** Verify the cryptographic signature, token expiration timestamp, and CSRF header using WebCrypto (`crypto.subtle`) _before_ opening a database session (`openHyperdriveSession` / `withHyperdriveSession` / `createPgSession`). Malformed or unsigned traffic is rejected at the Cloudflare edge without touching Hyperdrive.
-2. **Register Lazy Context Guards (0 DB RTTs):** Register ordered guards on `session` via `session.addContextGuard(name, querySource)`. Because `normalizeQuerySource` accepts `{ sql, params }` (`pgSql`), `.toSQL()` (Drizzle), and `.compile()` (Kysely), you can pass **Drizzle builders, Kysely builders, or `pgSql` queries** directly without calling `.toSQL()` or `.compile()`:
-
-```ts
-import type { InferDatabaseSession } from "singletrip";
-
-type AppSession = InferDatabaseSession<typeof createAppSession>;
-
-export function registerAuthGuards(
-  session: AppSession,
-  claims: { sessionId: string; userId: string; orgId: string },
-  requiredRole?: "admin" | "editor",
-): void {
-  // A failed session check skips the remaining guards and prevents row changes.
-  session.addContextGuard(
-    "auth:session_active",
-    session.db
-      .select({ id: authSessions.id })
-      .from(authSessions)
-      .where(
-        and(
-          eq(authSessions.id, claims.sessionId),
-          eq(authSessions.userId, claims.userId),
-          isNull(authSessions.revokedAt),
-          gt(authSessions.expiresAt, sql`now()`),
-        ),
-      ),
-  );
-
-  // Evaluated second (_st_g1): only probed if auth:session_active passed
-  session.addContextGuard(
-    "auth:workspace_access",
-    session.db
-      .select({ id: members.id })
-      .from(members)
-      .where(
-        and(
-          eq(members.id, claims.userId),
-          eq(members.orgId, claims.orgId),
-          requiredRole ? eq(members.role, requiredRole) : undefined,
-        ),
-      ),
-  );
-}
-```
-
----
-
-## Consuming Auth in Route Handlers (1 RTT Total)
-
-### Automatic read guards
-
-**For a read-only handler, issue ordinary queries on the same session.** The session applies pending context guards even to a single read. No flags, `readWithGuards` or `@fused` are required. This works with raw pg, Drizzle, Kysely and repository loaders that use the session.
+Start with one check and two reads. The example uses the user and organization from verified claims. In a larger application, move `addContextGuard` into middleware and keep the data queries in separate repositories. Pass each repository the same session.
 
 ```ts
 import { pgSql, type PgSingleTripSession } from "singletrip/pg";
@@ -96,31 +44,105 @@ export async function loadWorkspace(
 }
 ```
 
-PostgreSQL checks membership once and gates both reads in **one statement and one trip**. A guard passes when its query returns a row. `SELECT false` passes too, so use `SELECT 1 WHERE …`. Keep tenant filters on every data query. A successful membership check does not add filters to your SQL.
+PostgreSQL checks membership once and gates both reads in the same statement. A guard passes if it returns **any row**. Both `SELECT false` and `SELECT count(*) FROM members` return a row even when access should fail. Use `SELECT 1 FROM … WHERE …`. The guard controls access to the statement. Keep the tenant filter in each query to restrict the rows it selects.
 
-- **Allowed.** Each caller gets its normal result. An empty result is a successful read.
-- **Denied.** PostgreSQL skips the protected result queries and all later checks. Every direct read in the statement rejects with `GuardRejectedError` naming the first failed guard. No caller's row decoder runs. The trip still counts.
-- **Unsupported.** SingleTrip rejects the batch before dispatch. There is no unguarded fallback or automatic second trip. For a query that needs separate verification, explicitly [verify first](#non-lazy-eager-auth-acting-before-any-database-call), check the outcome and authorize a follow-up trip. This uses a separate database snapshot.
+- **Allowed.** Each caller gets its own result. An empty result is a successful read.
+- **Denied.** PostgreSQL skips later automatic checks and the protected result queries. Each direct caller receives `GuardRejectedError` naming the first failed guard. No caller's row decoder runs. The trip still counts.
+- **Unsupported.** SingleTrip rejects the batch before dispatch. Check the [SQL limits](#supported-queries) before changing your authorization strategy.
 
-#### Which reads can run behind a guard?
+## Register once on the request session
 
-Use one trusted, non-locking `SELECT` per guard and read. Joins, aggregates, nested selects, typed parameters, `ANY($1::uuid[])` and ordinary ordering and limits are supported. The automatic path rejects `WITH`, `SELECT INTO`, row locks, utility commands, SQL comments, escape or dollar-quoted strings, reserved `_st_` identifiers and known session-changing calls such as `nextval` and `set_config`. The validator conservatively rejects unquoted `WITH` and `FOR` tokens even in expressions. Prefer `::timestamptz` and `substring(title, 1, 2)` where appropriate. Bind data as parameters. Only use read-only functions, views and operators. The validator cannot prove their behavior, and PostgreSQL can still raise planning errors before evaluating a guard.
+Validate credentials and request inputs before issuing SQL. Reject invalid claims locally when possible. Use the verified identity for live checks such as session revocation and membership. If a route accepts a target organization from the URL, check access to that exact organization and use its ID in every query.
 
-Each automatic read statement accepts up to 100 guards and 1,662 submitted reads, with up to 65,535 parameters across them before optimization. Number each query's placeholders consecutively from `$1`. For [mixed read/write statements](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads), the narrower snapshot rules and both batching flags still apply.
+Pass an unexecuted Drizzle or Kysely builder, or a `pgSql` query, to `addContextGuard`. `normalizeQuerySource` accepts `.toSQL()`, `.compile()` and `{ sql, params }`. Awaiting a builder in middleware would spend the trip before the handler runs.
 
-### Read endpoints with explicit outcomes (`session.readWithGuards`)
-
-Use `readWithGuards` to add route-specific guards or handle `{ ok: false, failedGuards }` in the handler. Pass `{}` to use only registered checks.
-
-`session.readWithGuards` fuses all registered context guards, any route-specific read guards, and all handler reads into **1 SQL envelope**:
+This Drizzle middleware assumes an application factory `createAppSession` that returns the session, plus the application's schema and query helpers.
 
 ```ts
+import type { InferDatabaseSession } from "singletrip";
+
+type AppSession = InferDatabaseSession<typeof createAppSession>;
+
+export function registerAuthGuards(
+  session: AppSession,
+  claims: { sessionId: string; userId: string; orgId: string },
+  requiredRole?: "admin" | "editor",
+): void {
+  // Register the live session check before the role check.
+  session.addContextGuard(
+    "auth:session_active",
+    session.db
+      .select({ id: authSessions.id })
+      .from(authSessions)
+      .where(
+        and(
+          eq(authSessions.id, claims.sessionId),
+          eq(authSessions.userId, claims.userId),
+          isNull(authSessions.revokedAt),
+          gt(authSessions.expiresAt, sql`now()`),
+        ),
+      ),
+  );
+
+  session.addContextGuard(
+    "auth:workspace_access",
+    session.db
+      .select({ id: members.id })
+      .from(members)
+      .where(
+        and(
+          eq(members.id, claims.userId),
+          eq(members.orgId, claims.orgId),
+          requiredRole ? eq(members.role, requiredRole) : undefined,
+        ),
+      ),
+  );
+}
+```
+
+Set all guards before starting queries. A new check can join a pending automatic batch until dispatch. Replacing a pending check while a direct query is queued invalidates the batch. No later registration can protect a statement already sent.
+
+## Write-only endpoints
+
+The handler can go straight to the write. This example uses the two Drizzle checks above and a validated name from the request.
+
+```ts
+registerAuthGuards(session, claims, "admin");
+
+const [renamed] = await session.db
+  .update(organizations)
+  .set({ name: newName })
+  .where(eq(organizations.id, claims.orgId))
+  .returning({ id: organizations.id });
+
+if (!renamed) {
+  return new Response("Organization not found", { status: 404 });
+}
+return Response.json(renamed);
+```
+
+The active session check, role check and update take **one trip**. A denial throws `GuardRejectedError` and leaves target rows unchanged. After authorization succeeds, zero returned rows mean the write matched nothing. Statement-level triggers can run even when no rows change.
+
+| If the handler needs more                                           | Use                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A fixed set of writes or extra route checks                         | [`session.mutate({ guards, steps })`](./mutations-and-guarded-ctes.md). Context checks precede route checks. Inspect the outcome or use `session.unwrap`. [Raw steps](./mutations-and-guarded-ctes.md#raw-sql-and-kysely-steps) must apply the supplied predicate. |
+| Independent writes that may run in either order and commit together | [`batchIndependentWrites`](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes). Start eligible writes together. Pending checks gate the batch once.                                                                                          |
+| Independent reads alongside those writes                            | Opt in to [pre-write snapshot reads](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads) only when old data is acceptable. For new values, use `RETURNING`.                                                                                                  |
+
+Direct reads and writes recheck pending guards on every separately budgeted trip. See [guard lifetimes after eager verification](#external-actions).
+
+## Explicit read outcomes
+
+Use `session.readWithGuards` when the route has its own check or needs to handle a denial locally. Pass `{}` to use only registered checks. Here the repositories share the request session. Both reads start together and share one trip with the checks.
+
+```ts
+registerAuthGuards(session, claims);
 const outcome = await session.readWithGuards({}, async () => {
-  const [viewer, deals] = await Promise.all([
-    memberRepo.findById(claims.userId),
+  const [organization, deals] = await Promise.all([
+    orgRepo.findById(claims.orgId),
     dealRepo.listByOrg(claims.orgId),
   ]);
-  return { viewer, deals };
+  return { organization, deals };
 });
 
 if (!outcome.ok) {
@@ -129,44 +151,67 @@ if (!outcome.ok) {
 return Response.json(outcome.data);
 ```
 
-> In an explicit-only batch, reads can execute concurrently with the checks even when access is denied. Keep callbacks read-only, scope each query to the tenant and check `outcome.ok` before using data. Prefer automatic guards when the protected SQL itself should be skipped on denial.
+The callback starts **before** the check results arrive. In a batch containing only explicit checks and their loaders, PostgreSQL can run the reads even on denial. Use automatic guards when the protected SQL itself should be skipped. Keep callbacks read-only, scope every query to the tenant and check `outcome.ok` before releasing data or performing external work.
 
-If a direct read shares a statement with `readWithGuards` or `verifyContextGuards`, a shared context guard runs once. Denial rejects the direct read and returns a failed outcome to the explicit caller. A route-specific guard affects only its explicit outcome. Keep guard builders and their bound values stable. Conflicting versions of the same check in a mixed read statement cause rejection before dispatch.
+If a direct read joins the statement, it shares the pending context checks. On denial, the direct read rejects and the explicit caller gets a failed outcome. A route-specific read guard only affects its explicit outcome. Keep guard builders and their parameters stable. Conflicting versions of a shared check cause rejection before dispatch.
 
-The read callback runs while the guards are still being checked. With any context or route guard pending, the session rejects writes from that callback, including writes after an `await`, in a coalesced loader, or in a data-changing CTE with an outer `SELECT`. The same restriction applies to the `load` callback of `verifyContextGuards`. The guard query itself can still run. Keep these callbacks read-only and use [guarded mutation steps](./mutations-and-guarded-ctes.md) for writes that depend on the result.
+With checks pending, the session rejects writes inside a guarded read callback, including after an `await`, in a coalesced loader or in a data-changing CTE with an outer `SELECT`. This also applies to the `load` callback below. The check itself may still spend a trip.
 
-### Write-only endpoints
+## External actions
 
-**Register the guard and issue the write on the same session.** A write-only handler needs no preliminary `SELECT`. This Drizzle example lets an administrator rename the organization from the verified claims. The `WHERE` clause limits the change to that organization.
+Before sending private data, accessing storage or calling a paid service, make sure authorization has succeeded. If no protected database operation has run yet, call `verifyContextGuards`. Include independent reads in `load` so they can share the check's trip. Keep `load` subject to the same [read-only rules](#explicit-read-outcomes).
 
 ```ts
-registerAuthGuards(session, claims, "admin"); // Middleware, 0 trips
+registerAuthGuards(session, claims, "admin");
+const auth = await session.verifyContextGuards();
+if (!auth.ok) {
+  return guardFailureResponse(auth.failedGuards);
+}
 
-const rename = await session.db
-  .update(organizations)
-  .set({ name: newName })
-  .where(eq(organizations.id, claims.orgId))
-  .returning({ id: organizations.id });
+const key = `organizations/${claims.orgId}/report.pdf`;
+const report = await env.ATTACHMENTS_BUCKET.get(key);
+return report ? new Response(report.body) : new Response(null, { status: 404 });
 ```
 
-PostgreSQL checks the active session, then workspace access, and gates the update in **one statement and one trip**. A denial throws `GuardRejectedError` with the first failed guard. No target rows change. If both guards pass but the organization is missing, `rename` is an empty array. Statement-level triggers can still run when zero rows change.
+This uses one database trip. A denied request never reads the object. If neither pending context guards nor explicit `guards` are supplied, `verifyContextGuards` throws. On success it marks the checked context guards as verified. A replacement registered during verification stays pending.
 
-| First operation after registration                                                                                           | What happens                                                                                                                                                                                                                                                                                                                                             |
-| ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Direct read or read batch                                                                                                    | Pending checks gate all supported reads in that statement. A denial throws `GuardRejectedError`.                                                                                                                                                                                                                                                         |
-| Supported direct write via pg, Drizzle or Kysely                                                                             | The session applies every pending guard. No batching flags or compiler are needed. [Unsupported SQL](./mutations-and-guarded-ctes.md#automatic-context-guards) fails before any trip.                                                                                                                                                                    |
-| [Independent writes](./mutations-and-guarded-ctes.md#automatic-batching-of-independent-writes) with `batchIndependentWrites` | One set of checks gates every write in the window. Denial rejects all callers, including [opted-in snapshot readers](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads) in the same statement.                                                                                                                                                    |
-| `session.mutate({ guards, steps })`                                                                                          | Add route-specific guards after the context guards and fix which steps belong together. On denial, inspect `outcome.failedGuards` or call `session.unwrap(outcome)` to throw. [Raw steps](./mutations-and-guarded-ctes.md#orm-agnostic-raw--kysely-mutation-steps-pgrawstepfactory--pgsql) need a `guarded` builder that applies the supplied predicate. |
-| Supported write in a [compiled workflow](./cross-await-fusion.md)                                                            | The compiler runtime includes the auth guard in the same trip. A failed context guard throws `GuardRejectedError`.                                                                                                                                                                                                                                       |
-| `session.verifyContextGuards()`                                                                                              | The check spends one trip on its own. Check the outcome and budget another trip for a subsequent write.                                                                                                                                                                                                                                                  |
+### Persist an external result
 
-Register checks before starting work. A new guard added before a batch dispatches joins the statement. Replacing a pending check while a direct query is queued invalidates the batch. A dispatched statement cannot include later registrations.
+If the write needs the external result, budget a second trip. This example assumes a repository bound to the same session and a guarded step that records the provider's usage.
 
-Direct reads and writes recheck pending guards on each separately budgeted trip. Successful eager verification clears the checks it verified unless you pass `retainGuardsForFollowUp: true`. A replacement registered during verification stays pending.
+```ts
+registerAuthGuards(session, claims, "admin");
+const auth = await session.verifyContextGuards({
+  followUpBudget: { additionalTrips: 1, reason: "persist-model-usage" },
+  retainGuardsForFollowUp: true,
+});
+if (!auth.ok) {
+  return guardFailureResponse(auth.failedGuards);
+}
 
-### Mapping Failed Guards to HTTP Status Codes (`session.unwrap` & `defaultGuardFailureMapper`)
+const completion = await runExternalModel();
+session.unwrap(
+  await session.mutate({
+    steps: {
+      logUsage: usageRepo.recordStep({ orgId: claims.orgId, tokens: completion.tokens }),
+    },
+  }),
+);
+```
 
-When using `singletrip/hono`, `singletrip/itty`, or `singletrip/express` (see [HTTP Framework Integrations](./http-frameworks.md)), call `session.unwrap(outcome)` (or `unwrapGuardedOutcome(outcome)`) to throw `GuardRejectedError` and let the router middleware map failed guards automatically via `defaultGuardFailureMapper`. For custom fetch handlers:
+`followUpBudget` grants a session-wide allowance only after verification succeeds. For an allowance limited to one callback, use [`withAdditionalBudget`](./eliminating-waterfalls.md) around the follow-up instead. `retainGuardsForFollowUp: true` makes the final write recheck permissions against its own snapshot. A denial or failure on that write cannot undo the external call. Decide how to reconcile the result and prevent duplicate calls before retrying.
+
+## HTTP status codes
+
+Direct queries throw on a denied guard. For explicit outcomes, call `session.unwrap(outcome)` or `unwrapGuardedOutcome(outcome)` to throw the same `GuardRejectedError`. The [HTTP adapters](./http-frameworks.md) use `defaultGuardFailureMapper` to select the first matching category across all failed names.
+
+| Guard name                                                                                       | HTTP status |
+| ------------------------------------------------------------------------------------------------ | ----------- |
+| `unauthenticated` or a name starting with `auth:session`, `auth:token` or `auth:unauthenticated` | 401         |
+| Other names starting with `auth:`, `role:` or `permission:`                                      | 403         |
+| Other checks, including `domain:`                                                                | 409         |
+
+A custom fetch handler can map its own names. For example, this handler recognizes the session guard used above.
 
 ```ts
 export function guardFailureResponse(failedGuards: readonly string[]): Response {
@@ -180,67 +225,12 @@ export function guardFailureResponse(failedGuards: readonly string[]): Response 
 }
 ```
 
----
+## Supported queries
 
-## Non-Lazy (Eager) Auth: Acting Before Any Database Call
+Use one trusted, non-locking `SELECT` per automatic read and guard. Joins, aggregates, nested selects, typed parameters, `ANY($1::uuid[])` and ordinary ordering and limits are supported. Bind values and number each query's placeholders consecutively from `$1`.
 
-Some endpoints perform privileged work **before** touching application tables—or never query application tables at all:
+- Automatic reads reject `WITH`, `SELECT INTO`, row locks, utility commands, SQL comments, escape or dollar-quoted strings, reserved `_st_` identifiers and known session-changing calls such as `nextval` and `set_config`. Unquoted `WITH` and `FOR` tokens can be rejected even in expressions. Prefer `::timestamptz` and `substring(title, 1, 2)` where appropriate.
+- Use only read-only functions, views and operators. The validator cannot prove their behavior. PostgreSQL can still raise planning errors before evaluating a guard.
+- An automatic read statement supports up to 100 guards, 1,662 submitted reads and 65,535 total parameters before optimization. [Automatic writes](./mutations-and-guarded-ctes.md#automatic-context-guards) and [mixed batches](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads) have narrower rules.
 
-- Streaming a private object from **Cloudflare R2** (`GET /api/files/:key`).
-- Launching an **AI / LLM stream** (`OpenAI` / `Anthropic` / `Gemini`) or external webhook.
-- Calling **Stripe / OAuth** before persisting the resulting receipt in Postgres.
-
-Because you registered auth checks via `session.addContextGuard(...)`, you **do not** write a second imperative auth middleware. Simply call `await session.verifyContextGuards(...)` before the external action:
-
-### Case A: Eager Auth + Non-DB Action Only (Still 1 RTT Total)
-
-```ts
-// Middleware already called registerAuthGuards(session, claims, "admin") -> 0 RTTs so far
-
-const auth = await session.verifyContextGuards({
-  // Optional: fuse loading the viewer/org row into the SAME 1-RTT check!
-  load: () => memberRepo.findById(claims.userId),
-});
-
-if (!auth.ok) {
-  return guardFailureResponse(auth.failedGuards);
-}
-
-// Safe: live DB revocation & RBAC verified in 1 RTT; total session RTTs = 1
-const object = await env.ATTACHMENTS_BUCKET.get(fileKey);
-return new Response(object?.body);
-```
-
-### Case B: Eager Auth -> External Side Effect -> Follow-Up DB Write (2 Authorized RTTs)
-
-When an endpoint must verify auth in Postgres (`RTT 1`), call an external API, and then persist the result in Postgres (`RTT 2`), pass `followUpBudget`:
-
-```ts
-const auth = await session.verifyContextGuards({
-  load: () => orgRepo.findById(claims.orgId),
-  followUpBudget: {
-    additionalTrips: 1,
-    reason: "verify-auth-before-llm-call-then-persist-usage",
-  },
-});
-
-if (!auth.ok) {
-  return guardFailureResponse(auth.failedGuards);
-}
-
-// 1. External network call happens outside any DB transaction
-const completion = await runExternalModel(auth.data);
-
-// 2. Uses authorized RTT #2; already-verified context guards are NOT redundantly re-queried
-await session.mutate({
-  steps: {
-    logUsage: usageRepo.recordStep({ orgId: claims.orgId, tokens: completion.tokens }),
-  },
-});
-```
-
-### Key Safety Properties of `verifyContextGuards`
-
-1. **Fail-Closed Guarantee:** Calling `verifyContextGuards()` when zero context or explicit guards are registered throws an error immediately, preventing silent auth-bypass bugs if middleware was omitted on a route.
-2. **Fused Single-Trip Check:** Even with 3 auth guards (`session`, `membership`, `feature_entitlement`) plus `load()`, all queries fuse into **1 round trip** (not 4 sequential round trips).
-3. **Follow-up checks.** Pass `retainGuardsForFollowUp: true` to recheck live session revocation in the final direct write or mutation plan after a long-running external action.
+For an unsupported query, first try expressing the same check and operation in one supported statement. Only verify separately if the application can tolerate a change in permissions between snapshots. Check the outcome and explicitly allow the extra trip.

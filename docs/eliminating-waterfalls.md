@@ -1,61 +1,203 @@
 # Eliminating waterfalls at runtime
 
-Start with ordinary SQL or ORM queries on **one request session**. The runtime can batch calls it has already received. It cannot see a query that JavaScript will start after an `await`. The default one-trip budget makes that dependency visible.
+A waterfall happens when the application waits for one database response before sending the next query. Two methods in separate repositories can share a trip. Two queries inside one method can still require two trips.
 
-## Choose a runtime pattern
+For each operation, ask **what inputs do I already have** and **what must be true before this can run**? Start independent [reads](#start-independent-reads-together) together. Put checks that control [writes](#write-in-one-trip) in SQL. Spend [another trip](#when-another-trip-is-necessary) when the application must act on the first result.
 
-Ask what each operation needs before it can start.
+This guide uses ordinary SingleTrip sessions. Start with the [PostgreSQL quickstart](../README.md#getting-started) for setup or the [session contract](./semantic-contract.md#the-session-api) for a quick decision table.
 
-- **All inputs are ready.** Start [independent reads](#1-start-independent-reads-together) with `Promise.all`. Issue a [single write](#what-the-session-batches-automatically) directly. Eligible writes can share a statement only with [explicit write batching](#start-independent-writes-together). [Mixed batches](#read-the-pre-write-snapshot) require a second opt-in.
-- **Access depends on a check.** Register a [context guard](./auth-and-middleware.md#automatic-read-guards) before starting work. It automatically gates supported reads and writes. Use [`session.mutate`](#2-guard-writes-with-sessionmutate) for a fixed group of writes or route-specific preconditions.
-- **One query needs another row.** Let PostgreSQL follow the relationship with a [join or subquery](#3-dependent-lookups). For repeated lookups, [batch the keys](#4-batch-repeated-lookups-by-key).
-- **JavaScript or an external service must decide first.** [Authorize the additional trip](#when-another-trip-is-necessary) for that work alone. Recheck mutable conditions on the write.
+## Organize a request
 
-For the full [decision table](./semantic-contract.md#the-session-api), see the session contract. All examples here run without decorators, directives or a transform. To keep supported sequential `await` calls in application code, see the separate [advanced guide to experimental `@fused`](./cross-await-fusion.md).
+Keep the decision about **when** to run queries in the code that knows the whole use case. You can keep the SQL in separate repositories.
 
-## Why sequential calls take separate trips
+| Where                         | Responsibility                                                                                                               | Trips                          |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Application startup           | In a Node server, create a shared pool. Load optional schema metadata here.                                                  | Outside the request            |
+| Request handler or middleware | Validate inputs, create one session and register any [context guards](./auth-and-middleware.md). Pass the same session down. | 0                              |
+| Service                       | Start independent reads together or submit the complete write operation.                                                     | 1 for an eligible group        |
+| Repository                    | Use the supplied session. Return a query promise, a guard query or a named write step as appropriate.                        | Included in the service's trip |
+| Response                      | Check guard outcomes and affected rows, format data and inspect the plan.                                                    | 0                              |
+
+A small route can handle all these responsibilities. Keep a session local to one request. A repository that opens another session gets its own budget and loses the caller's pending checks. A repository that uses the pool directly bypasses both.
+
+## Start independent reads together
+
+Suppose a deal page needs a membership check, a deal with its organization name and the five latest events. The request already contains the actor, organization and deal IDs. Here is one way the waits can accumulate.
 
 ```ts
-// Three trips on the success path if the budget allows them
-const member = await getMember(actorId); // RTT #1
-if (!member || member.role !== "admin") {
-  throw new ForbiddenError();
+// Four database calls on the successful path if the budget allows them.
+await requireMember(session, actorId, orgId);
+const deal = await findDeal(session, orgId, dealId);
+if (!deal) return null;
+const organization = await findOrganization(session, deal.orgId);
+const events = await recentEvents(session, orgId, dealId);
+```
+
+With the default `maxRoundTrips: 1`, the membership query spends the budget. The session raises `RoundTripBudgetExceededError` before sending the deal query. Increasing the budget would leave four network waits.
+
+Three changes bring this to one trip.
+
+1. Register the membership check as a guard. PostgreSQL can enforce it in the same statement as the reads.
+2. Fetch the organization name with the deal using a join.
+3. Start the deal and event queries together. Both have their keys and both are safe for a member to run even if the deal turns out to be missing.
+
+```ts
+import type { QuerySession } from "singletrip";
+import { pgSql, type PgSingleTripSession } from "singletrip/pg";
+
+// deals.ts
+function dealSummary(
+  session: QuerySession<PgSingleTripSession>,
+  orgId: string,
+  dealId: string,
+) {
+  return session.db.query<{ title: string; organization: string }>(
+    `SELECT d.title, o.name AS organization
+       FROM deals d JOIN organizations o ON o.id = d.org_id
+      WHERE d.org_id = $1 AND d.id = $2`,
+    [orgId, dealId],
+  );
 }
 
-const deal = await getDeal(dealId); // RTT #2
-if (!deal) {
-  throw new NotFoundError();
+// events.ts
+function recentEvents(
+  session: QuerySession<PgSingleTripSession>,
+  orgId: string,
+  dealId: string,
+) {
+  return session.db.query<{ label: string }>(
+    `SELECT label FROM events
+      WHERE org_id = $1 AND deal_id = $2
+      ORDER BY created_at DESC, id DESC LIMIT 5`,
+    [orgId, dealId],
+  );
 }
 
-const org = await getOrg(deal.orgId); // RTT #3
-if (org.credits < 1) {
-  throw new QuotaExceededError();
+// deal-page.ts
+export async function loadDealPage(
+  session: PgSingleTripSession,
+  actorId: string,
+  orgId: string,
+  dealId: string,
+) {
+  session.addContextGuard(
+    "auth:member",
+    pgSql`SELECT 1 FROM members WHERE id = ${actorId} AND org_id = ${orgId}`,
+  );
+  const [deal, events] = await Promise.all([
+    dealSummary(session, orgId, dealId),
+    recentEvents(session, orgId, dealId),
+  ]);
+  const row = deal.rows[0];
+  return row ? { ...row, events: events.rows } : null;
 }
 ```
 
-The session can batch only queries that have already started. Here `getDeal` starts after `getMember` finishes, and `getOrg` needs `deal.orgId` from the second read. With the default `maxRoundTrips: 1`, a successful member check leaves no budget for `getDeal`. The session raises `RoundTripBudgetExceededError` before sending that second query.
+Both queries filter by organization. The guard checks membership and gates both reads. It cannot supply a missing tenant filter. Denial rejects with `GuardRejectedError`. An authorized request for a missing deal returns `null`. A deal with no events has an empty list. All three paths use **one trip**.
 
-Pass the same session through every repository. A repository that only queries the database can accept [`QuerySession<TSession>`](./semantic-contract.md#the-session-api). After the calls settle, [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) shows which operations shared a trip. A second attempt with `budget_exceeded` and `trip: null` means the session refused it before dispatch. Check `diagnostic.hint` before changing the budget.
+The repository functions take a [narrow view of the session](./semantic-contract.md#a-repository-only-needs-the-queries-it-uses). They submit SQL as soon as they're called. With Kysely, call `.execute()` on each read. With Drizzle, pass the query builders to `Promise.all` together. See [using Kysely and raw SQL together](./api.md#kysely-and-raw-sql).
 
-## What the session batches automatically
+**Watch for hidden waits.** `Promise.all` only groups promises in JavaScript. If one repository waits on a remote flag or an earlier SQL result before submitting its query, the other query may have already left. Resolve independent prerequisites before starting the database work. Never start a query speculatively if an earlier result must authorize it.
 
-The runtime batches eligible **reads** by default. A single read and a batch of concurrent reads both include pending context guards. If a check fails, the session rejects every direct read in the statement with `GuardRejectedError`. Each direct **write** normally takes its own trip, even inside `Promise.all`. For independent writes that can run in either order and commit together, opt in on the request session.
+## Dependent lookups
 
-A single conditional write can already do the job. For example, if you only need to spend one credit and learn the new balance, issue the update directly. Any pending context guards run in the same trip.
+A genuine dependency means the second operation needs a value the caller cannot supply yet. Give PostgreSQL the key you do have.
+
+| What you need                                  | One-trip shape                                                                                                                                                                                                                      |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Related fields on one row                      | Join the tables as in `dealSummary`. Use a `LEFT JOIN` to keep a parent that has no matching child.                                                                                                                                 |
+| Separate lists under a known parent            | Schedule both reads together. This avoids repeating parent columns for every child.                                                                                                                                                 |
+| Separate results when only a child ID is known | Use the same ID in both reads. For example, the organization query can use `WHERE id = (SELECT org_id FROM deals WHERE id = $1)`. Preserve the tenant filters in both queries.                                                      |
+| A count, existence check or total              | Use `count`, `EXISTS` or `sum` in SQL instead of fetching every row for a JavaScript loop. For a guard, use `SELECT 1 WHERE EXISTS (...)` so failure returns no row.                                                                |
+| Children for many parents or a parent chain    | Use a bounded set query. [`pgRelatedRows` and `pgAncestors`](./api.md#postgresql) build queries for `session.db.query`. Check the [guarded SQL restrictions](./auth-and-middleware.md#automatic-read-guards) before using a helper. |
+
+## Batch repeated lookups by key
+
+A loop that awaits one call per ID can cost a trip per iteration. If one caller owns all the IDs, use one set query. Return early for empty input. This example preserves the caller's order, duplicate positions and missing entries. It assumes canonical UUID strings, such as the ones returned by `generateUuidV7()`.
 
 ```ts
-const { rows } = await session.db.query<{ credits: number }>(
-  "UPDATE organizations SET credits = credits - 1 WHERE id = $1 AND credits > 0 RETURNING credits",
-  [orgId],
-);
-const remainingCredits = rows[0]?.credits ?? null;
+import type { QuerySession } from "singletrip";
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function dealTitles(
+  session: QuerySession<PgSingleTripSession>,
+  orgId: string,
+  ids: readonly string[],
+) {
+  if (ids.length === 0) return [];
+  const { rows } = await session.db.query<{ id: string; title: string }>(
+    "SELECT id, title FROM deals WHERE org_id = $1 AND id = ANY($2::uuid[])",
+    [orgId, ids],
+  );
+  const titles = new Map(rows.map((row) => [row.id, row.title]));
+  return ids.map((id) => titles.get(id) ?? null);
+}
 ```
 
-Here `null` means no row matched, either because the organization was missing or because it had no credits. If a context guard fails, the query rejects with `GuardRejectedError` instead of returning an empty result. Use `session.mutate({ guards, steps })` to name route-specific checks and inspect the failed guard in the outcome.
+If several callers discover keys independently, use `session.coalesce` or a request-scoped `CoalescingRepository` with a set query in `loadByIds`. Start the lookups together. Use a different bucket for each tenant, filter and result shape because one loader serves all callers in a bucket. Coalescing groups pending calls. It does not cache results for later awaits.
+
+- `await repo.findByIds(ids)` preserves input order among the rows it finds and omits missing rows.
+- `await Promise.all(ids.map((id) => repo.findById(id)))` keeps a position for each input with `null` for missing rows.
+
+## Write in one trip
+
+### Put the condition and result on the write
+
+A route that closes an open deal can avoid both a preliminary status read and a follow-up fetch. Put the required state in `WHERE` and return the new state with `RETURNING`. This is a separate request from the deal page.
+
+```ts
+import { pgSql, type PgSingleTripSession } from "singletrip/pg";
+
+export async function closeDeal(
+  session: PgSingleTripSession,
+  actorId: string,
+  orgId: string,
+  dealId: string,
+) {
+  session.addContextGuard(
+    "auth:admin",
+    pgSql`SELECT 1 FROM members
+          WHERE id = ${actorId} AND org_id = ${orgId} AND role = 'admin'`,
+  );
+  const { rows } = await session.db.query<{ id: string; status: string }>(
+    `UPDATE deals SET status = 'closed'
+      WHERE org_id = $1 AND id = $2 AND status = 'open'
+      RETURNING id, status`,
+    [orgId, dealId],
+  );
+  return rows[0] ?? null;
+}
+```
+
+The guard and update share a trip. A failed guard rejects the call. The function returns `null` if the deal is missing or another writer has already closed it. Only a returned row proves this call closed the deal. Check that result before sending a notification.
+
+### Guard writes with `session.mutate`
+
+When a service needs a fixed set of writes or named preconditions, let repositories **build steps** and have the service call `session.mutate` once. Calling `session.db.query` in a step factory would start the write before the plan exists.
+
+```ts
+// Each helper constructs a query or a session.step descriptor without sending SQL.
+const outcome = await session.mutate({
+  guards: { "auth:admin": adminLookup(actorId, orgId) },
+  steps: {
+    project: insertProjectStep(session, projectId, orgId),
+    task: insertTaskStep(session, taskId, projectId),
+  },
+});
+const results = session.unwrap(outcome);
+```
+
+Generate `projectId` and `taskId` on the client so both inserts have their inputs up front. See the [complete parent and child example](./client-side-ids.md#insert-a-parent-and-child-in-one-trip) and [guarded mutation plans](./mutations-and-guarded-ctes.md#plan-the-writes-together). Raw steps must apply the supplied guard predicate.
+
+The writes share one statement and one snapshot. They cannot read each other's table changes. A database error rolls back the statement, but an update matching zero rows is a successful SQL operation. **If a second write depends on the first actually changing a row**, [use the first write's `RETURNING` rows](./mutations-and-guarded-ctes.md#when-one-write-depends-on-another) as the input to the second. Putting the writes in adjacent steps does not enforce it.
+
+### Choose between bulk and independent writes
+
+If one caller has many rows for one table, prefer one multi-row insert or [`pgBulkInsert`](./mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures). If separate callers already have independent writes and each needs its own result, consider the session option below. Use an explicit plan when the exact group must be fixed in advance.
 
 ### Start independent writes together
 
-Here two repositories could each insert an event. Both events are ready up front. Neither insert needs to see the other or decide whether the other runs.
+Suppose two parts of a service need to append unrelated events to a log. Both entries are ready up front. Neither insert needs to see the other or decide whether the other runs.
 
 ```ts
 import { generateUuidV7 } from "singletrip";
@@ -70,7 +212,7 @@ export async function recordEvents(
     client,
     sessionOptions: { batchIndependentWrites: true },
   });
-  const sql = "INSERT INTO events (id, label) VALUES ($1, $2)";
+  const sql = "INSERT INTO event_log (id, label) VALUES ($1, $2)";
   const firstId = generateUuidV7();
   const secondId = generateUuidV7();
   const writes = await Promise.all([
@@ -118,126 +260,48 @@ With 7 units in stock and no concurrent changes, setting the quantity to 4 retur
 
 **Never use the snapshot read as authorization.** A missing member row would still allow a sibling write to run. Register a context guard or put the permission check in `session.mutate`. When a pending guard fails, every caller in that same mixed statement rejects. If a read starts in a separate window, it rechecks pending context guards and needs its own trip. See [snapshot read limits](./mutations-and-guarded-ctes.md#pre-write-snapshot-reads).
 
-## Five ways to use one round trip
-
-### 1. Start independent reads together
-
-When both reads are safe to run regardless of the other's result, start them before awaiting either one. Eligible reads queued on the same session in the same batching window share one database call. Run JavaScript checks on the returned rows.
-
-```ts
-const [member, deal] = await Promise.all([getMember(actorId), getDeal(dealId)]);
-
-if (!member || member.role !== "admin") {
-  throw new ForbiddenError();
-}
-if (!deal) {
-  throw new NotFoundError();
-}
-```
-
-This fetches the deal even when the member check fails. If membership should control the read, register a context guard and issue the tenant-scoped read directly.
-
-```ts
-session.addContextGuard("auth:admin", adminLookup(actorId, orgId));
-const deal = await dealRepo.findInOrg(orgId, dealId);
-```
-
-Here `adminLookup` builds a read-only query that returns a row only for an administrator of this organization. PostgreSQL checks it and gates the deal query in one statement. Use `session.readWithGuards({ admin: adminLookup(actorId, orgId) }, load)` for a check specific to one callback or an explicit outcome. Its reads may run concurrently with that check. Check `outcome.ok` before using any data.
-
-### 2. Guard writes with `session.mutate`
-
-Choose an explicit plan when all these steps must run together or the route needs to distinguish named failures. Use `session.step` to describe each write and `session.mutate` to execute the entire plan once. In this Drizzle example, the guards check the caller's role and the organization's balance. The `UPDATE` also requires a positive balance because another request could spend the last credit concurrently. Check `RETURNING` to confirm that the debit actually happened.
-
-```ts
-// The guards and the debit share one statement.
-const results = session.unwrap(
-  await session.mutate({
-    guards: {
-      "auth:is_admin": session.db
-        .select({ id: members.id })
-        .from(members)
-        .where(
-          and(
-            eq(members.id, actorId),
-            eq(members.orgId, orgId),
-            eq(members.role, "admin"),
-          ),
-        ),
-      "domain:has_credits": session.db
-        .select({ id: organizations.id })
-        .from(organizations)
-        .where(and(eq(organizations.id, orgId), gt(organizations.credits, 0))),
-    },
-    steps: {
-      debit: session.step
-        .update(organizations)
-        .set({ credits: sql`${organizations.credits} - 1` })
-        .where(and(eq(organizations.id, orgId), gt(organizations.credits, 0)))
-        .returning({ credits: organizations.credits }),
-    },
-  }),
-);
-if (results.debit.length === 0) {
-  throw new QuotaExceededError();
-}
-```
-
-Guards accept Drizzle builders, Kysely builders and `pgSql` queries. They run in declaration order. If a guard fails, `session.unwrap` raises a `GuardRejectedError` identifying the failed check. See [Guarded mutations](./mutations-and-guarded-ctes.md) for failure handling and concurrency rules.
-
-### 3. Dependent lookups
-
-For `getDeal(dealId)` followed by `getOrg(deal.orgId)`, let PostgreSQL follow the foreign key. A `LEFT JOIN` lets the caller distinguish a missing deal from a deal with no matching organization.
-
-```sql
-SELECT d.id AS deal_id, o.id AS org_id, o.credits
-FROM deals AS d
-LEFT JOIN organizations AS o ON o.id = d.org_id
-WHERE d.id = $1
-```
-
-Use the equivalent Drizzle relational query or Kysely `leftJoin` if you prefer. To keep the two result sets separate, filter the organization query with `WHERE id = (SELECT org_id FROM deals WHERE id = $1)`. Now both queries take `dealId` and can start together in `Promise.all`.
-
-To combine the three reads from the opening example, register the member check as a context guard and issue the tenant-scoped join directly. Check authorization before handling missing rows or checking credits.
-
-### 4. Batch repeated lookups by key
-
-Awaiting `dealRepo.findById(id)` inside a loop starts each lookup after the previous one finishes. Give a request-scoped `CoalescingRepository` or `DrizzleTableRepository` all the keys together.
-
-- `await dealRepo.findByIds(ids)` returns the rows it finds.
-- `await Promise.all(ids.map((id) => dealRepo.findById(id)))` keeps a position for each input, with `null` for missing rows.
-
-The repository groups duplicate keys before calling its loader. Use a set predicate such as `WHERE id = ANY($1)` or `IN (...)` in the loader to fetch the keys in one query. For related data, `pgRelatedRows` fetches a bounded number of children per parent and `pgAncestors` follows a bounded parent chain. Both return configurations for `session.db.query`.
-
-### 5. Generate related IDs before inserting
-
-Generate parent and child IDs in memory with [`generateUuidV7()`](./client-side-ids.md). Both inserts can then use the same parent ID in one `session.mutate({ steps })` call. For many rows in one table, consider [`pgBulkInsert`](./mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures) when one insert has the intended trigger and error behavior.
-
 ## When another trip is necessary
 
-A JavaScript password check needs the stored hash before it can authorize a session insert. An external service may also need to return a decision before a write. In either case, keep the default budget and choose **one** way to authorize the follow-up trip.
-
-- For [eager authorization before external I/O](./auth-and-middleware.md), pass `followUpBudget: { additionalTrips: 1, reason: "post-stripe-capture" }` to `session.verifyContextGuards(...)`. Check the outcome before performing the external action.
-- For a specific callback, use `await session.withAdditionalBudget(1, "password-hash-verified", () => insertSession())` after the check succeeds.
-
-An extra allowance permits separate dispatches. It does not combine them. For a service that needs two extra trips, scope the allowance to that call with `await session.withAdditionalBudget(2, "approval-flow", () => approveOrder())`. Use `session.metrics().history` to verify the actual trips and their reasons.
-
-### Allowance lifetime
-
-`withAdditionalBudget` authorizes work in the callback's async context. Await every operation that needs the extra credit. Unused credit expires when the callback resolves or rejects. A read still waiting for dispatch loses access to an expired allowance. Spent trips stay in history. `metrics().maxRoundTrips` includes the trips already used and the capacity currently available to the caller.
-
-The coordinator records each read's scope when the query is queued. Checking out or releasing a pooled client can extend the eight-microtask batching window. Neither event gives that client's queries the allowance of the caller that started the window.
-
-- An ordinary trip can cover concurrent reads from several callbacks and callers outside those callbacks. Successful eager verification can also reserve a shared trip with `verifyContextGuards({ followUpBudget: ... })`. See [Auth and middleware](./auth-and-middleware.md).
-- Once shared credit runs out, the coordinator groups readers by which live grants they share. A batch uses the innermost grant with credit available to every reader in that batch. A parent and its nested callback can share a parent grant.
-- Independent grants pay for separate trips, even when their reasons or SQL are identical. A caller without credit receives `RoundTripBudgetExceededError` without blocking the other readers. Key-based loaders coalesce lookups within each scope and keep that scope across awaits.
-
-For example, after a request spends its default trip, the following calls queue the same SQL. Only the read inside the callback can use the additional trip. Reversing the calls gives the same outcome for each reader.
+Keep a second trip when the next operation really needs a decision outside PostgreSQL or a new snapshot. Minimize trips **on each side of that decision**. For example, load the data needed for an external review together, stop on refusal and make the update conditional on the version that was reviewed.
 
 ```ts
-const read = () => session.db.query("SELECT name FROM projects WHERE id = $1", [id]);
-const [approved, unrelated] = await Promise.allSettled([
-  session.withAdditionalBudget(1, "project refresh", read),
-  read(),
-]);
-// approved.status === "fulfilled" and unrelated.status === "rejected"
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function reviewDeal(
+  session: PgSingleTripSession,
+  orgId: string,
+  dealId: string,
+  approve: (amount: number) => Promise<boolean>,
+) {
+  // Middleware has already registered the reviewer's access guard.
+  const { rows } = await session.db.query<{ amount_cents: number; version: number }>(
+    `SELECT amount_cents, version FROM deals
+      WHERE org_id = $1 AND id = $2 AND status = 'pending'`,
+    [orgId, dealId],
+  );
+  const deal = rows[0];
+  if (!deal || !(await approve(deal.amount_cents))) return null;
+
+  return session.withAdditionalBudget(1, "record external approval", async () => {
+    const changed = await session.db.query<{ id: string }>(
+      `UPDATE deals SET status = 'approved', version = version + 1
+        WHERE org_id = $1 AND id = $2 AND status = 'pending' AND version = $3
+        RETURNING id`,
+      [orgId, dealId, deal.version],
+    );
+    return changed.rows[0] ?? null;
+  });
+}
 ```
+
+Assume `amount_cents` and `version` are PostgreSQL integers, every change to the reviewed data increments `version` and `approve` returns a decision without committing a payment. Missing deal or declined review costs **one database trip**. Approval costs **two**, even if the row changed in the meantime and the update returns no rows. The external call has its own latency. Pending automatic guards run again on the second trip.
+
+The callback's allowance expires when it finishes. Start and await the follow-up inside it. Separate dispatches can see different state and cannot roll back each other. See [allowance lifetime](./semantic-contract.md#allowance-lifetime) for concurrent callers. If a privileged external action must come **before** the first data query, [verify context guards eagerly](./auth-and-middleware.md#external-actions) and check the outcome before acting.
+
+## Check the result
+
+After the calls settle, check `session.metrics().roundTripsUsed` and [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) on the original session. Find the first charged trip and the next attempted operation. A `budget_exceeded` attempt with `trip: null` means the session stopped it before dispatch. Look for an unnecessary wait, another session or a missing SQL dependency before increasing the allowance.
+
+In a test, also count actual driver calls to catch code that bypasses the session. Exercise missing rows, denied access and a concurrent change. Check stored data after writes. A low trip count alone cannot show whether the right rows changed or the request got faster. [Measure latency and payload size](./benchmarking.md) for your workload.
+
+If you want to keep sequential `await` calls in application code, the separate [experimental `@fused` guide](./cross-await-fusion.md) explains which dependencies can be compiled into a statement. All patterns in this guide work at runtime without a build step.

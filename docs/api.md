@@ -1,29 +1,40 @@
 # SingleTrip API reference
 
-Start with the [PostgreSQL quickstart](../README.md#getting-started). Create one session per request and pass it to the code that performs database work. The [session contract](./semantic-contract.md) explains how the budget, guards and snapshots interact.
+Start with the [PostgreSQL quickstart](../README.md#getting-started). See [organizing a request](./eliminating-waterfalls.md#organize-a-request) for where to create a session and how to pass it to repositories. The [session contract](./semantic-contract.md) explains how the budget, guards and snapshots interact.
 
 ## Request sessions
 
 `SingleTripSession` from `singletrip` is the common session class. Use a driver or ORM factory to obtain one with a typed `db` and `step`.
 
-| Member                                        | Use                                                                                                                                 |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `db`                                          | Issue ordinary driver or ORM queries. Start independent reads together.                                                             |
-| `coalesce(bucketKey, key, loader)`            | Share a lookup loader across keys in one scope. See [batching by key](./eliminating-waterfalls.md#4-batch-repeated-lookups-by-key). |
-| `addContextGuard(name, query)`                | Register a pending request check without a database call. A guard passes if it returns a row.                                       |
-| `verifyContextGuards(options?)`               | Check access before an external effect. Check the returned outcome before acting.                                                   |
-| `readWithGuards(guards, load)`                | Return a checked read outcome. Keep `load` read-only because it can run alongside the checks.                                       |
-| `step`                                        | Build named mutation steps for the current driver or ORM.                                                                           |
-| `mutate({ guards, steps })`                   | Run one [atomic mutation plan](./mutations-and-guarded-ctes.md) and return its outcome.                                             |
-| `unwrap(outcome)`                             | Return data or step results on success and throw `GuardRejectedError` on denial.                                                    |
-| `withAdditionalBudget(count, reason, action)` | Give the callback a scoped allowance. Await the work inside it.                                                                     |
-| `inspectPlan()`                               | Inspect [dispatches, optimizations and refusals](./debugging-and-sourcemaps.md#inspect-a-request) without running SQL.              |
-| `metrics()`                                   | Read trip counts, statement counts and charged history.                                                                             |
-| `registerSchema(source)`                      | Supply enforced schema facts to the [optimizer](./batch-query-optimizer.md).                                                        |
+| Member                                        | Use                                                                                                                               |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `db`                                          | Issue ordinary driver or ORM queries. Start independent reads together.                                                           |
+| `coalesce(bucketKey, key, loader)`            | Share a lookup loader across keys in one scope. See [batching by key](./eliminating-waterfalls.md#batch-repeated-lookups-by-key). |
+| `addContextGuard(name, query)`                | Register a pending request check without a database call. A guard passes if it returns a row.                                     |
+| `verifyContextGuards(options?)`               | Check access before an external effect. Check the returned outcome before acting.                                                 |
+| `readWithGuards(guards, load)`                | Return a checked read outcome. Keep `load` read-only because it can run alongside the checks.                                     |
+| `step`                                        | Build named mutation steps for the current driver or ORM.                                                                         |
+| `mutate({ guards, steps })`                   | Run one [atomic mutation plan](./mutations-and-guarded-ctes.md) and return its outcome.                                           |
+| `unwrap(outcome)`                             | Return data or step results on success and throw `GuardRejectedError` on denial.                                                  |
+| `withAdditionalBudget(count, reason, action)` | Give the callback a scoped allowance. Await the work inside it.                                                                   |
+| `inspectPlan()`                               | Inspect [dispatches, optimizations and refusals](./debugging-and-sourcemaps.md#inspect-a-request) without running SQL.            |
+| `metrics()`                                   | Read trip counts, statement counts and charged history.                                                                           |
+| `registerSchema(source)`                      | Supply enforced schema facts to the [optimizer](./batch-query-optimizer.md).                                                      |
 
 The `singletrip` entrypoint exports the types `QuerySession`, `GuardCapableSession`, `InferDatabaseSession`, `ManagedSession`, `ExecutionPlan` and `ExecutionAttempt`. Repositories can accept `QuerySession<PgSingleTripSession>` to expose just `db` and `coalesce` in TypeScript. This still permits writes through `db`.
 
-Use `CoalescingRepository` for key-based loading, `generateUuidV7` for [client-generated IDs](./client-side-ids.md) and `unwrapGuardedOutcome` to unwrap results outside the session. `defaultGuardFailureMapper` maps failed checks to HTTP errors. In addition to `GuardRejectedError`, handle `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError` and `UnsupportedCapabilityError` where appropriate. See [error diagnosis](./debugging-and-sourcemaps.md#5-quick-error-diagnosis-cheat-sheet).
+Use `CoalescingRepository` for key-based loading, `generateUuidV7` for [client-generated IDs](./client-side-ids.md) and `unwrapGuardedOutcome` to unwrap results outside the session. `defaultGuardFailureMapper` maps failed checks to HTTP errors. In addition to `GuardRejectedError`, handle `RoundTripBudgetExceededError`, `InteractiveTransactionForbiddenError` and `UnsupportedCapabilityError` where appropriate. See [error diagnosis](./debugging-and-sourcemaps.md#error-diagnosis).
+
+### Configure a request session
+
+Pass `sessionOptions` to the session factory. The defaults suit independent reads, a single write or an explicit mutation plan.
+
+| Option                           | Default           | When to set it                                                                                                                                                 |
+| -------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `maxRoundTrips`                  | `1`               | Set a session-wide limit. For a single necessary follow-up, prefer [a scoped allowance](./semantic-contract.md#allowance-lifetime).                            |
+| `batchIndependentWrites`         | `false`           | [Group eligible concurrent writes](./eliminating-waterfalls.md#start-independent-writes-together) only if they may run in either order and commit together.    |
+| `allowPreWriteSnapshotReads`     | `false`           | Requires `batchIndependentWrites`. Allow [independent reads of the pre-write state](./eliminating-waterfalls.md#read-the-pre-write-snapshot) in a write batch. |
+| `optimizer` and `schemaMetadata` | Built-in settings | [Configure optional rewrites](./batch-query-optimizer.md) with accurate schema facts.                                                                          |
 
 ## PostgreSQL
 
@@ -50,7 +61,7 @@ const kysely = new Kysely<Database>({
 
 // Pass the Kysely builder directly as a guard.
 pgSession.addContextGuard(
-  "auth:active",
+  "auth:member",
   kysely
     .selectFrom("members")
     .select("id")

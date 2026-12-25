@@ -7,6 +7,7 @@ const SOURCE_ROOTS = ["src", "tests"];
 const REQUIRED_DOC_FILES = [
   "AGENTS.md",
   "README.md",
+  "docs/README.md",
   "docs/api.md",
   "docs/architecture.md",
   "docs/semantic-contract.md",

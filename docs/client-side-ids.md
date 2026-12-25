@@ -1,39 +1,13 @@
-# Client-Side UUIDv7 Identifiers
+# Generate IDs before writing related rows
 
-## Policy: Generate Entity IDs on the Client with UUIDv7
+A new project needs a first task. If the application inserts the project, awaits its ID, then inserts the task, it needs two database trips. With the default one-trip budget the second call fails, even though the project may already be committed.
 
-In `singletrip`, **application tables should always use client-generated UUIDv7 primary keys** rather than database `SERIAL` / `IDENTITY` sequences or random `UUIDv4` (`gen_random_uuid()`).
+Use client-generated UUIDv7 primary keys for application entities. Generate the project ID once, put it on both rows and send both writes in [one mutation plan](./mutations-and-guarded-ctes.md#plan-the-writes-together). Generating IDs and building steps cost **zero trips**. Executing the plan costs **one**.
 
-### 1. Eliminates Parent -> Child Round-Trip Waterfalls
+## Choose where to generate the ID
 
-With database-generated IDs (`SERIAL` or DB-side `DEFAULT gen_random_uuid()`), inserting a parent record (`deals`) and its dependent rows (`deal_items`, `audit_logs`) forces you to either wait for `RETURNING id` in a preliminary round trip or couple complex CTE `SELECT` pipes.
-
-Generating `const dealId = generateUuidV7()` in JavaScript lets you assemble parent, child, join-table, and audit-log insert steps cleanly in memory and commit them all in **1 round trip**.
-
-### 2. Preserves PostgreSQL B-Tree Locality (Unlike UUIDv4)
-
-Random `UUIDv4` values scatter inserts uniformly across the entire keyspace, causing:
-
-- Frequent B-Tree leaf page splits and index fragmentation.
-- Shared-buffer cache thrashing once indexes exceed RAM.
-- Amplified WAL write volume on cloud/networked NVMe storage (such as PlanetScale Postgres).
-
-**UUIDv7 (RFC 9562)** places a **48-bit Unix millisecond timestamp** in the most significant bits, followed by a **12-bit monotonic sub-millisecond counter** and **62 CSPRNG random bits**:
-
-- Appends monotonically to the right edge of PostgreSQL B-Tree indexes like `BIGSERIAL`.
-- Sorts chronologically (`id1 < id2`) even when thousands of IDs are generated within the same millisecond on the same Worker isolate.
-- Requires **zero database coordination** across distributed Cloudflare Worker isolates.
-
----
-
-## Using `primaryUuidV7` and `generateUuidV7`
-
-- `generateUuidV7()` is exported from core `singletrip` (zero ORM dependency—works with raw `pg`, Kysely, or Drizzle).
-- `primaryUuidV7()` is exported from `singletrip/drizzle` as a convenience Drizzle `pgTable` column helper.
-
-### Automatic Drizzle Schema Default (`primaryUuidV7`)
-
-Use `primaryUuidV7()` from `singletrip/drizzle` on Drizzle table definitions. When `id` is omitted in `.values(...)`, `PgInsertStepBuilder` automatically runs `$defaultFn` on the Worker before compiling SQL:
+- If another row needs the key, allocate it explicitly with `generateUuidV7()` from `singletrip`. Pass the same value to each repository that builds a step. This works with raw SQL, Kysely and Drizzle.
+- If only the row itself needs the key, Drizzle can supply it. Declare the UUID primary key with `primaryUuidV7()` from `singletrip/drizzle` and omit `id` when inserting. Use `.returning({ id: projects.id })` to send the generated ID back to the caller in the write response.
 
 ```ts
 import { pgTable, text } from "drizzle-orm/pg-core";
@@ -45,37 +19,50 @@ export const projects = pgTable("projects", {
 });
 ```
 
-Use `primaryUuidV7("pk")` in place of `primaryUuidV7()` when the physical column is named `pk`. Declare one primary key per table.
+`primaryUuidV7()` registers a Drizzle `$defaultFn` that runs in the application. Use `primaryUuidV7("pk")` for a column named `pk`. Other clients inserting into the same table must supply their own UUIDs unless they have a separate default.
 
-In a transformed method, the compiler memoizes recognized `generateUuidV7()` calls across capture and replay. Each nested invocation has a separate scope, including IDs allocated before the first database call. The PostgreSQL regression suite compares the returned UUID with `RETURNING` and a separate read of the inserted row.
+## Insert a parent and child in one trip
 
-### Explicit Pre-Allocation (`generateUuidV7`)
+This example uses the `projects` table above and a `project_tasks` table with a UUID foreign key. Define both tables in your schema.
 
-When multiple steps in `session.mutate()` reference the newly created entity's ID, call `generateUuidV7()` upfront:
+```ts
+import { uuid } from "drizzle-orm/pg-core";
+
+export const projectTasks = pgTable("project_tasks", {
+  id: primaryUuidV7(),
+  projectId: uuid("project_id")
+    .notNull()
+    .references(() => projects.id),
+  title: text("title").notNull(),
+});
+```
+
+In the application service, take the existing Drizzle request session and the validated project name. Register any [context guards](./auth-and-middleware.md) before calling the service.
 
 ```ts
 import { generateUuidV7 } from "singletrip";
 
-const dealId = generateUuidV7();
+const projectId = generateUuidV7();
+const project = session.step.insert(projects).values({ id: projectId, name });
+const firstTask = session.step
+  .insert(projectTasks)
+  .values({ projectId, title: "Plan kickoff" })
+  .returning({ id: projectTasks.id });
 
-await session.mutate({
-  steps: {
-    deal: session.step.insert(deals).values({
-      id: dealId,
-      orgId,
-      title: "Annual Contract",
-      amountCents: 120_000,
-    }),
-    lineItems: session.step.insert(dealLineItems).values([
-      { id: generateUuidV7(), dealId, sku: "SEAT-PRO", quantity: 25 },
-      { id: generateUuidV7(), dealId, sku: "ONBOARDING", quantity: 1 },
-    ]),
-    audit: session.step.insert(auditLogs).values({
-      id: generateUuidV7(),
-      orgId,
-      targetId: dealId,
-      action: "deal.created",
-    }),
-  },
-});
+const created = session.unwrap(await session.mutate({ steps: { project, firstTask } }));
+const taskId = created.firstTask[0]?.id;
 ```
+
+Both steps know `projectId` before dispatch. Drizzle supplies the task's own ID. The foreign key enforces the relationship. Neither step needs to read a table changed by the other. A foreign key or uniqueness error rolls back both inserts. A failed guard blocks both inserts and `unwrap` throws `GuardRejectedError`.
+
+Keep the plain inserts here if both rows are required. If an insert uses `ON CONFLICT DO NOTHING`, PostgreSQL can skip that row without failing the statement. A sibling step still runs. When later work requires proof that an earlier insert changed a row, [use its `RETURNING` result in SQL](./mutations-and-guarded-ctes.md#when-one-write-depends-on-another).
+
+For many rows with the same columns, build one [bulk insert](./mutations-and-guarded-ctes.md#bulk-inserts-and-stored-procedures) with a generated ID per row. See [organizing a request](./eliminating-waterfalls.md) for other ways to remove sequential calls.
+
+## Ordering and scope
+
+`generateUuidV7()` uses a 48-bit millisecond timestamp, a 12-bit sequence and 62 random bits. The generator increments the sequence when the clock repeats or moves backward. If it runs out of sequence values, it advances its logical clock. This keeps IDs increasing within one generator instance and tends to group recent keys together in a B-tree.
+
+Processes and Worker isolates have independent clocks and sequences. Use a separate timestamp or ordering field when the application needs a particular event order. An ID alone gives no evidence that a row exists, that its transaction committed or that the caller may access it.
+
+The [optional compiler](./cross-await-fusion.md) reuses the result of recognized `generateUuidV7()` calls during replay. Separate nested invocations have their own allocations.

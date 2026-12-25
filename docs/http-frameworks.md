@@ -1,184 +1,167 @@
-# HTTP Framework Integrations (`Hono`, `itty-router`, `Express`)
+# HTTP adapters
 
-`singletrip` provides zero-hard-dependency subpath adapters for **Hono** (`singletrip/hono`), **`itty-router`** (`singletrip/itty`), and **Express** (`singletrip/express`).
+Use one SingleTrip session for the entire request, from the first authorization check to the last repository call. The adapter creates it, makes it available to handlers and runs any cleanup your factory provides.
 
-Each adapter factory (`createHonoSingleTrip`, `createIttySingleTrip`, `createExpressSingleTrip`) infers your concrete `SingleTripSession` type **once** from your session factory (`openHyperdriveSession`, `withDrizzle(openHyperdriveSession(...))`, `createPgSession`, `createDrizzlePgSession`, or custom connector) and returns a bound toolkit (`middleware` / `wrapRouter`, `getSession`, `lazyAuth`, `eagerAuth`, `errorHandler`):
+| Framework                   | Bind the session               | Retrieve it              |
+| --------------------------- | ------------------------------ | ------------------------ |
+| [Hono](#hono)               | `app.use("*", st.middleware)`  | `st.getSession(c)`       |
+| [itty-router](#itty-router) | `fetch: st.wrapRouter(router)` | `st.getSession(request)` |
+| [Express](#express)         | `app.use(st.middleware)`       | `st.getSession(req)`     |
 
-- **Zero `<AppSession>`, `PgSingleTripSession`, or `DrizzlePgSession` casts on routes:** `toolkit.getSession(req)` and `toolkit.lazyAuth((req, session) => ...)` infer your full typed `session` automatically—whether you use raw `pg` / Kysely (`singletrip/pg`) or first-party Drizzle (`singletrip/drizzle`).
-- **Zero bundle bloat:** Structurally typed with no runtime imports of `hono`, `itty-router`, or `express` inside `singletrip`.
-- **Instance-isolated `WeakMap` storage:** Request sessions are bound per toolkit instance and garbage-collected automatically.
+Install the adapter once on the router. Its `createSession` factory runs per request. Pass that session to repositories, including those called by other services. A new session per repository would separate the checks, batches and budgets.
 
----
+The examples use a local application helper `verifyClaims` that validates the authorization header and returns `{ userId, orgId }` or `null` without querying PostgreSQL. Each example assumes a separate application.
 
-## Common Capabilities Across All Three Toolkits
+## Hono
 
-1. **Strictly Request-Scoped Lifecycle & Teardown:** Binds one fresh `SingleTripSession` per HTTP request and closes per-invocation pools (such as Cloudflare Hyperdrive `pg.Pool`) automatically when the request completes.
-2. **Lazy Auth (`0 RTT`) & Eager Auth (`1 RTT`):** Pair `toolkit.lazyAuth(...)` for DB routes with `toolkit.eagerAuth(...)` for routes acting before any DB call (R2, LLMs, Stripe).
-3. **Automatic status mapping.** A [direct read](./auth-and-middleware.md#automatic-read-guards) or [write](./auth-and-middleware.md#write-only-endpoints) with pending context guards throws `GuardRejectedError` on denial. For `readWithGuards` and `mutate`, call `session.unwrap(outcome)` or `unwrapGuardedOutcome(outcome)` to throw the same error. The toolkit maps it to JSON responses via `defaultGuardFailureMapper`.
-   - `auth:session*` / `auth:token*` / `unauthenticated` -> **`401 Unauthorized`**
-   - `auth:*` / `role:*` / `permission:*` -> **`403 Forbidden`**
-   - `domain:*` (or other guards) -> **`409 Conflict`**
-4. **Automatic RTT Observability Headers:** Appends `x-singletrip-rtt: <count>` and `server-timing: singletrip;desc="1 RTT (4 stmts, 2 coalesced)"` unless `telemetryHeaders: false` is configured.
-
----
-
-## 1. Hono (`singletrip/hono`)
-
-Exports: `createHonoSingleTrip`, `singleTripHonoErrorHandler`.
+Use `createHonoSingleTrip` from `singletrip/hono`. This Worker registers an administrator check in middleware. A request to `/api/summary` spends one database trip on the check and both reads. A request to `/api/report` verifies access before asking an external service for the report.
 
 ```ts
-import { Hono } from "hono";
-import type { Context } from "hono";
+import { Hono, type Context } from "hono";
 import { openHyperdriveSession } from "singletrip/cloudflare";
-import { withDrizzle } from "singletrip/drizzle";
-import { createHonoSingleTrip, singleTripHonoErrorHandler } from "singletrip/hono";
+import { createHonoSingleTrip } from "singletrip/hono";
+import { pgSql } from "singletrip/pg";
+import { fetchReport, verifyClaims } from "./app.js";
 
-type Env = { Bindings: { DATABASE: { connectionString: string } } };
+type Env = {
+  Bindings: { DATABASE: { connectionString: string } };
+  Variables: { orgId: string };
+};
 
 const app = new Hono<Env>();
-
 const st = createHonoSingleTrip({
-  createSession: (c: Context<Env>) =>
-    withDrizzle(openHyperdriveSession({ binding: c.env.DATABASE }), { schema }),
+  createSession: (c: Context<Env>) => openHyperdriveSession({ binding: c.env.DATABASE }),
 });
 
 app.onError(st.errorHandler);
 app.use("*", st.middleware);
-
-// 0-RTT lazy auth on /api/* (`session` is inferred automatically!)
 app.use(
   "/api/*",
-  st.lazyAuth((c, session) => {
-    const actorId = c.req.header("x-actor-id");
-    if (!actorId) {
-      return Response.json({ code: "unauthorized" }, { status: 401 });
+  st.lazyAuth(async (c, session) => {
+    const claims = await verifyClaims(c.req.header("authorization"));
+    if (!claims) {
+      return c.json({ code: "unauthorized" }, 401);
     }
+    c.set("orgId", claims.orgId);
     session.addContextGuard(
       "auth:workspace_admin",
-      session.db.select({ id: members.id }).from(members).where(eq(members.id, actorId)),
+      pgSql`SELECT 1 FROM members
+            WHERE id = ${claims.userId} AND org_id = ${claims.orgId} AND role = 'admin'`,
     );
     return undefined;
   }),
 );
 
-// 1-RTT DB route: lazy guard + mutation run together in 1 CTE round trip
-app.post("/api/deals", async (c) => {
-  const session = st.getSession(c);
-  const results = session.unwrap(
-    await session.mutate({
-      steps: { deal: dealRepo(session).createStep(await c.req.json()) },
-    }),
-  );
-  return c.json(results.deal[0], 201);
+app.get("/api/summary", async (c) => {
+  const { db } = st.getSession(c);
+  const orgId = c.get("orgId");
+  const [org, deals] = await Promise.all([
+    db.query<{ name: string }>("SELECT name FROM organizations WHERE id = $1", [orgId]),
+    db.query<{ total: string }>("SELECT count(*) AS total FROM deals WHERE org_id = $1", [
+      orgId,
+    ]),
+  ]);
+  return c.json({ name: org.rows[0]?.name, total: deals.rows[0]?.total });
 });
 
-// Eager 1-RTT auth before non-DB R2 download
-app.get("/api/files/:key", st.eagerAuth(), async (c) => {
-  return fetchFromR2(c.req.param("key"));
-});
+app.get("/api/report", st.eagerAuth(), (c) => fetchReport(c.get("orgId")));
+
+export default app;
 ```
 
----
+`lazyAuth` registers checks in zero database trips. The summary route relies on [automatic read guards](./auth-and-middleware.md#automatic-read-guards). On the report route, `eagerAuth()` spends one trip and calls the next handler only if access is granted. Here `fetchReport(orgId)` returns a `Promise<Response>`.
 
-## 2. `itty-router` (`singletrip/itty`)
+## itty-router
 
-Exports: `createIttySingleTrip`, `singleTripIttyErrorHandler`.
-
-Because `itty-router` middlewares return `undefined` to continue rather than wrapping `await next()`, `st.wrapRouter(router)` wraps `router.fetch` to manage the Hyperdrive pool lifecycle, catch `GuardRejectedError`, and attach RTT telemetry headers:
+Use `createIttySingleTrip` from `singletrip/itty`. Wrap the router's `fetch` so the adapter can manage the session throughout route execution. Here the [`loadWorkspace` helper](./auth-and-middleware.md#automatic-read-guards) registers its own membership check and starts both tenant-scoped reads together. Save that helper in `workspace.ts`.
 
 ```ts
 import { AutoRouter } from "itty-router";
 import { openHyperdriveSession } from "singletrip/cloudflare";
-import { withDrizzle } from "singletrip/drizzle";
-import { createIttySingleTrip, singleTripIttyErrorHandler } from "singletrip/itty";
+import { createIttySingleTrip } from "singletrip/itty";
+import { verifyClaims } from "./app.js";
+import { loadWorkspace } from "./workspace.js";
 
 type Env = { DATABASE: { connectionString: string } };
 
 const st = createIttySingleTrip({
-  createSession: ({ env }: { request: Request; env: Env; ctx: ExecutionContext }) =>
-    withDrizzle(openHyperdriveSession({ binding: env.DATABASE }), { schema }),
+  createSession: ({ env }: { request: Request; env: Env; ctx: unknown }) =>
+    openHyperdriveSession({ binding: env.DATABASE }),
 });
-
 const router = AutoRouter({ catch: st.errorHandler });
 
-const requireAuth = st.lazyAuth((request, session) => {
-  const actorId = request.headers.get("x-actor-id");
-  if (!actorId) {
+router.get("/api/workspace", async (request) => {
+  const claims = await verifyClaims(request.headers.get("authorization"));
+  if (!claims) {
     return Response.json({ code: "unauthorized" }, { status: 401 });
   }
-  session.addContextGuard(
-    "auth:workspace_admin",
-    session.db.select({ id: members.id }).from(members).where(eq(members.id, actorId)),
-  );
-  return undefined;
+  return loadWorkspace(st.getSession(request), claims.userId, claims.orgId);
 });
 
-router.get("/api/deals", requireAuth, async (request) => {
-  const session = st.getSession(request);
-  const data = await dealRepo(session).listByOrg(orgId);
-  return { deals: data };
-});
-
-router.get("/api/files/:key", requireAuth, st.eagerAuth(), async (request) => {
-  return streamExternalObject(request);
-});
-
-export default {
-  fetch: st.wrapRouter(router),
-};
+export default { fetch: st.wrapRouter(router) };
 ```
 
----
+When several routes share a check, move its registration into `st.lazyAuth((request, session, env, ctx) => …)`. Return `undefined` to continue or a `Response` to end the request. For external actions, put `st.eagerAuth()` after that middleware and before the handler.
 
-## 3. Express (`singletrip/express`)
+## Express
 
-`createExpressSingleTrip` and `singleTripExpressErrorHandler` integrate with Express. The response close listener attempts managed session cleanup once. Both a synchronous throw and a rejected promise from `close` are handled as best-effort cleanup after the response. Log failures inside your session factory's close callback if you need to observe them.
-
-In Express, `st.middleware` hooks `res.writeHead` to emit `x-singletrip-rtt` and `Server-Timing` headers _before_ headers flush to the socket, hooks `res.once("close")` for optional per-request client cleanup, and pairs with `st.errorHandler` (or standalone `singleTripExpressErrorHandler`) to format `GuardRejectedError`:
+Use `createExpressSingleTrip` from `singletrip/express`. Share a Node.js pool across requests and create a fresh session over it each time. This Express 5 example calls the [`renameOrganization` helper](../README.md#guards-and-writes) from `organization.ts`. Its administrator check and direct update share one trip. `RETURNING` supplies the ID for the response.
 
 ```ts
 import express from "express";
-import { createDrizzlePgSession } from "singletrip/drizzle";
-import {
-  createExpressSingleTrip,
-  singleTripExpressErrorHandler,
-} from "singletrip/express";
-import { adaptNodePgPool } from "singletrip/pg";
+import pg from "pg";
+import { createExpressSingleTrip } from "singletrip/express";
+import { adaptNodePgPool, createPgSession } from "singletrip/pg";
+import { verifyClaims, parseName } from "./app.js";
+import { renameOrganization } from "./organization.js";
 
 const app = express();
-app.use(express.json());
-const sharedClient = adaptNodePgPool(pool);
-
+const client = adaptNodePgPool(new pg.Pool());
 const st = createExpressSingleTrip({
-  createSession: () => createDrizzlePgSession({ client: sharedClient, schema }),
+  createSession: () => createPgSession({ client }),
 });
 
+app.use(express.json());
 app.use(st.middleware);
 
-app.use(
-  "/api",
-  st.lazyAuth((req, res, session) => {
-    const actorId = req.header("x-actor-id");
-    if (!actorId) {
-      res.status(401).json({ code: "unauthorized" });
-      return;
-    }
-    session.addContextGuard(
-      "auth:workspace_admin",
-      session.db.select({ id: members.id }).from(members).where(eq(members.id, actorId)),
-    );
-  }),
-);
+app.patch("/api/organization", async (req, res) => {
+  const claims = await verifyClaims(req.header("authorization"));
+  if (!claims) {
+    res.status(401).json({ code: "unauthorized" });
+    return;
+  }
+  const name = parseName(req.body);
+  if (!name) {
+    res.status(400).json({ code: "invalid_name" });
+    return;
+  }
 
-app.get("/api/deals", async (req, res) => {
   const session = st.getSession(req);
-  const deals = await dealRepo(session).listByOrg(orgId);
-  res.json({ deals });
-});
-
-app.post("/api/ai/stream", st.eagerAuth(), (_req, res) => {
-  res.json({ status: "started_after_1_rtt_eager_auth" });
+  const result = await renameOrganization(session, claims.userId, claims.orgId, name);
+  const changed = result.rows[0];
+  if (!changed) {
+    res.sendStatus(404);
+    return;
+  }
+  res.json(changed);
 });
 
 app.use(st.errorHandler);
 ```
+
+Here `parseName` validates the request body and returns a string or `null`. To share registration across Express routes, use `st.lazyAuth((req, res, session) => …)`. Send an error response to stop the request. Otherwise the adapter calls `next()`.
+
+## Keep the handler within one trip
+
+- Validate inputs before scheduling database work. Register common [context guards](./auth-and-middleware.md) once. A lazy guard alone cannot protect an external effect or a handler that returns private data from a cache.
+- Start independent reads on the same session before awaiting results. For a dependent lookup, use a join or subquery. For a conditional write, express the condition in SQL and check `RETURNING`. See [how to organize reads and writes](./eliminating-waterfalls.md).
+- With `eagerAuth`, use `load` for independent reads needed by the external action and `onVerified` to save the authorized result on the request. If the external result must be written back, [budget the second trip](./auth-and-middleware.md#persist-an-external-result). The middleware accepts `followUpBudget` and `retainGuardsForFollowUp`.
+- Await all protected work before sending the response. Hono and itty-router await managed cleanup in `finally`. Express attempts cleanup once on response `close`. Log cleanup failures inside your `close` callback if you need to observe them after the response closes.
+
+## Failures and telemetry
+
+Each factory infers its session type from `createSession`. The factory can return the session itself or `{ session, close }`, synchronously or in a promise. Use the same toolkit instance for binding and lookup. The adapters have no runtime imports of the router libraries.
+
+Install `st.errorHandler` as shown above. A denied direct query raises `GuardRejectedError`. For `session.readWithGuards` or `session.mutate`, call `session.unwrap(outcome)` to use the same [HTTP status mapping](./auth-and-middleware.md#http-status-codes). Set `mapGuardFailure` to customize the response, including which guard names are safe to expose. Standalone handler factories are `singleTripHonoErrorHandler`, `singleTripIttyErrorHandler` and `singleTripExpressErrorHandler`.
+
+By default, the adapters set `x-singletrip-rtt` and append a `singletrip` entry to `server-timing`. Express records the count when response headers are written. Set `telemetryHeaders: false` to disable these headers. Test allowed, denied and missing-row paths. Expect zero database trips for invalid credentials rejected locally and one for a database guard denial. Use [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after the calls settle to diagnose unexpected counts.

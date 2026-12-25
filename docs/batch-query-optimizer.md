@@ -1,29 +1,69 @@
-# Batch & CTE Query Optimizer
+# How SingleTrip reduces work within a batch
 
-The runtime can share duplicate reads, reuse a qualifying read for a guard and merge primary-key lookups (passes 1–3). Compiled stages can also deduplicate reads. Pass 4 applies only to eligible reads in a unified plan, such as a stage produced by the [optional compiler](./cross-await-fusion.md). All four passes are optional. Keep the same [session semantics](./semantic-contract.md) when every pass is disabled.
+First [organize the request](./eliminating-waterfalls.md) so independent reads can reach the same session together. That is what saves the network trip. The optimizer can then reduce the work PostgreSQL does inside that trip. It cannot combine a later query with a statement already sent.
 
-The examples below show the relevant SQL shape with result framing abbreviated. Use a recorder to count driver calls and `EXPLAIN (ANALYZE, BUFFERS)` on a disposable database to check actual scans.
+For example, two repositories may ask for the same organization. With read sharing disabled, PostgreSQL can execute both lookups in one trip. With sharing enabled, a single lookup can supply both callers. If you already have all the keys in one place, [query them as a set](./eliminating-waterfalls.md#batch-repeated-lookups-by-key) directly.
 
----
+## What to look for
 
-### How to verify a rewrite
+Check [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request) after the request. The operation indexes identify the logical calls involved in each rewrite.
 
-Start with [`session.inspectPlan()`](./debugging-and-sourcemaps.md#inspect-a-request). Each attempt reports the logical operation indexes involved in `deduplication`, `guard-read-reuse`, `primary-key-coalescing` or `predicate-pushdown`. A reported rewrite describes the selected SQL, while PostgreSQL chooses the physical scan.
+| Plan entry                                                        | What can be shared or simplified                                                                      | Option                            |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------- |
+| [`deduplication`](#1-share-equivalent-reads)                      | Equivalent reads in a runtime batch or compiled stage                                                 | `deduplicateExactReads`           |
+| [`guard-read-reuse`](#2-reuse-a-single-row-for-an-explicit-guard) | A bounded read and a qualifying explicit guard                                                        | `reusePkReadsForGuards`           |
+| [`primary-key-coalescing`](#3-combine-primary-key-lookups)        | Lookups with different keys or result columns                                                         | `coalescePkPointLookups`          |
+| [`predicate-pushdown`](#4-propagate-a-proven-tenant-filter)       | A child read in a unified plan, such as a stage from the [optional compiler](./cross-await-fusion.md) | `propagateCompositeKeyPredicates` |
 
-The seeded suite compares native `pg` with optimizer passes enabled and disabled on PostgreSQL 16. Twelve repeatable seeds vary projection order, result modes, aliases, parameter spelling, text keys, duplicate and missing keys, type parsers and guard outcomes. Run `npm test -- tests/integration/optimizer-seeded-equivalence.test.ts` with Docker. To replay a single seed add `-t seed=101`. The companion `optimizer-pushdown-equivalence.test.ts` covers nullable keys, partial uniqueness, aliases, writes and a positive pruning case.
+`session.metrics()` reports planned physical statements (`statementsExecuted`), logical calls (`logicalStatements`) and work removed (`deduplicatedStatements`). The connector reports primary-key savings through `reportSavings`. Multiple physical statements can share one trip. Query plans determine actual scan counts. HTTP adapters expose the counters via `Server-Timing`.
 
-`tests/fixtures/compare-optimizer-pass.ts` runs the same fixture with plain `pg` and with a selected pass disabled and enabled. `tests/integration/optimizer-guard-equivalence.test.ts` checks returned data, persisted state, dispatch counts and evidence of the rewrite for all four passes. Its guard cases exercise every comparison operator through transformed methods and PostgreSQL, including boolean, null, membership and missing-row cases.
+## Configure schema metadata
 
-## The Four Optimizer Passes
+The four switches default to enabled. Missing metadata limits what SingleTrip can prove. `sessionOptions.schemaMetadata` and `session.registerSchema(...)` accept a `Record<string, TableOptimizerMetadata>` or a `SchemaMetadataProvider` that implements `extractSchemaMetadata()`. Choose the source that matches your application.
 
-### Pass 1: AST-Canonical & Lexical Statement Deduplication (`deduplicatePendingReads`)
+- **Raw `pg`, Kysely and Knex.** Call `await introspectPgSchemaMetadata(pool)` **once at startup** to load columns, nullability, eligible keys and composite foreign keys from `pg_catalog`. Introspection excludes unvalidated or deferrable constraints, ordinary inherited parents, and cross-schema or type/collation-incompatible foreign keys.
+- **Custom ORMs and code generation.** Implement `SchemaMetadataProvider` and pass it to `sessionOptions.schemaMetadata` or `session.registerSchema(provider)`.
+- **Drizzle.** `DrizzleSchemaMetadataProvider` implements `SchemaMetadataProvider` and is registered automatically when `{ schema }` is passed to `withDrizzle` / `createDrizzlePgSession`.
 
-- **Layers:** `singletrip` (`deduplicatePendingReads`, `computeReadItemDedupKey`, `adaptCanonicalAstRows`, `buildQueryFingerprint`, `normalizeSqlForFingerprint`, `serializeParamValue`, `hasVolatileSqlFunction`) + generic `DatabaseConnector.canonicalizeRead` implemented in `singletrip/pg` (`canonicalizePgReadPayload`).
-- **Two-Tier Semantic + Lexical Matching:**
-  1. **Dialect AST Canonicalization (`canonicalizePgReadPayload` via `parseSimplePgSelect`):** Resolves `$k` parameter slots onto each `WHERE` conjunct, sorts commutative `AND` predicates, normalizes `IN ($1, $2)` and `= ANY($1)` into sorted deduplicated sets, normalizes parameterized `LIMIT $k (=1)` (Drizzle `.findFirst()`) and `LIMIT 1` (Kysely / raw `pg`), resolves table aliases, and remaps column projection order, `AS` aliases, and `"array"` <-> `"object"` row shapes per caller via `adaptCanonicalAstRows`.
-  2. **Lexical Fallback (`buildQueryFingerprint`):** When a query uses complex `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, or expressions outside `parseSimplePgSelect`, Pass 1 falls back to comment-stripped, literal-preserving normalized SQL + typed parameter fingerprinting.
-- **Safety:** The PostgreSQL fingerprint hook excludes known volatile or side-effecting calls (`random()`, `gen_random_uuid()`, `nextval()`, `clock_timestamp()`, `txid_current()`, `pg_advisory_lock()`, `pg_notify()`, `set_config()`, etc.).
-- **Single-query unwrapping.** When equivalent queries collapse to one physical read and there are no pending context guards, `PostgresConnector` can use a plain driver query. With pending guards the single remaining read still needs the guarded statement.
+Drizzle and custom metadata describe application assumptions. Keep declarations aligned with the actual schema, search path, compatible types and collations, enforced non-deferrable constraints and nullability. Refresh metadata after schema changes. Omit uncertain facts or disable the affected pass. A missing optimization must never change authorization.
+
+```ts
+import {
+  adaptNodePgPool,
+  createPgSession,
+  introspectPgSchemaMetadata,
+} from "singletrip/pg";
+
+// Once at startup, outside the request budget.
+const schemaMetadata = await introspectPgSchemaMetadata(adaptNodePgPool(pool));
+
+// Once per request. Set individual flags to false to compare results.
+const pgSession = createPgSession({
+  client: adaptNodePgPool(pool),
+  sessionOptions: {
+    schemaMetadata,
+    optimizer: {
+      deduplicateExactReads: true, // Pass 1
+      reusePkReadsForGuards: true, // Pass 2
+      coalescePkPointLookups: true, // Pass 3
+      propagateCompositeKeyPredicates: true, // Pass 4
+    },
+  },
+});
+```
+
+## How the four passes work
+
+The SQL below abbreviates result framing. Application code must preserve the same [session semantics](./semantic-contract.md) with all four passes disabled.
+
+### 1. Share equivalent reads
+
+`deduplicatePendingReads` groups eligible reads before dispatch. The PostgreSQL connector checks for equivalence in two ways.
+
+1. For simple reads, `canonicalizePgReadPayload` compares the selected columns, filters and parameter values. It can match reordered `AND` clauses, equivalent parameter sets in `IN` and `ANY`, table aliases and literal or parameterized `LIMIT 1`. `adaptCanonicalAstRows` restores each caller's projection.
+2. For more complex queries, the connector can compare normalized SQL and typed parameters. It strips comments but preserves literal values. This narrower comparison still allows identical joins or grouped queries to share work.
+
+The fingerprint check excludes known volatile or side-effecting calls such as `random()`, `nextval()`, `clock_timestamp()`, `pg_advisory_lock()` and `pg_notify()`. If only one physical read remains, the connector can use a plain driver query unless context guards are pending.
 
 The optimizer keeps bare SQL values such as `current_timestamp`, `false` and `NULL` out of column-based rewrites. Quoted columns with these names remain eligible. The volatility check recognizes quoted function names such as `pg_catalog."random"()` so separate calls stay independent. These rules apply with or without pending context guards.
 
@@ -31,7 +71,7 @@ The optimizer only canonicalizes a parameterized `IN` list when every element is
 
 The connector owns both `canonicalizeRead` and `fingerprintReadSql`. A thrown hook rejects the pending batch without recording a trip. A direct, enveloped or primary-key-coalesced result uses each proxied caller's text parser after column remapping.
 
-**Before Pass 1 (Drizzle, Kysely, and raw `pg` issuing 3 syntactically different but semantically identical queries in `Promise.all`):**
+Three concurrent callers request the same columns and filters. For a predictable result, assume at most one administrator for this organization.
 
 ```sql
 -- Caller 1 (Drizzle .findFirst(), array-mode, parameterized LIMIT $3 = 1):
@@ -50,7 +90,7 @@ WHERE (m.org_id = $1 AND m.role = $2) LIMIT 1;
 -- params: [orgId, "admin"]
 ```
 
-**After Pass 1 (`1` physical SQL execution; `adaptCanonicalAstRows` remaps column order, `"member_email"` alias, and array/object row shapes per caller):**
+One physical query serves all three callers. SingleTrip restores each caller's column order, aliases and row mode.
 
 ```sql
 select "members"."id", "members"."email" from "members"
@@ -58,9 +98,7 @@ where ("members"."org_id" = $1 and "members"."role" = $2) limit $3
 -- One physical query serves all three callers.
 ```
 
----
-
-### Pass 2: Guard-from-Read 1-Row CTE Reuse (`planReadEnvelopeGuardReuse`)
+### 2. Reuse a single row for an explicit guard
 
 [Automatic context guards](./auth-and-middleware.md#automatic-read-guards) use a separate ordered set of checks. Each data query runs behind a `CASE` condition, so it cannot supply the rows that authorize it. The session can still deduplicate equivalent reads and coalesce eligible primary-key lookups. Every original query must meet the guarded SQL rules, even if an optimization removes it.
 
@@ -95,9 +133,7 @@ SELECT
 
 The metadata and records reference `_st_shared_r1` directly. This avoids copying the shared result into another materialized CTE. An execution plan can show several scans of the shared row while accessing the underlying table only once. The [equivalence tests](../tests/integration/optimizer-guard-equivalence.test.ts) compare enabled and disabled plans for passing, failing and missing records.
 
----
-
-### Pass 3: Schema-Aware PK Coalescing & Projection Merging (`planPkPointLookupCoalescing`)
+### 3. Combine primary-key lookups
 
 `singletrip/pg` can merge concurrent lookups on a single-column primary key, including requests from Kysely, raw `pg` and Drizzle with different projections. Supply `TableOptimizerMetadata` through `introspectPgSchemaMetadata(pool)`, your own `SchemaMetadataProvider`, or `DrizzleSchemaMetadataProvider` in `singletrip/drizzle`. A `SELECT *` lookup requires the table's column list in order.
 
@@ -128,9 +164,7 @@ Identical inputs share a position. If all inputs are identical, the lookup uses 
 
 PostgreSQL chooses the scan type. [The routing tests](../tests/integration/pg-pk-routing.test.ts) compare results with ordinary `pg` and use `EXPLAIN ANALYZE` to check that the merged query scans each tested table once.
 
----
-
-### Pass 4: Cross-CTE Composite-Key & Tenant Predicate Pushdown (`propagateCompositeKeyPredicates`)
+### 4. Propagate a proven tenant filter
 
 A compiled child read can benefit from a constant tenant filter for a partition key or leading index column. PostgreSQL may have no way to infer the constant through a scalar CTE reference. `compilePgFusePlan` adds the predicate only when the schema and the actual equality bindings establish all of the following.
 
@@ -141,7 +175,7 @@ A compiled child read can benefit from a constant tenant filter for a partition 
 
 This pass never adds filters to writes. A parent value in `UPDATE SET` does not constrain the target rows. This restriction is separate from the compiler's required write guards. Partition counts below illustrate the tested four-partition setup.
 
-**Before Pass 4 (`EXPLAIN ANALYZE` scans all `4` hash partitions of `"partitioned_deal_events"` because `org_id` is hidden behind `"_st_r0"`):**
+**Without the tenant filter**
 
 ```sql
 WITH
@@ -152,7 +186,7 @@ WITH
     LIMIT 1
   ),
   "_st_r1" AS (
-    -- Missing "org_id" predicate: Postgres Append node must scan p0, p1, p2, AND p3!
+    -- The test plan scans all four partitions.
     SELECT "id", "org_id", "deal_id", "event_type"
     FROM "partitioned_deal_events"
     WHERE "partitioned_deal_events"."deal_id" = (SELECT "_st_r0"."id" FROM "_st_r0" LIMIT 1)
@@ -161,7 +195,7 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 -- params: [orgId, dealId]
 ```
 
-**After Pass 4 (Composite FK `(org_id, deal_id) -> deals(org_id, id)` propagates `"org_id" = $3`, pruning `3` of `4` hash partitions and seeking `(org_id, deal_id)` B-tree index):**
+**With the tenant filter**
 
 ```sql
 WITH
@@ -172,7 +206,7 @@ WITH
     LIMIT 1
   ),
   "_st_r1" AS (
-    -- Propagated tenant/partition key: EXPLAIN ANALYZE scans ONLY 1 hash partition!
+    -- With the proven tenant key the test plan scans one partition.
     SELECT "id", "org_id", "deal_id", "event_type"
     FROM "partitioned_deal_events"
     WHERE "partitioned_deal_events"."deal_id" = (SELECT "_st_r0"."id" FROM "_st_r0" LIMIT 1)
@@ -182,47 +216,16 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 -- params: [orgId, dealId, orgId]
 ```
 
----
+## What PostgreSQL decides
 
-## Guardrails: Where `singletrip` Defers to PostgreSQL `pg_statistic`
+The PostgreSQL planner chooses join order, index use and physical scans based on its statistics. A recorded rewrite cannot guarantee a particular scan. Inspect `EXPLAIN (ANALYZE, BUFFERS)` on a disposable database when scan counts matter.
 
-1. **No Intra-Query `JOIN` Reordering or Index Hints:** Static schema metadata lacks value histograms, Most-Common-Values skew, and table cardinality (`pg_statistic`). Single-query join order and index selection remain 100% owned by PostgreSQL's cost-based planner.
-2. **Result size.** Pass 2 shares only reads bounded to one row. Each independent typed subquery still needs a materialized input for its metadata and records. Bound CTEs already supply that input. Both text and JSON projections collect the entire result in a single cell, so keep result sets small. See [PostgreSQL row transport](./architecture.md#how-postgresql-rows-reach-each-caller) for the formats used by each path.
+Keep result sets bounded. The combined statement collects each result in a single cell. [How PostgreSQL rows reach each caller](./architecture.md#how-postgresql-rows-reach-each-caller) explains the formats. [Compare latency and result sizes](./benchmarking.md) before applying a rewrite to large reads.
 
----
+## How to verify a rewrite
 
-## Configuration, `SchemaMetadataProvider`, & `pg_catalog` Introspection
+Compare ordinary `pg` with the pass enabled and disabled using identical input. Check returned rows, missing results, guard outcomes, persisted state and driver calls. Verify the intended rewrite appeared in the plan. Then measure the workload.
 
-Every optimizer pass is **100% ORM-agnostic**. `SessionOptions.schemaMetadata` (and `session.registerSchema(...)`) accepts either a plain `Record<string, TableOptimizerMetadata>` or any object implementing the generic `SchemaMetadataProvider` interface (`extractSchemaMetadata()`):
+The seeded suite compares native `pg` with optimizer passes enabled and disabled on PostgreSQL 16. Twelve repeatable seeds vary projection order, result modes, aliases, parameter spelling, text keys, duplicate and missing keys, type parsers and guard outcomes. Run `npm test -- tests/integration/optimizer-seeded-equivalence.test.ts` with Docker. To replay a single seed add `-t seed=101`. The companion `optimizer-pushdown-equivalence.test.ts` covers nullable keys, partial uniqueness, aliases, writes and a positive pruning case.
 
-- **Raw `pg`, Kysely, Knex (`singletrip/pg`):** Call `await introspectPgSchemaMetadata(pool)` **once at startup** to load columns, nullability, eligible keys and composite foreign keys from `pg_catalog`. Introspection excludes unvalidated or deferrable constraints, ordinary inherited parents, and cross-schema or type/collation-incompatible foreign keys.
-- **Custom ORMs / Codegen (`singletrip`):** Implement `SchemaMetadataProvider` and pass it to `sessionOptions.schemaMetadata` or `session.registerSchema(provider)`.
-- **Drizzle (`singletrip/drizzle`):** `DrizzleSchemaMetadataProvider` implements `SchemaMetadataProvider` and is registered automatically when `{ schema }` is passed to `withDrizzle` / `createDrizzlePgSession`.
-
-Drizzle and custom metadata describe application assumptions. Keep declarations aligned with the actual schema, search path, compatible types and collations, enforced non-deferrable constraints and nullability. Refresh the metadata after migrations. Omit uncertain facts or disable the affected pass. A missing optimization must never change authorization.
-
-```ts
-import {
-  adaptNodePgPool,
-  createPgSession,
-  introspectPgSchemaMetadata,
-} from "singletrip/pg";
-
-// One-time startup introspection (zero Drizzle needed!)
-const schemaMetadata = await introspectPgSchemaMetadata(adaptNodePgPool(pool));
-
-const pgSession = createPgSession({
-  client: adaptNodePgPool(pool),
-  sessionOptions: {
-    schemaMetadata,
-    optimizer: {
-      deduplicateExactReads: true, // Pass 1
-      reusePkReadsForGuards: true, // Pass 2
-      coalescePkPointLookups: true, // Pass 3
-      propagateCompositeKeyPredicates: true, // Pass 4
-    },
-  },
-});
-```
-
-`session.metrics()` reports planned physical statements (`statementsExecuted`), logical calls (`logicalStatements`) and work removed (`deduplicatedStatements`). The connector reports primary-key savings through `reportSavings`. Multiple physical statements can share one trip. Query plans determine actual scan counts. HTTP adapters expose the counters via `Server-Timing`.
+`tests/fixtures/compare-optimizer-pass.ts` runs the same fixture with plain `pg` and with a selected pass disabled and enabled. `tests/integration/optimizer-guard-equivalence.test.ts` checks returned data, persisted state, dispatch counts and evidence of the rewrite for all four passes. Its guard cases exercise every comparison operator through transformed methods and PostgreSQL, including boolean, null, membership and missing-row cases.
