@@ -175,17 +175,83 @@ app.post("/api/orgs/debit", async (c) => {
 - A method decorator selects that async method. A class decorator covers its async methods and directly initialized async fields, including arrows. Under a class or module opt-in, a concise async arrow can return a recognized query directly, with or without `await`. Use a block for other expressions, including a `Promise.all` batch. For just one field, put the directive in the block. The Stage 3 decorator itself belongs on a method or class.
 - A directive must be the **first statement** of the module or function body. Local directives work in async declarations, expressions, arrows and object methods. A module directive selects top-level functions, async bindings, class members, directly assigned object methods and default exports. Give an inline callback its own directive. Declare collaborating workflows separately so the compiler can patch each body independently.
 - Class and module opt-ins leave synchronous helpers alone. A method marked `@barrier` or `@replayable` stays a helper under inherited fusion. Explicit opt-ins on synchronous methods, generators, missing implementations or unsupported declarations fail. A module or class opt-in with no async targets also fails.
-- Use `"use singletrip: maxStages=2"` or `@fused({ maxStages: 2 })` for an explicit stage limit. Use a positive integer literal. Spreads, dynamic options, conflicting limits, misplaced or malformed directives and nested opt-ins now produce an error at the original file and line.
+- Use `"use singletrip: maxStages=2"` or `@fused({ maxStages: 2 })` for an explicit stage limit. Use a positive integer literal. Spreads, dynamic options, conflicting limits, misplaced or malformed directives and nested opt-ins produce an error at the original file and line.
 - Import `fused` as a runtime value. A type-only import or re-export cannot supply the decorator. Check the source path and project mappings if a local import fails to resolve. An unrelated package’s decorator does not opt a function in.
 - These checks apply to source that reaches the transform. Files excluded by the bundler or loader, stripped decorators, or a missing plugin can prevent compilation. Directives and class field arrows have no independent runtime fallback. Audit entrypoints with the [compilation report](./debugging-and-sourcemaps.md#compilation-report) and verify actual trips in tests.
 
 ### Raw SQL without an ORM
 
-Use a typed `PgSingleTripSession` or `SingleTripPgClient`. The [raw SQL example](../README.md#raw-sql-without-an-orm) passes a field from the first result as a bound parameter to the second query. Both reads execute in one PostgreSQL statement. A plain driver client bypasses capture. Keep it outside fusion. The [SingleTrip fusion skill](../.agents/skills/singletrip-fusion/SKILL.md) includes a guarded raw update and guidance on splitting a workflow.
+Use a typed `PgSingleTripSession` or `SingleTripPgClient`. This example passes a field from the first result as a bound parameter to the second query. Both reads execute in one PostgreSQL statement. A plain driver client bypasses capture. Keep it outside fusion. The [SingleTrip fusion skill](../.agents/skills/singletrip-fusion/SKILL.md) includes a guarded raw update and guidance on splitting a workflow.
+
+```ts
+import type { PgSingleTripSession } from "singletrip/pg";
+
+export async function loadProjectTeam(session: PgSingleTripSession, projectId: string) {
+  "use singletrip";
+  const [project] = (
+    await session.db.query<{ team_id: string }>(
+      "SELECT team_id FROM projects WHERE id = $1",
+      [projectId],
+    )
+  ).rows;
+  if (!project) {
+    return null;
+  }
+  const team = await session.db.query<{ name: string }>(
+    "SELECT name FROM teams WHERE id = $1",
+    [project.team_id],
+  );
+  return team.rows[0] ?? null;
+}
+```
+
+For a runtime-only alternative, follow the relationship with a [join or subquery](./eliminating-waterfalls.md#3-dependent-lookups).
 
 Keep SQL text in a literal or a `const` string. The compiler follows string aliases and recognizes a plain `{ text, values }` configuration when the object stays local and is only passed to query calls. A mutable, shared or dynamically assembled configuration is treated as a possible write. Use the promise overload of `query`. Pass parameters as an array literal, a local array or a clearly typed array or tuple. A driver callback could run during both passes.
 
 On a session-bound Drizzle database, direct ``db.execute(sql`SELECT 1 AS n`)`` also preserves the raw result’s `rows` and `rowCount`. Import `sql` from `drizzle-orm`. Only a complete static template is inferred for `execute`. An interpolation could introduce an arbitrary SQL fragment. Prefer parameterized raw `query` or a typed builder when inputs vary.
+
+### Kysely with dependent reads and a write
+
+Connect Kysely to [the request session's pool](./api.md#kysely-and-raw-sql). In this example the organization lookup needs `deal.org_id` from a preceding `await`. The guard checks the balance before the debit. Check `updated` to determine whether the update affected a row.
+
+```ts
+import type { Kysely } from "kysely";
+
+async function kyselyDebitWithDirective(
+  kysely: Kysely<KyselyDb>,
+  dealId: string,
+  cost: number,
+) {
+  "use singletrip";
+  const deal = await kysely
+    .selectFrom("deals")
+    .select(["id", "org_id", "title"])
+    .where("id", "=", dealId)
+    .executeTakeFirst();
+  if (!deal) {
+    return { ok: false as const, reason: "missing_deal" as const };
+  }
+
+  const org = await kysely
+    .selectFrom("organizations")
+    .select(["id", "credits"])
+    .where("id", "=", deal.org_id)
+    .executeTakeFirst();
+  if (!org || org.credits < cost) {
+    return { ok: false as const, reason: "insufficient_credits" as const };
+  }
+
+  const updated = await kysely
+    .updateTable("organizations")
+    .set((eb) => ({ credits: eb("credits", "-", cost) }))
+    .where("id", "=", org.id)
+    .returning(["id", "credits"])
+    .executeTakeFirst();
+
+  return { ok: true as const, dealTitle: deal.title, updated };
+}
+```
 
 ## 2. Compiler setup (`singletrip/compiler`)
 
@@ -378,7 +444,7 @@ SELECT true AS "ok", '[]'::json AS "guards", ...
 
 ## 4. Checking calls before replay
 
-**Breaking change for fused code.** The compiler used to issue a warning and assume that unknown awaits were safe. Now `transformSingleTripFused` throws `UnfusableBarrierError` with the original file and one-based source line. The Node preload, Vite, Rollup and esbuild enforce the same rule. A larger stage budget does not silence this error.
+**Unverified calls fail compilation.** If the compiler cannot establish that a call is safe to replay, `transformSingleTripFused` throws `UnfusableBarrierError` with the original file and one-based source line. The Node preload, Vite, Rollup and esbuild enforce the same rule. A larger stage budget does not silence this error.
 
 ### When to declare a method
 
@@ -535,9 +601,9 @@ Create the session outside fusion. The compiler traces `const` results of `creat
 
 ### Auditing application code
 
-An empty, undecorated subclass of global `Error` inherits its constructor. For a class with additional behavior, use `@replayable` on the class after auditing its constructor, field initializers and base class. The existing `/* @singletrip-replayable */` declaration comment also works. On a direct subclass of `CoalescingRepository` or `DrizzleTableRepository` the class contract covers inherited `findById` and `findByIds`, including on an injected repository. Audit the loader as well. Overrides and custom methods are checked individually. For a subclass of `CoalescingRepository<Row, Id, AppSession>`, the third type argument identifies the inherited `this.session` in a visible query method. Omitting that argument or shadowing the field with a getter loses that evidence. Keep logging, notifications and updates to shared state outside audited code.
+An empty, undecorated subclass of global `Error` inherits its constructor. For a class with additional behavior, use `@replayable` on the class after auditing its constructor, field initializers and base class. You can also use the `/* @singletrip-replayable */` declaration comment. On a direct subclass of `CoalescingRepository` or `DrizzleTableRepository` the class contract covers inherited `findById` and `findByIds`, including on an injected repository. Audit the loader as well. Overrides and custom methods are checked individually. For a subclass of `CoalescingRepository<Row, Id, AppSession>`, the third type argument identifies the inherited `this.session` in a visible query method. Omitting that argument or shadowing the field with a getter loses that evidence. Keep logging, notifications and updates to shared state outside audited code.
 
-Prefer `@replayable({ writes: true })` for mutation methods. Use `await /* @singletrip-replayable write */ applyChanges(input)` for a deterministic helper without a visible method declaration. Typed `session.mutate(plan)` is a write automatically. Inline steps can use `session.step.raw(...)` on `PgSingleTripSession` or the Drizzle session’s `insert`, `update` and `delete` step builders. Arguments and callbacks still undergo replay checks. For compatibility the compiler treats comment-marked helpers named `insert`, `create`, `save`, `update`, `delete`, `remove`, `mutate`, `upsert` or `write` and names such as `createDeal` as possible writes. The name alone never authorizes replay.
+Prefer `@replayable({ writes: true })` for mutation methods. Use `await /* @singletrip-replayable write */ applyChanges(input)` for a deterministic helper without a visible method declaration. Typed `session.mutate(plan)` is a write automatically. Inline steps can use `session.step.raw(...)` on `PgSingleTripSession` or the Drizzle session’s `insert`, `update` and `delete` step builders. Arguments and callbacks still undergo replay checks. The compiler treats comment-marked helpers named `insert`, `create`, `save`, `update`, `delete`, `remove`, `mutate`, `upsert` or `write` and names such as `createDeal` as possible writes. The name alone never authorizes replay.
 
 - Use a top-level `if` with a direct `return` or `throw` for a guard before a mutation. A JavaScript-only check needs a separate stage. A barrier before a write or a fresh read after a write also requires explicit stage capacity.
 - Before dispatch the runtime checks the actual captured steps, including nested helpers. A write in a read-only stage, a write with a replay-only guard, a read following a write or a different coordinator fails with `UnfusableBarrierError`. Static checks cannot inspect arbitrary helper bodies or undo external effects.

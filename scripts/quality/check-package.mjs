@@ -84,7 +84,7 @@ function prepareExamples() {
     repository: example("docs/semantic-contract.md", "function findInvoice("),
     inspector: example("docs/debugging-and-sourcemaps.md", "function inspectProjects("),
     quickstart: example("README.md", "export async function summary("),
-    raw: example("README.md", "export async function loadProjectTeam("),
+    raw: example("docs/cross-await-fusion.md", "export async function loadProjectTeam("),
     reserve: example(
       ".agents/skills/singletrip-fusion/SKILL.md",
       "function reserveStock(",
@@ -114,6 +114,11 @@ function prepareExamples() {
       "}",
     ].join("\n"),
   };
+  assert.equal(
+    example("README.md", "function renameOrganization("),
+    modules.automaticGuard,
+    "Keep the README guarded write aligned with the tested mutation guide example.",
+  );
   const tested = readFileSync(
     join(root, "tests/integration/fusion-examples.test.ts"),
     "utf8",
@@ -122,7 +127,7 @@ function prepareExamples() {
     const body = source.slice(source.indexOf("export async function")).trim();
     assert.ok(
       tested.includes(body),
-      "Keep the published raw SQL examples aligned with their PostgreSQL tests.",
+      "Keep the packaged raw SQL examples aligned with their PostgreSQL tests.",
     );
   }
   for (const [name, code] of Object.entries(modules)) {
@@ -132,8 +137,8 @@ function prepareExamples() {
 
 function checkFusedExamples() {
   const snippets = [
-    example("README.md", "export async function loadProjectTeam("),
-    example("README.md", "async function kyselyDebitWithDirective("),
+    example("docs/cross-await-fusion.md", "export async function loadProjectTeam("),
+    example("docs/cross-await-fusion.md", "async function kyselyDebitWithDirective("),
     example("docs/mutations-and-guarded-ctes.md", "function insertTasks("),
     example(".agents/skills/singletrip-fusion/SKILL.md", "function reserveStock("),
     ...[
@@ -269,7 +274,7 @@ try {
   installPackage();
   const { fusionExamples } = checkConsumer();
   console.log(
-    `Verified nine packed entrypoints, Stage 3 decorators across modules, PostgreSQL helpers, input branches and batches, the debug inspector, application contracts, published TypeScript examples and ${fusionExamples} fusion examples.`,
+    `Verified nine packed entrypoints, Stage 3 decorators across modules, PostgreSQL helpers, input branches and batches, the debug inspector, application contracts, packaged TypeScript examples and ${fusionExamples} fusion examples.`,
   );
 } finally {
   rmSync(consumer, { recursive: true, force: true, maxRetries: 3 });

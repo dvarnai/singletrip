@@ -7,6 +7,7 @@ const SOURCE_ROOTS = ["src", "tests"];
 const REQUIRED_DOC_FILES = [
   "AGENTS.md",
   "README.md",
+  "docs/api.md",
   "docs/architecture.md",
   "docs/semantic-contract.md",
   "docs/complexity-audit.md",
@@ -490,14 +491,16 @@ async function checkDocumentation(root) {
   const example = /^async function kyselyDebitWithDirective\([\s\S]*?^\}/mu.exec(
     fusionSuite.replaceAll("\r\n", "\n"),
   )?.[0];
-  const readme = docContents.get("README.md")?.replaceAll("\r\n", "\n");
-  if (!example || !readme?.includes("\n" + example + "\n")) {
+  const fusionGuide = docContents
+    .get("docs/cross-await-fusion.md")
+    ?.replaceAll("\r\n", "\n");
+  if (!example || !fusionGuide?.includes("\n" + example + "\n")) {
     findings.push({
-      file: "README.md",
+      file: "docs/cross-await-fusion.md",
       line: 1,
       rule: "doc-example",
       message:
-        "Keep Style C in sync with kyselyDebitWithDirective in the PostgreSQL integration suite.",
+        "Keep the Kysely example in the compiler guide in sync with kyselyDebitWithDirective in the PostgreSQL integration suite.",
     });
   }
 

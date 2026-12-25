@@ -101,15 +101,15 @@ npm run benchmark:load -- --pool-sizes 1 --concurrency 1 --samples 300 --warmups
 npm run benchmark:load -- --pool-sizes 1 --concurrency 1 --samples 180 --warmups 40 --rows 500 --max-post-ms 0.5
 ```
 
-The timing threshold is optional. The example uses 0.5 ms to catch a return to the previous large-row processing cost on this host. Calibrate it on the machine that runs the comparison. The normal quality suite checks exact results, dispatch counts and redundant SQL scans without relying on machine speed.
+The timing threshold is optional. The example uses 0.5 ms as a local limit on result processing time for large batches. Calibrate it on the machine that runs the comparison. The normal quality suite checks exact results, dispatch counts and redundant SQL scans without relying on machine speed.
 
-A paired comparison used the same compiler for `ab104fa` and the updated connector. The load harness used a shared PostgreSQL 16 container on Node 26.13.1 and alternated which build ran first over four pairs. Each block used the counts above. Each request returned three sets in one driver call. Both builds matched ordinary `pg`. Times below are medians of the four block statistics, in milliseconds. Phase percentiles are independent.
+A local experiment compared two result encodings with the same compiler. One encoded each PostgreSQL record as a string in a JSON array. The other sent records directly after a JSON metadata header. The load harness used a shared PostgreSQL 16 container on Node 26.13.1 and alternated which encoding ran first over four pairs. Each block used the counts above. Each request returned three sets in one driver call. Both encodings returned the same results as ordinary `pg`. Times below are medians of the four block statistics, in milliseconds. Phase percentiles are independent.
 
-| Rows per read | Build     | Request p50 | Request p95 | Preparation p50 | Driver p50 | After driver p50 | Requests/s |
-| ------------: | --------- | ----------: | ----------: | --------------: | ---------: | ---------------: | ---------: |
-|             1 | `ab104fa` |       0.780 |       0.878 |           0.055 |      0.699 |            0.018 |      1,256 |
-|             1 | Updated   |       0.800 |       0.914 |           0.051 |      0.721 |            0.020 |      1,217 |
-|           500 | `ab104fa` |       5.724 |       6.347 |           0.064 |      4.908 |            0.714 |        173 |
-|           500 | Updated   |       4.695 |       5.218 |           0.051 |      4.378 |            0.212 |        211 |
+| Rows per read | Encoding            | Request p50 | Request p95 | Preparation p50 | Driver p50 | After driver p50 | Requests/s |
+| ------------: | ------------------- | ----------: | ----------: | --------------: | ---------: | ---------------: | ---------: |
+|             1 | JSON-quoted records |       0.780 |       0.878 |           0.055 |      0.699 |            0.018 |      1,256 |
+|             1 | Direct records      |       0.800 |       0.914 |           0.051 |      0.721 |            0.020 |      1,217 |
+|           500 | JSON-quoted records |       5.724 |       6.347 |           0.064 |      4.908 |            0.714 |        173 |
+|           500 | Direct records      |       4.695 |       5.218 |           0.051 |      4.378 |            0.212 |        211 |
 
 At 500 rows, median request time fell about 18%. Median client CPU per 180-request block went from 297 to 172 ms and container CPU from 910 to 807 ms. The optimized read envelope carries PostgreSQL records directly after a JSON metadata header. This removes a layer of JSON quoting and reduces temporary allocations when decoding. It still materializes rows. With one row per read, preparation got slightly faster but median request time increased by 0.020 ms. These measurements cover a local read fixture. Remote latency and application-specific queries require separate measurement.

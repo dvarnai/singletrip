@@ -219,7 +219,7 @@ A JavaScript password check needs the stored hash before it can authorize a sess
 - For [eager authorization before external I/O](./auth-and-middleware.md), pass `followUpBudget: { additionalTrips: 1, reason: "post-stripe-capture" }` to `session.verifyContextGuards(...)`. Check the outcome before performing the external action.
 - For a specific callback, use `await session.withAdditionalBudget(1, "password-hash-verified", () => insertSession())` after the check succeeds.
 
-An extra allowance permits separate dispatches. It does not combine them. During migration, scope the allowance to the legacy call, for example `await session.withAdditionalBudget(2, "legacy-approval-flow", () => legacyService())`. Use `session.metrics().history` to verify the actual trips and their reasons.
+An extra allowance permits separate dispatches. It does not combine them. For a service that needs two extra trips, scope the allowance to that call with `await session.withAdditionalBudget(2, "approval-flow", () => approveOrder())`. Use `session.metrics().history` to verify the actual trips and their reasons.
 
 ### Allowance lifetime
 
