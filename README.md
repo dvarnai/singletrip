@@ -1,6 +1,8 @@
 # singletrip
 
-SingleTrip batches small PostgreSQL queries from different services into one driver call. Start with **one session per request** and ordinary SQL or ORM queries. The runtime enforces a **one-round-trip budget** by default. You can use it without decorators, a compiler or a build plugin.
+The trip to the database can take longer than the query itself. Suppose an API endpoint loads an organization and counts its deals. If each query takes 1 ms and a network round trip takes 40 ms, two sequential calls spend **2 ms running SQL and 80 ms waiting on the network**.
+
+**SingleTrip lets independent reads share one round trip to PostgreSQL.** Start them together on the same request session. SingleTrip sends one SQL statement over one connection and returns each result to its caller, so the queries can stay in separate repositories.
 
 ## Getting started
 
@@ -10,7 +12,7 @@ Install `singletrip` in an ESM project. The PostgreSQL driver (`pg`) is included
 npm install singletrip
 ```
 
-Reuse a connection pool across requests and create a SingleTrip session for each request. This example loads an organization and counts its deals. Both queries already have the ID they need, so they can start together.
+Reuse a connection pool across requests and create one SingleTrip session per request. Both reads below already have the organization ID, so neither needs to wait for the other.
 
 ```ts
 import pg from "pg";
@@ -37,7 +39,7 @@ export async function summary(orgId: string) {
 }
 ```
 
-On success, `trips` is `1`. Both reads reached the same session before either result was awaited. Awaiting the organization first would spend the trip before the count started.
+With plain `pg`, the two calls inside `Promise.all` send separate SQL statements. SingleTrip combines them, so `trips` is `1` and you still get separate results in `org.rows` and `deals.rows`.
 
 ## Choosing a query pattern
 
